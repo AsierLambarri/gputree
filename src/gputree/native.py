@@ -144,6 +144,7 @@ def compile_queries(tree, *, stream=None, cache_dir=".cache/native"):
     until all calls finish. The native tree accepts NumPy input and returns
     host results after synchronizing its stream.
     """
+    tree = tree._engine
     stream = tree._use_stream(stream)
     dtype = tree._points.dtype.type
     native_tree = _native_tree(dtype, str(Path(cache_dir).resolve()))

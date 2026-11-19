@@ -79,6 +79,7 @@ def block_comparison(repeats):
 
 def replay(points, radius, repeats):
     from numba_kdtree import KDTree as CPUKDTree
+    from gputree import cuda as gpu_api
     from gputree import KDTree
     from variants import bounded_count, bvh_count, cooperative_scan, morton_bvh, subtree_bounds
 
@@ -88,7 +89,7 @@ def replay(points, radius, repeats):
     n = len(points)
     print(f"shape={points.shape} dtype={points.dtype} radius={radius}", flush=True)
     old = cpu.query_radius_parallel(points, radius, return_sorted=True)
-    csr = gpu.query_radius_csr(owned, radius)
+    csr = gpu_api.query_radius_csr(gpu, owned, radius)
     offsets, indices = csr.offsets.get(), csr.indices.get()
     for i in range(n):
         np.testing.assert_array_equal(np.sort(indices[offsets[i]:offsets[i + 1]]), old[i])
@@ -97,27 +98,27 @@ def replay(points, radius, repeats):
           f"{counts.min()}/{np.median(counts):g}/{np.percentile(counts, 95):g}/{counts.max()}")
 
     cp.testing.assert_array_equal(tiled_brute(owned, owned, radius), counts)
-    cp.testing.assert_array_equal(tiled_brute(owned, owned), gpu.query_device(owned)[0].ravel())
+    cp.testing.assert_array_equal(tiled_brute(owned, owned), gpu_api.query_device(gpu, owned)[0].ravel())
     capacity = cp.empty(csr.indices.size, dtype=cp.int64)
     radii = cp.full(n, radius, dtype=cp.float64)
 
     def resident_build_and_radius():
         data = cp.asarray(points)
         tree = KDTree(data)
-        return tree.query_radius_csr(data, radius)
+        return gpu_api.query_radius_csr(tree, data, radius)
 
     options = (
         ("numba-kdtree build", lambda: CPUKDTree(points), None, False),
         ("gputree device build", lambda: KDTree(owned), None, True),
         ("numba-kdtree host 1-NN", lambda: cpu.query_parallel(points), n, False),
-        ("gputree device 1-NN", lambda: gpu.query_device(owned), n, True),
+        ("gputree device 1-NN", lambda: gpu_api.query_device(gpu, owned), n, True),
         ("tiled GPU brute-force 1-NN", lambda: tiled_brute(owned, owned), n, True),
         ("gputree host build + 1-NN", lambda: KDTree(points).query(points), n, True),
         ("numba-kdtree host radius", lambda: cpu.query_radius_parallel(points, radius), n, False),
         ("gputree preallocated radius CSR",
-         lambda: gpu.query_radius_csr(owned, radius, indices=capacity), n, True),
+         lambda: gpu_api.query_radius_csr(gpu, owned, radius, indices=capacity), n, True),
         ("gputree split-plane radius CSR",
-         lambda: gpu._csr(owned, radii, 2.0, stream, None, capacity, cooperative=False), n, True),
+         lambda: gpu._engine._csr(owned, radii, 2.0, stream, None, capacity, cooperative=False), n, True),
         ("gputree host build + radius", lambda: KDTree(points).query_radius(points, radius), n, True),
         ("gputree host radius", lambda: gpu.query_radius(points, radius), n, True),
         ("gputree host radius counts",
@@ -129,32 +130,32 @@ def replay(points, radius, repeats):
         measure(label, operation, repeats, batch, use_gpu)
 
     result = cp.empty(n, dtype=cp.int64)
-    lo, hi = subtree_bounds(gpu)
-    bvh_points, bvh_lo, bvh_hi = morton_bvh(gpu, owned)
+    lo, hi = subtree_bounds(gpu._engine)
+    bvh_points, bvh_lo, bvh_hi = morton_bvh(gpu._engine, owned)
     permutation = cp.argsort(owned[:, 0])
     ordered = owned[permutation]
-    measure("subtree bounds extra build", lambda: subtree_bounds(gpu), repeats)
-    measure("Morton BVH prototype build", lambda: morton_bvh(gpu, owned), repeats)
+    measure("subtree bounds extra build", lambda: subtree_bounds(gpu._engine), repeats)
+    measure("Morton BVH prototype build", lambda: morton_bvh(gpu._engine, owned), repeats)
     for trial in (radius, radius * 10):
         radii.fill(trial)
-        expected = gpu._counts(owned, radii, 2.0, stream, cooperative=False)
+        expected = gpu._engine._counts(owned, radii, 2.0, stream, cooperative=False)
         print(f"Radius-count variants at r={trial:g}, mean={expected.mean().item():.1f}")
 
         def ordered_count():
             order = cp.argsort(owned[:, 0])
-            result[order] = gpu._counts(owned[order], radii, 2.0, stream, cooperative=False)
+            result[order] = gpu._engine._counts(owned[order], radii, 2.0, stream, cooperative=False)
             return result
 
         options = (
-            ("split-plane tree", lambda: gpu._counts(owned, radii, 2.0, stream, cooperative=False)),
-            ("preordered queries", lambda: gpu._counts(ordered, radii, 2.0, stream, cooperative=False)),
+            ("split-plane tree", lambda: gpu._engine._counts(owned, radii, 2.0, stream, cooperative=False)),
+            ("preordered queries", lambda: gpu._engine._counts(ordered, radii, 2.0, stream, cooperative=False)),
             ("order and restore", ordered_count),
             ("tree with subtree bounds",
-             lambda: gpu._launch(bounded_count, n, stream, *gpu._view, lo, hi, owned, trial, result)),
+             lambda: gpu._engine._launch(bounded_count, n, stream, *gpu._engine._view, lo, hi, owned, trial, result)),
             ("Morton BVH prototype",
-             lambda: gpu._launch(bvh_count, n, stream, bvh_points, bvh_lo, bvh_hi, owned, trial, result)),
+             lambda: gpu._engine._launch(bvh_count, n, stream, bvh_points, bvh_lo, bvh_hi, owned, trial, result)),
             ("cooperative GPU direct scan",
-             lambda: gpu._launch(cooperative_scan, n * 32, stream, owned, owned, trial, result)),
+             lambda: gpu._engine._launch(cooperative_scan, n * 32, stream, owned, owned, trial, result)),
         )
         for label, operation in options:
             observed = operation()
@@ -185,7 +186,6 @@ def replay_native(khulud, points, radius):
     from numba_kdtree import KDTree as CPUKDTree
 
     from gputree import KDTree
-    from gputree.native import compile_queries
 
     module = khulud / "src/khulud/mbms/range_search.py"
     upstream = runpy.run_path(str(module))["_query_neighbors"]
@@ -194,8 +194,7 @@ def replay_native(khulud, points, radius):
     # A minimum of 55 exercises the k-NN fallback on the helix_d6 fixture.
     options = (points, radius, len(points), points.shape[1], min(55, len(points)), True, True)
     cpu = query_neighbors(CPUKDTree(points), *options)
-    native = compile_queries(KDTree(points))
-    gpu = query_neighbors(native.tree, *options)
+    gpu = query_neighbors(KDTree(points), *options)
     for expected, actual in zip(cpu, gpu):
         np.testing.assert_allclose(actual, expected, rtol=1e-6)
     print(f"Khulud compiled CSR and k-NN fallback match across {len(points)} rows "

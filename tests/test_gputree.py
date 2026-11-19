@@ -16,7 +16,9 @@ from numba.core.errors import NumbaPerformanceWarning
 from numba_kdtree import KDTree as CPUKDTree
 from scipy.spatial import KDTree as SciPyKDTree
 
-from gputree import KDTree, nearest, radius_count, radius_next
+from gputree import KDTree
+from gputree import cuda as gpu_api
+from gputree.cuda import nearest, radius_count, radius_next
 from gputree.block import BLOCK_THREADS, build_block
 from gputree.native import compile_queries
 from gputree.scipy import KDTree as SciPyGPUKDTree
@@ -144,11 +146,11 @@ class GPUWorkflows(unittest.TestCase):
             dist = cp.empty((12, 1), cp.float32)
             ids = cp.empty((12, 1), cp.int64)
             counts = cp.empty(12, cp.int64)
-            outputs = tree.query_device(q, out=(dist, ids, counts))
+            outputs = gpu_api.query_device(tree, q, out=(dist, ids, counts))
             self.assertIs(outputs[0], dist)
             nb_input = cuda.as_cuda_array(q, sync=False)
             nb_counts = cuda.device_array(12, dtype=np.int64, stream=nb_stream)
-            _, _, wrapped_counts = tree.query_device(nb_input, out=(None, None, nb_counts))
+            _, _, wrapped_counts = gpu_api.query_device(tree, nb_input, out=(None, None, nb_counts))
             self.assertEqual(wrapped_counts.data.ptr, nb_counts.__cuda_array_interface__["data"][0])
             source_ready = source_stream.record()
         with query_stream:
@@ -156,14 +158,14 @@ class GPUWorkflows(unittest.TestCase):
             output = cp.empty((12, 4))
             nb_stream = cuda.external_stream(query_stream.ptr)
             fused_queries[1, 32, nb_stream](
-                tree.device_view(query_stream), cuda.as_cuda_array(q, sync=False),
+                gpu_api.device_view(tree, query_stream), cuda.as_cuda_array(q, sync=False),
                 cuda.as_cuda_array(output, sync=False),
             )
             offsets = cp.empty(13, dtype=cp.int64)
             short = cp.full(11, -2, dtype=cp.int64)
-            overflow = tree.query_radius_csr(q, 0.7, offsets=offsets, indices=short)
+            overflow = gpu_api.query_radius_csr(tree, q, 0.7, offsets=offsets, indices=short)
             full = cp.full(1000, -2, dtype=cp.int64)
-            csr = tree.query_radius_csr(q, 0.7, indices=full)
+            csr = gpu_api.query_radius_csr(tree, q, 0.7, indices=full)
             actual = output.get()
             expected = SciPyKDTree(x.get())
             rows = expected.query_ball_point(q.get(), 0.7)
@@ -209,13 +211,13 @@ assert scipy.query([3, 4, 5]) == (0.0, 1)
         queries = data[:131]
         radii = np.resize([0.0, 0.8, 8.0], len(queries))
         tree = KDTree(data)
-        result = tree.query_radius_csr(cp.asarray(queries), cp.asarray(radii))
+        result = gpu_api.query_radius_csr(tree, cp.asarray(queries), cp.asarray(radii))
         offsets, indices = result.offsets.get(), result.indices.get()
         expected = SciPyKDTree(data).query_ball_point(queries, radii)
         for i, row in enumerate(expected):
             self.assertEqual(sorted(indices[offsets[i]:offsets[i + 1]]), row)
         too_short = cp.full(indices.size - 1, -5, dtype=cp.int64)
-        result = tree.query_radius_csr(queries, radii, indices=too_short)
+        result = gpu_api.query_radius_csr(tree, queries, radii, indices=too_short)
         self.assertTrue(result.overflow.item())
         np.testing.assert_array_equal(too_short.get(), -5)
 
@@ -246,6 +248,35 @@ assert scipy.query([3, 4, 5]) == (0.0, 1)
             np.testing.assert_allclose(result[block, :n, 0], expected_d)
             np.testing.assert_array_equal(result[block, :n, 1], expected_id)
 
+    def test_compatibility_signatures(self):
+        from inspect import signature
+        from numba_kdtree import KDTreeType as ReferenceType
+        from gputree import KDTreeType
+
+        def parameters(func):
+            return [(p.name, p.kind, p.default) for p in signature(func).parameters.values()]
+
+        self.assertEqual(parameters(KDTree), parameters(CPUKDTree))
+        for name in ("query", "query_parallel", "query_radius", "query_radius_parallel"):
+            self.assertEqual(parameters(getattr(KDTreeType, name)), parameters(getattr(ReferenceType, name)))
+
+    def test_compiled_constructor_and_attributes(self):
+        @njit
+        def build(data):
+            tree = KDTree(data, 3)
+            return tree, tree.idx, tree.size, tree.query(data[:1])[1]
+
+        data = np.arange(48.).reshape(-1, 2)
+        tree, idx, size, indices = build(data)
+        reference = CPUKDTree(data, 3)
+        np.testing.assert_array_equal(idx, reference.idx)
+        self.assertEqual(size, reference.size)
+        np.testing.assert_array_equal(indices, [[0]])
+        self.assertEqual(tree.leafsize, 3)
+        for adapter in (tree, SciPyGPUKDTree(data)):
+            for name in ("query_device", "device_view", "query_radius_csr"):
+                self.assertFalse(hasattr(adapter, name))
+
     def test_cpu_njit_native_queries(self):
         @njit
         def search(tree, q):
@@ -258,8 +289,8 @@ assert scipy.query([3, 4, 5]) == (0.0, 1)
             cpu = CPUKDTree(x)
             with stream:
                 tree = KDTree(cp.asarray(x))
-            native = compile_queries(tree, stream=stream)
-            (dist, ids, counts), rows = search(native.tree, q)
+            self.assertEqual(compile_queries(tree, stream=stream).tree.dimensions, 2)
+            (dist, ids, counts), rows = search(tree, q)
             expected, expected_ids, expected_counts = cpu.query(q, 3)
             np.testing.assert_allclose(dist, expected, rtol=1e-6)
             np.testing.assert_array_equal(ids, expected_ids)

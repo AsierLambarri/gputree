@@ -65,19 +65,34 @@ point. The SciPy adapter snapshots the data on the device for either
 uses GPU scheduling. A valid `eps` uses exact search. Equal-distance
 nearest matches are ordered by original index.
 
+For Numba-compatible layout inspection, the first access to `idx` or `size`
+builds upstream layout metadata from the original points and construction
+options. Ordinary queries use the GPU tree directly.
+
+## CUDA extension migration
+
+| Previous entry point | Current entry point |
+| --- | --- |
+| `tree.query_device(X, ...)` | `gputree.cuda.query_device(tree, X, ...)` |
+| `tree.query_radius_csr(X, r, ...)` | `gputree.cuda.query_radius_csr(tree, X, r, ...)` |
+| `tree.device_view(stream)` | `gputree.cuda.device_view(tree, stream)` |
+| Top-level `RadiusCSR`, `nearest`, `radius_count`, `radius_next` | Same names under `gputree.cuda` |
+
 ## Device queries
 
 ```python
 import cupy as cp
 from numba import cuda
-from gputree import KDTree, nearest, radius_count
+from gputree import KDTree
+from gputree import cuda as gpu_api
+from gputree.cuda import nearest, radius_count
 
 device_points = cp.asarray(points)
 tree = KDTree(device_points)
 
-distances, indices, counts = tree.query_device(device_points, k=2)
+distances, indices, counts = gpu_api.query_device(tree, device_points, k=2)
 storage = cp.empty(32, dtype=cp.int64)
-csr = tree.query_radius_csr(device_points, 0.9, indices=storage)
+csr = gpu_api.query_radius_csr(tree, device_points, 0.9, indices=storage)
 assert not csr.overflow.item()
 used_indices = csr.indices[:csr.required.item()]
 
@@ -90,7 +105,7 @@ def search(view, queries, output):
         output[i, 1] = radius_count(view, queries[i], 0.9)
 
 output = cp.empty((len(points), 2), dtype=cp.int64)
-search[1, 32](tree.device_view(), device_points, output)
+search[1, 32](gpu_api.device_view(tree), device_points, output)
 ```
 
 Input and output buffers can implement the CUDA Array Interface. Device query
@@ -123,18 +138,17 @@ For `n <= 128` it returns a device view that can be queried in that launch.
 
 ```python
 from numba import njit
-from gputree.native import compile_queries
-
-native = compile_queries(tree)
 
 @njit
 def query_in_native_code(handle, x):
     return handle.query_radius_parallel(x, 0.9, return_sorted=True)
 
-rows = query_in_native_code(native.tree, points)
+rows = query_in_native_code(tree, points)
 ```
 
-Keep `native` alive while using its handle. The host methods stage NumPy
+Construction inside `@njit` and layout attribute access use a Python bridge.
+Compiled query methods call the native CUDA launcher. The explicit launcher
+is also available as `gputree.cuda.compile_queries`. The host methods stage NumPy
 inputs and outputs through the CUDA driver and synchronize the retained
 stream. The CUDA device functions or CSR API keep pipeline data resident
 when host results are unnecessary.

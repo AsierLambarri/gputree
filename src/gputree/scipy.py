@@ -5,8 +5,9 @@ from operator import index
 
 import numpy as np
 
-from ._tree import KDTree as _GPUKDTree
-from ._tree import _array, _metric, _positive_int
+from ._adapter import Adapter
+from ._engine import KDTree as _GPUKDTree
+from ._engine import _array, _metric, _positive_int
 
 
 def _workers(workers):
@@ -14,7 +15,7 @@ def _workers(workers):
         _positive_int(workers, "workers")
 
 
-class KDTree(_GPUKDTree):
+class _ScipyEngine(_GPUKDTree):
     """GPU implementation of SciPy's nearest and point-radius APIs."""
 
     def __init__(self, data, leafsize=10, compact_nodes=True, copy_data=False,
@@ -93,3 +94,25 @@ class KDTree(_GPUKDTree):
                 items.sort()
             output[row] = items
         return output.reshape(shape)[()]
+
+
+class KDTree(Adapter):
+    _engine_type = _ScipyEngine
+    boxsize = None
+
+    def __init__(self, data, leafsize=10, compact_nodes=True, copy_data=False,
+                 balanced_tree=True, boxsize=None):
+        self._engine = _ScipyEngine(data, leafsize, compact_nodes, copy_data, balanced_tree, boxsize)
+
+    n = property(lambda self: self._engine.n)
+    m = property(lambda self: self._engine.m)
+    size = property(lambda self: self._engine.size)
+    indices = property(lambda self: self._engine.indices)
+    mins = property(lambda self: self._engine.mins)
+    maxes = property(lambda self: self._engine.maxes)
+
+    def query(self, x, k=1, eps=0, p=2, distance_upper_bound=inf, workers=1):
+        return self._engine.query(x, k, eps, p, distance_upper_bound, workers)
+
+    def query_ball_point(self, x, r, p=2., eps=0., workers=1, return_sorted=None, return_length=False):
+        return self._engine.query_ball_point(x, r, p, eps, workers, return_sorted, return_length)
