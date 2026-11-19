@@ -1,5 +1,14 @@
 # RTX 4060 results
 
+## Public adapter replay
+
+After separating the public APIs, the RTX 4060 matched all 14,834 radius
+neighbors on the 500-point fixture. Khulud's compiled caller accepted the
+ordinary tree object and matched all 27,500 retained neighbors with fallback.
+Median build-plus-host-radius latency was 1.084 ms over 11 warmed calls.
+The preceding 51-call measurement was 1.100 ms. Prebuilt host radius took
+0.732 ms with gputree and 0.573 ms with numba-kdtree in the new replay.
+
 ## Small-tree performance review
 
 On the same 500-point Khulud fixture, a single CUDA block now builds trees
