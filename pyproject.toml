@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gputree"
+version = "0.1.0"
+description = "GPU-resident k-d trees with Numba CUDA device queries"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["numpy>=1.26", "numba>=0.65", "numba-cuda[cu12]>=0.30", "cupy-cuda12x>=13"]
+
+[project.optional-dependencies]
+test = ["scipy>=1.14", "numba-kdtree==0.6.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+gputree = ["_launch.c"]

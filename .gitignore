@@ -1,0 +1,8 @@
+.cache/
+.conda/
+.venv*/
+build/
+dist/
+*.egg-info/
+__pycache__/
+*.py[cod]
