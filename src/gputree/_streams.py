@@ -5,31 +5,32 @@ It relies on the engine's ``_device``, ``_lock``, ``_ready``, ``_pending``,
 ``_derived_cache`` and ``device_id`` members.
 """
 
-from ._cuda_utils import as_cupy_stream, check_device, wait_for
+from ._device import as_stream, check_device, record, wait_for
 
 
 class StreamOrderingMixin:
     """Orders consumer streams after construction and keeps queued buffers alive."""
 
     def use_stream(self, stream=None):
-        """Return ``stream`` as a CuPy stream ordered after construction.
+        """Return ``stream`` as a ``cuda.core`` stream ordered after construction.
 
-        Also checks that CuPy and Numba target the tree's device and forgets
-        buffers whose work has completed.
+        ``None`` selects the legacy default stream. Also checks that the
+        current CUDA device is the tree's and forgets buffers whose work has
+        completed.
         """
         self._device()
         check_device(self.device_id)
-        stream = as_cupy_stream(stream)
+        stream = as_stream(stream)
         wait_for(stream, self._ready)
         with self._lock:
             self._pending = [
-                (event, owners) for event, owners in self._pending if not event.done
+                (event, owners) for event, owners in self._pending if not event.is_done
             ]
         return stream
 
     def retain(self, stream, *owners):
         """Keep ``owners`` alive until the work queued on ``stream`` completes."""
-        event = stream.record()
+        event = record(stream)
         with self._lock:
             self._pending.append((event, owners))
 
@@ -42,9 +43,8 @@ class StreamOrderingMixin:
         with self._lock:
             cached = self._derived_cache.get(name)
             if cached is None:
-                with stream:
-                    result = build(stream)
-                self._derived_cache[name] = (result, stream.record())
+                result = build(stream)
+                self._derived_cache[name] = (result, record(stream))
                 return result
         result, ready = cached
         wait_for(stream, ready)

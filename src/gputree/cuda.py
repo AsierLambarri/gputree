@@ -18,10 +18,9 @@ arrays, which makes them easy to test.
 
 from math import inf
 
-import cupy as cp
-
 from ._build import build_block, build_block_into
 from ._cuda_support import tree_argument
+from ._device import ensure_device
 from ._routing import nearest_route, radius_route
 from ._traversal import DeviceView, nearest, nearest_k, radius_count, radius_next
 from ._validation import (
@@ -31,7 +30,6 @@ from ._validation import (
     check_p,
     check_positive_int,
     check_upper_bound,
-    is_device_array,
 )
 
 __all__ = [
@@ -73,10 +71,7 @@ def device_view(tree, stream=None):
 def _device_queries(engine, X, stream):
     """Return validated queries as a device array."""
     queries, _ = as_queries(X, engine.m, engine.dtype, flatten=True)
-    if not is_device_array(queries):
-        with stream:
-            queries = cp.asarray(queries)
-    return queries
+    return ensure_device(queries, stream)
 
 
 def device_query(
@@ -95,7 +90,9 @@ def device_query(
     k, p, eps, distance_upper_bound
         As in :meth:`gputree.KDTree.query`.
     stream : optional
-        CuPy or Numba stream, or a raw handle; CuPy's current stream by default.
+        Any stream object (Numba, CuPy, PyTorch, ``cuda.core``, or one with
+        ``__cuda_stream__``) or a raw handle; the legacy default stream by
+        default.
     out : tuple of CUDA arrays, optional
         Caller-owned ``(distances, indices, counts)`` of shapes ``(q, k)``,
         ``(q, k)`` and ``(q,)``, with the tree's dtype, int64 and int64. They
@@ -103,7 +100,8 @@ def device_query(
 
     Returns
     -------
-    distances, indices, counts : cupy.ndarray
+    distances, indices, counts : numba.cuda.devicearray.DeviceNDArray
+        Convert with ``cupy.asarray`` or ``torch.as_tensor`` without copying.
     """
     engine = tree._engine
     k = check_positive_int(k, "k")
@@ -145,10 +143,10 @@ def device_query_radius(
 
     Returns
     -------
-    offsets : cupy.ndarray of int64, shape (q + 1,)
+    offsets : numba.cuda.devicearray.DeviceNDArray of int64, shape (q + 1,)
         Matches of query ``i`` are ``indices[offsets[i]:offsets[i + 1]]``;
         ``offsets[-1]`` is the total number of matches.
-    indices : cupy.ndarray of int64
+    indices : numba.cuda.devicearray.DeviceNDArray of int64
         Original indices of the matches.
     """
     engine = tree._engine
@@ -156,8 +154,7 @@ def device_query_radius(
     check_eps(eps)
     stream = engine.use_stream(stream)
     queries = _device_queries(engine, X, stream)
-    with stream:
-        radii = as_radii(r, (len(queries),), p, device=True)
+    radii = as_radii(r, (len(queries),), p, device=True, stream=stream)
     return engine.radius_csr(
         queries, radii, p, sort=sort, stream=stream, offsets=offsets, indices=indices
     )

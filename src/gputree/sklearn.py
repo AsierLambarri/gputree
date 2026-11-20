@@ -2,12 +2,18 @@
 
 from math import inf
 
-import cupy as cp
 import numpy as np
 
 from ._adapter import TreeAdapter
+from ._device import as_host
 from ._engine import Engine
-from ._validation import as_queries, as_radii, check_p, check_positive_int
+from ._validation import (
+    as_queries,
+    as_radii,
+    check_p,
+    check_positive_int,
+    is_device_array,
+)
 
 _METRIC_NORMS = {
     "euclidean": 2.0,
@@ -178,12 +184,16 @@ class KDTree(TreeAdapter):
         if sort_results and not return_distance:
             raise ValueError("return_distance must be True if sort_results is True")
         queries = self._queries(X)
-        xp = cp.get_array_module(queries)
-        radii = as_radii(r, (len(queries),), self.p, device=xp is cp, keep_sign=True)
+        radii = as_radii(
+            r,
+            (len(queries),),
+            self.p,
+            device=is_device_array(queries),
+            keep_sign=True,
+        )
         if count_only:
-            return cp.asnumpy(
-                self._engine.radius_counts(queries, radii, self.p)
-            ).astype(np.intp)
+            counts = self._engine.radius_counts(queries, radii, self.p)
+            return as_host(counts).astype(np.intp)
         offsets, indices = self._engine.radius_lists(queries, radii, self.p, sort=True)
         index_rows = _object_rows(offsets, indices.astype(np.intp, copy=False))
         if not return_distance:

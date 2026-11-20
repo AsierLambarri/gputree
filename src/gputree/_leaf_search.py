@@ -17,7 +17,8 @@ or two sorted register runs of 32 entries.
 from functools import cache
 from math import inf
 
-from numba import cuda, int32, int64, uint32
+import numpy as np
+from numba import cuda, int32, int64, uint32, uint64
 
 from ._arithmetic import (
     distance,
@@ -25,7 +26,7 @@ from ._arithmetic import (
     narrow,
     outer_threshold,
 )
-from ._cuda_utils import as_numba, numba_stream
+from ._device import as_numba, empty, launch_kernel, radix_sort_pairs
 from ._warp import (
     FULL_MASK,
     MISSING,
@@ -642,15 +643,20 @@ def _radius_walk(
 
 
 @cache
-def _count_kernel(dimensions):
-    """Return the radius-count kernel for one dimension."""
+def _count_kernel(dimensions, ordered):
+    """Return the radius-count kernel for one dimension.
+
+    With ``ordered`` the warp ``w`` answers query ``order[w]``.
+    """
 
     @cuda.jit(cache=True)
-    def count(points, ids, ranges, lower, upper, depth, queries, radii, counts):
+    def count(points, ids, ranges, lower, upper, depth, queries, radii, order, counts):
         """Warp-per-query radius count."""
         thread = cuda.grid(1)
         query = thread // 32
         if query < queries.shape[0]:
+            if ordered:
+                query = order[query]
             radius = radii[query]
             total = int64(0)
             if radius >= 0.0:
@@ -675,36 +681,68 @@ def _count_kernel(dimensions):
 
 
 @cache
-def _fill_kernel(dimensions):
+def _fill_kernel(dimensions, ordered):
     """Return the radius-list kernel for one dimension."""
 
     @cuda.jit(cache=True)
-    def fill(points, ids, ranges, lower, upper, depth, queries, radii, offsets, output):
+    def fill(
+        points, ids, ranges, lower, upper, depth, queries, radii, order, offsets, output
+    ):
         """Warp-per-query radius listing into CSR slots."""
         thread = cuda.grid(1)
         query = thread // 32
         # Write nothing when the caller's buffer cannot hold every match.
-        if (
-            query < queries.shape[0]
-            and offsets[queries.shape[0]] <= output.shape[0]
-            and radii[query] >= 0.0
-        ):
-            _radius_walk(
-                points,
-                ids,
-                ranges,
-                lower,
-                upper,
-                depth,
-                queries[query],
-                radii[query],
-                thread % 32,
-                offsets[query],
-                output,
-                dimensions,
-            )
+        if query < queries.shape[0] and offsets[queries.shape[0]] <= output.shape[0]:
+            if ordered:
+                query = order[query]
+            if radii[query] >= 0.0:
+                _radius_walk(
+                    points,
+                    ids,
+                    ranges,
+                    lower,
+                    upper,
+                    depth,
+                    queries[query],
+                    radii[query],
+                    thread % 32,
+                    offsets[query],
+                    output,
+                    dimensions,
+                )
 
     return fill
+
+
+@cuda.jit(cache=True)
+def _home_key_kernel(heap, axes, depth, queries, keys, values):
+    """Write each query's home leaf as the sort key and its index as value."""
+    query = cuda.grid(1)
+    if query < queries.shape[0]:
+        keys[query] = uint64(_home_leaf(heap, axes, depth, queries[query]))
+        values[query] = query
+
+
+def spatial_order(index, queries, stream):
+    """Return the query permutation that groups queries by home leaf."""
+    n = len(queries)
+    keys = empty(n, np.uint64, stream=stream)
+    values = empty(n, np.int64, stream=stream)
+    launch_kernel(
+        _home_key_kernel,
+        (n + 127) // 128,
+        128,
+        stream,
+        *as_numba(index.heap, index.axes),
+        index.depth,
+        *as_numba(queries, keys, values),
+    )
+    order = empty(n, np.int64, stream=stream)
+    sorted_keys = empty(n, np.uint64, stream=stream)
+    radix_sort_pairs(
+        keys, values, sorted_keys, order, stream, end_bit=max(index.depth, 1)
+    )
+    return order
 
 
 def nearest(index, queries, k, bound, distances, indices, counts, stream):
@@ -714,21 +752,25 @@ def nearest(index, queries, k, bound, distances, indices, counts, stream):
     ----------
     index : LeafIndex
         Leaf index of the tree.
-    queries : cupy.ndarray, shape (q, m)
+    queries : numba device array, shape (q, m)
         Query coordinates in the tree's dtype.
     k : int
         Number of neighbors.
     bound : float
         Strict upper bound on distances, or ``inf``.
-    distances, indices, counts : cupy.ndarray
+    distances, indices, counts : numba device array
         Outputs of shapes ``(q, k)``, ``(q, k)`` and ``(q,)``.
-    stream : cupy.cuda.Stream
+    stream : cuda.core.Stream
         Stream for the launch.
     """
     if not len(queries):
         return
     kernel = _nearest_kernel(ranking_mode(k), queries.shape[1])
-    kernel[(len(queries) + 3) // 4, 128, numba_stream(stream)](
+    launch_kernel(
+        kernel,
+        (len(queries) + 3) // 4,
+        128,
+        stream,
         *index.views,
         index.depth,
         *as_numba(queries),
@@ -738,28 +780,58 @@ def nearest(index, queries, k, bound, distances, indices, counts, stream):
     )
 
 
-def count(index, queries, radii, counts, stream):
+ORDER_MIN_POINTS = 1 << 18
+"""Smallest tree for which sorting the queries pays off."""
+
+ORDER_MIN_QUERIES = {False: 1 << 15, True: 1 << 13}
+"""Smallest batch that is sorted by home leaf, for low and high (>= 5) dimensions."""
+
+
+def _reorder(index, queries, stream):
+    """Return a spatial query order for large batches on large trees, else None."""
+    high = queries.shape[1] >= 5
+    if (
+        index.points.shape[0] >= ORDER_MIN_POINTS
+        and len(queries) >= ORDER_MIN_QUERIES[high]
+    ):
+        return spatial_order(index, queries, stream)
+    return None
+
+
+def count(index, queries, radii, counts, stream, order=None):
     """Count the points within ``radii[i]`` of every query ``i``."""
     if len(queries):
-        _count_kernel(queries.shape[1])[
-            (len(queries) + 3) // 4, 128, numba_stream(stream)
-        ](
+        if order is None:
+            order = _reorder(index, queries, stream)
+        launch_kernel(
+            _count_kernel(queries.shape[1], order is not None),
+            (len(queries) + 3) // 4,
+            128,
+            stream,
             *index.views[:5],
             index.depth,
-            *as_numba(queries, radii, counts),
+            *as_numba(queries, radii),
+            *as_numba(order if order is not None else counts),
+            *as_numba(counts),
         )
 
 
-def fill(index, queries, radii, offsets, output, stream):
+def fill(index, queries, radii, offsets, output, stream, order=None):
     """Write the matches of every query ``i`` to ``output[offsets[i]:offsets[i + 1]]``.
 
     Nothing is written when ``offsets[-1]`` exceeds the size of ``output``.
     """
     if len(queries):
-        _fill_kernel(queries.shape[1])[
-            (len(queries) + 3) // 4, 128, numba_stream(stream)
-        ](
+        if order is None:
+            order = _reorder(index, queries, stream)
+        launch_kernel(
+            _fill_kernel(queries.shape[1], order is not None),
+            (len(queries) + 3) // 4,
+            128,
+            stream,
             *index.views[:5],
             index.depth,
-            *as_numba(queries, radii, offsets, output),
+            *as_numba(queries, radii),
+            *as_numba(order if order is not None else offsets),
+            *as_numba(offsets, output),
         )

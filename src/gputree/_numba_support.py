@@ -10,7 +10,7 @@ A compiled tree value holds
 Searches that do not qualify for the CPU call back into the Python tree in
 object mode, which uses exactly the same routes as a Python call. Building a
 tree and reading ``data``, ``idx`` and ``root_bbox`` also use object mode,
-because the tree owns CuPy arrays, which are Python objects.
+because the tree owns device arrays, which are Python objects.
 """
 
 from functools import cache

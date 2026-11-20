@@ -16,10 +16,17 @@ consecutive memory for one axis.
 from collections import namedtuple
 from math import inf
 
-import cupy as cp
+import numpy as np
 from numba import cuda, float64, uint32, uint64
 
-from ._cuda_utils import as_numba, numba_stream
+from ._device import (
+    as_numba,
+    empty,
+    empty_like,
+    inclusive_scan,
+    numba_stream,
+    zeros,
+)
 
 LEAF_CAPACITY = 128
 """Threads per packing block; leaves never exceed 63 points plus 25 pivots."""
@@ -166,26 +173,27 @@ def leaf_depth(n):
     return max(0, n.bit_length() - 6)
 
 
-def _pack(heap, heap_ids, axes, depth, span, last):
+def _pack(heap, heap_ids, axes, depth, span, last, stream):
     """Pack every bottom subtree and its routed pivots into a contiguous leaf.
 
     Returns the packed coordinates, their original indices and the range of
-    every leaf. Runs on CuPy's current stream.
+    every leaf. Runs on ``stream``.
     """
     n, dimensions = heap.shape
     leaves = 1 << depth
-    launch_stream = numba_stream(cp.cuda.get_current_stream())
-    packed = cp.empty((n, dimensions), dtype=heap.dtype, order="F")
-    packed_ids = cp.empty_like(heap_ids)
-    ranges = cp.empty((leaves, 2), dtype=cp.int32)
-    masks = cp.zeros(leaves, dtype=cp.uint32)
-    lengths = cp.empty(leaves, dtype=cp.int32)
+    launch_stream = numba_stream(stream)
+    packed = empty((n, dimensions), heap.dtype, "F", stream=stream)
+    packed_ids = empty_like(heap_ids, stream=stream)
+    ranges = empty((leaves, 2), np.int32, stream=stream)
+    masks = zeros(leaves, np.uint32, stream=stream)
+    lengths = empty(leaves, np.int32, stream=stream)
     blocks = (leaves + 127) // 128
     _route_pivots[blocks, 128, launch_stream](*as_numba(heap, axes, masks))
     _leaf_lengths[blocks, 128, launch_stream](
         as_numba(masks)[0], span, last, as_numba(lengths)[0]
     )
-    ends = cp.cumsum(lengths, dtype=cp.int32)
+    ends = empty(leaves, np.int32, stream=stream)
+    inclusive_scan(lengths, ends, stream)
     _pack_leaves[leaves, LEAF_CAPACITY, launch_stream](
         *as_numba(heap, heap_ids, packed, packed_ids, ranges),
         depth,
@@ -196,17 +204,17 @@ def _pack(heap, heap_ids, axes, depth, span, last):
     return packed, packed_ids, ranges
 
 
-def _boxes(packed, ranges, depth):
+def _boxes(packed, ranges, depth, stream):
     """Compute the box of every leaf, then merge boxes up to the root.
 
     Returns axis-major ``lower`` and ``upper`` corners indexed by one-based
-    node number. Runs on CuPy's current stream.
+    node number. Runs on ``stream``.
     """
     dimensions = packed.shape[1]
     leaves = 1 << depth
-    launch_stream = numba_stream(cp.cuda.get_current_stream())
-    lower = cp.empty((dimensions, 2 * leaves), dtype=packed.dtype)
-    upper = cp.empty_like(lower)
+    launch_stream = numba_stream(stream)
+    lower = empty((dimensions, 2 * leaves), packed.dtype, stream=stream)
+    upper = empty_like(lower, stream=stream)
     boxes = as_numba(lower, upper)
     _leaf_boxes[leaves * dimensions, LEAF_CAPACITY, launch_stream](
         *as_numba(packed, ranges), *boxes
@@ -224,13 +232,13 @@ def build_leaf_index(heap, heap_ids, axes, stream):
 
     Parameters
     ----------
-    heap : cupy.ndarray, shape (n, m)
+    heap : numba device array, shape (n, m)
         Heap coordinates.
-    heap_ids : cupy.ndarray of int64
+    heap_ids : numba device array of int64
         Original index of every heap node.
-    axes : cupy.ndarray of int64
+    axes : numba device array of int64
         Split axis of every heap level.
-    stream : cupy.cuda.Stream
+    stream : cuda.core.Stream
         Stream for all work.
 
     Returns
@@ -243,8 +251,7 @@ def build_leaf_index(heap, heap_ids, axes, stream):
     depth = leaf_depth(n)
     span = 1 << (n.bit_length() - depth - 1)
     last = n - ((1 << (n.bit_length() - 1)) - 1)
-    with stream:
-        packed, packed_ids, ranges = _pack(heap, heap_ids, axes, depth, span, last)
-        lower, upper = _boxes(packed, ranges, depth)
+    packed, packed_ids, ranges = _pack(heap, heap_ids, axes, depth, span, last, stream)
+    lower, upper = _boxes(packed, ranges, depth, stream)
     arrays = (packed, packed_ids, ranges, lower, upper, heap, axes)
     return LeafIndex(*arrays, depth, as_numba(*arrays))

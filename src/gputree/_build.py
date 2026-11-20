@@ -17,30 +17,101 @@ inputs, where a GPU round trip would cost more than the whole build.
 
 from math import inf
 
-import cupy as cp
 import numpy as np
-from numba import cuda, int32, int64, njit
+from numba import cuda, float32, int32, int64, njit, uint32, uint64
+from numba.cuda.libdevice import double_as_longlong, float_as_int
 
-from ._cuda_utils import as_numba, numba_stream
+from ._device import (
+    RadixSorter,
+    arange,
+    empty,
+    empty_like,
+    full,
+    gather,
+    launch,
+    numba_stream,
+    to_device,
+    to_host,
+    zeros,
+)
 from ._jit import jitable
 from ._traversal import DeviceView
 
-SMALL_TREE = 512
+SMALL_TREE = 1024
 SUBTREE_CAPACITY = 512
 BLOCK_CAPACITY = 1024
 ANISOTROPY = 4.0
 
-# Pack a subtree tag and an order-preserving float32 coordinate into one sort key.
-_pack_float32_keys = cp.ElementwiseKernel(
-    "raw float32 points, int64 ids, int64 tags, int64 axis, int64 dimensions",
-    "uint64 keys",
-    """
-    const unsigned bits = __float_as_uint(points[ids * dimensions + axis]);
-    const unsigned ordered = bits ^ ((bits >> 31) ? 0xffffffffu : 0x80000000u);
-    keys = (static_cast<unsigned long long>(tags + 1) << 32) | ordered;
-    """,
-    "gputree_pack_float32_keys",
-)
+
+@cuda.jit(device=True, inline=True)
+def _ordered_float32(value):
+    """Return the float32 ``value`` as a uint32 that sorts like the number."""
+    value = float32(0.0) if value == 0 else value
+    bits = uint32(float_as_int(value))
+    return bits ^ (uint32(0xFFFFFFFF) if bits >> 31 else uint32(0x80000000))
+
+
+@cuda.jit(device=True, inline=True)
+def _ordered_float64(value):
+    """Return the float64 ``value`` as a uint64 that sorts like the number."""
+    value = 0.0 if value == 0 else value
+    bits = uint64(double_as_longlong(value))
+    sign = uint64(0x8000000000000000)
+    return bits ^ (uint64(0xFFFFFFFFFFFFFFFF) if bits >> uint64(63) else sign)
+
+
+@cuda.jit(cache=True)
+def _pack_float32_keys(points, ids, tags, axis, keys):
+    """Pack each subtree tag and float32 coordinate into one sort key."""
+    for slot in range(cuda.grid(1), ids.size, cuda.gridsize(1)):
+        ordered = _ordered_float32(points[ids[slot], axis])
+        keys[slot] = (uint64(tags[slot] + 1) << uint64(32)) | uint64(ordered)
+
+
+@cuda.jit(cache=True)
+def _unpack_tags(keys, tags):
+    """Recover the subtree tags from keys made by :func:`_pack_float32_keys`."""
+    for slot in range(cuda.grid(1), keys.size, cuda.gridsize(1)):
+        tags[slot] = int64(keys[slot] >> uint64(32)) - 1
+
+
+@cuda.jit(cache=True)
+def _start_passes(ids, tags, keys, values, by_id):
+    """Pack ``(tag + 1, id)`` into ``values``; with ``by_id`` also key by id."""
+    for slot in range(cuda.grid(1), ids.size, cuda.gridsize(1)):
+        values[slot] = ((tags[slot] + 1) << 32) | ids[slot]
+        if by_id:
+            keys[slot] = uint64(ids[slot])
+
+
+@cuda.jit(cache=True)
+def _coordinate_keys_float32(points, values, axis, keys):
+    """Key packed ``values`` by ``(tag, float32 coordinate)`` in one uint64."""
+    for slot in range(cuda.grid(1), values.size, cuda.gridsize(1)):
+        ordered = _ordered_float32(points[values[slot] & 0xFFFFFFFF, axis])
+        keys[slot] = (uint64(values[slot] >> 32) << uint64(32)) | uint64(ordered)
+
+
+@cuda.jit(cache=True)
+def _coordinate_keys_float64(points, values, axis, keys):
+    """Key packed ``values`` by their float64 coordinate on ``axis``."""
+    for slot in range(cuda.grid(1), values.size, cuda.gridsize(1)):
+        keys[slot] = _ordered_float64(points[values[slot] & 0xFFFFFFFF, axis])
+
+
+@cuda.jit(cache=True)
+def _tag_keys(values, keys):
+    """Key packed ``values`` by their shifted tag."""
+    for slot in range(cuda.grid(1), values.size, cuda.gridsize(1)):
+        keys[slot] = uint64(values[slot] >> 32)
+
+
+@cuda.jit(cache=True)
+def _unpack_values(values, ids, tags):
+    """Split packed ``(tag + 1, id)`` values into ``ids`` and ``tags``."""
+    for slot in range(cuda.grid(1), values.size, cuda.gridsize(1)):
+        ids[slot] = values[slot] & 0xFFFFFFFF
+        tags[slot] = (values[slot] >> 32) - 1
 
 
 @cuda.jit(device=True, inline=True)
@@ -350,23 +421,20 @@ def bounding_box(points, stream):
     """
     n, dimensions = points.shape
     if not n:
-        zeros = np.zeros(dimensions, dtype=points.dtype)
-        return zeros, zeros, True
-    with stream:
-        lower = cp.full(dimensions, np.inf, dtype=points.dtype)
-        upper = cp.full(dimensions, -np.inf, dtype=points.dtype)
-        nonfinite = cp.zeros(1, dtype=cp.int32)
-        threads = min(points.size, 2**16)
-        blocks = (threads + 255) // 256
-        _bounding_box_kernel[blocks, 256, numba_stream(stream)](
-            as_numba(points.reshape(-1))[0],
-            dimensions,
-            *as_numba(lower, upper, nonfinite),
-        )
-        lower, upper, nonfinite = (
-            cp.asnumpy(array, stream=stream) for array in (lower, upper, nonfinite)
-        )
-    stream.synchronize()
+        origin = np.zeros(dimensions, dtype=points.dtype)
+        return origin, origin, True
+    lower = full(dimensions, np.inf, points.dtype, stream=stream)
+    upper = full(dimensions, -np.inf, points.dtype, stream=stream)
+    nonfinite = zeros(1, np.int32, stream=stream)
+    threads = min(points.size, 2**16)
+    blocks = (threads + 255) // 256
+    _bounding_box_kernel[blocks, 256, numba_stream(stream)](
+        points.reshape(-1), dimensions, lower, upper, nonfinite
+    )
+    lower, upper, nonfinite = (
+        to_host(array, stream, sync=False) for array in (lower, upper, nonfinite)
+    )
+    stream.sync()
     return lower, upper, not nonfinite[0]
 
 
@@ -406,23 +474,115 @@ def split_axes(lower, upper, height, compact):
     return axes
 
 
-def _sort_level(source, ids, tags, axis, balanced, keys):
-    """Return the order that sorts ``ids`` by ``(tag, coordinate on axis)``.
+class _Sorter:
+    """Per-build scratch buffers and radix sorter reused by every level.
 
-    float32 trees without explicit tie breaks pack each pair into one 64-bit
-    key (``keys`` is the scratch buffer); the others use a lexicographic sort,
-    with the original index as the last key when ``balanced``.
+    ``ids`` and ``tags`` hold the current order; the key and value buffers
+    ping-pong through the radix passes of :meth:`sort_level`.
     """
-    if keys is not None:
-        _pack_float32_keys(source, ids, tags, axis, source.shape[1], keys)
-        return cp.argsort(keys)
-    coordinates = source[ids, axis]
-    # cupy.lexsort promotes to float64, which is exact for these ids.
-    sort_keys = (ids, coordinates, tags) if balanced else (coordinates, tags)
-    return cp.lexsort(cp.stack(sort_keys))
+
+    def __init__(self, source, balanced, stream):
+        """Allocate the scratch buffers once for ``len(source)`` points."""
+        n = source.shape[0]
+        self.source = source
+        self.balanced = balanced
+        self.stream = stream
+        self.n = n
+        self.ids = arange(n, stream=stream)
+        self.tags = zeros(n, np.int64, stream=stream)
+        self.keys = [empty(n, np.uint64, stream=stream) for _ in range(2)]
+        self.values = [empty(n, np.int64, stream=stream) for _ in range(2)]
+        self.sorter = RadixSorter(self.keys[0], self.values[0], stream)
+        self.single = source.dtype == np.float32 and not balanced
+
+    def _sort(self, end_bit):
+        """Sort ``keys[0]``/``values[0]`` by ``end_bit`` bits, then swap the slots."""
+        self.sorter.sort(
+            self.keys[0],
+            self.values[0],
+            self.keys[1],
+            self.values[1],
+            self.stream,
+            end_bit=end_bit,
+        )
+        self.keys.reverse()
+        self.values.reverse()
+
+    def sort_level(self, axis, level):
+        """Sort ``ids`` and ``tags`` by ``(tag, coordinate on axis[, id])``.
+
+        Tags are shifted by one so that placed points (tag -1) come first.
+        At heap ``level`` the shifted tags are below ``2 ** (level + 1)``,
+        so tag passes compare only ``level + 1`` bits. float32 trees without
+        index tie breaks sort one packed 64-bit key; the others run stable
+        passes by id (when ``balanced``), coordinate and tag over packed
+        ``(tag, id)`` values.
+        """
+        n, stream, source = self.n, self.stream, self.source
+        tag_bits = level + 1
+        if self.single:
+            # keys[0] = packed keys, values[0] = ids (copied through values).
+            launch(
+                _pack_float32_keys,
+                n,
+                stream,
+                source,
+                self.ids,
+                self.tags,
+                axis,
+                self.keys[0],
+            )
+            self.sorter.sort(
+                self.keys[0],
+                self.ids,
+                self.keys[1],
+                self.values[0],
+                stream,
+                end_bit=32 + tag_bits,
+            )
+            launch(_unpack_tags, n, stream, self.keys[1], self.tags)
+            self.ids, self.values[0] = self.values[0], self.ids
+            return
+        launch(
+            _start_passes,
+            n,
+            stream,
+            self.ids,
+            self.tags,
+            self.keys[0],
+            self.values[0],
+            self.balanced,
+        )
+        if self.balanced:
+            self._sort(n.bit_length())
+        if source.dtype == np.float32:
+            launch(
+                _coordinate_keys_float32,
+                n,
+                stream,
+                source,
+                self.values[0],
+                axis,
+                self.keys[0],
+            )
+            self._sort(32 + tag_bits)
+        else:
+            launch(
+                _coordinate_keys_float64,
+                n,
+                stream,
+                source,
+                self.values[0],
+                axis,
+                self.keys[0],
+            )
+            self._sort(64)
+            launch(_tag_keys, n, stream, self.values[0], self.keys[0])
+            self._sort(tag_bits)
+        launch(_unpack_values, n, stream, self.values[0], self.ids, self.tags)
 
 
-def _place_levels(source, host_axes, axes, heap_ids, balanced, launch_stream):
+def _place_levels(source, host_axes, axes, heap_ids, balanced, stream):
     """Place the heap level by level with device-wide sorts.
 
     Once every remaining subtree fits in one block, a single launch of
@@ -430,30 +590,22 @@ def _place_levels(source, host_axes, axes, heap_ids, balanced, launch_stream):
     """
     n = source.shape[0]
     height = n.bit_length()
-    ids = cp.arange(n, dtype=cp.int64)
-    tags = cp.zeros(n, dtype=cp.int64)
+    launch_stream = numba_stream(stream)
+    state = _Sorter(source, balanced, stream)
     last = n - ((1 << (height - 1)) - 1)
-    use_radix = source.dtype == np.float32 and not balanced and n < 2**32
-    keys = cp.empty(n, dtype=cp.uint64) if use_radix else None
     for level in range(height):
         span = 1 << (height - level - 1)
         base = (1 << level) - 1
         if 2 * span <= SUBTREE_CAPACITY:
             blocks = min(1 << level, n - base)
             _finish_subtrees[blocks, SUBTREE_CAPACITY, launch_stream](
-                *as_numba(source, ids, heap_ids, axes),
-                base,
-                span,
-                last,
-                level,
-                balanced,
+                source, state.ids, heap_ids, axes, base, span, last, level, balanced
             )
             return
-        order = _sort_level(source, ids, tags, int(host_axes[level]), balanced, keys)
-        tags, ids = tags[order], ids[order]
+        state.sort_level(int(host_axes[level]), level)
         blocks = (n + 127) // 128
         _retag[blocks, 128, launch_stream](
-            *as_numba(ids, tags, heap_ids), base, span, last
+            state.ids, state.tags, heap_ids, base, span, last
         )
 
 
@@ -462,41 +614,40 @@ def build_heap(source, lower, upper, *, compact, balanced, stream):
 
     Parameters
     ----------
-    source : cupy.ndarray, shape (n, m)
+    source : numba device array, shape (n, m)
         Coordinates, float32 or float64.
     lower, upper : ndarray, shape (m,)
         Host bounding box of ``source``.
     compact, balanced : bool
         Axis order and explicit index tie breaks, see :class:`gputree.KDTree`.
-    stream : cupy.cuda.Stream
+    stream : cuda.core.Stream
         Stream for all work.
 
     Returns
     -------
-    heap : cupy.ndarray, shape (n, m)
+    heap : numba device array, shape (n, m)
         Coordinates in heap order.
-    heap_ids : cupy.ndarray of int64, shape (n,)
+    heap_ids : numba device array of int64, shape (n,)
         Original row of every heap node.
-    axes : cupy.ndarray of int64, shape (n.bit_length(),)
+    axes : numba device array of int64, shape (n.bit_length(),)
         Split axis of every level.
     """
     n = source.shape[0]
     height = n.bit_length()
     host_axes = split_axes(lower, upper, height, compact)
-    axes = cp.asarray(host_axes)
-    heap_ids = cp.empty(n, dtype=cp.int64)
-    launch_stream = numba_stream(stream)
+    axes = to_device(host_axes, stream)
+    heap_ids = empty(n, np.int64, stream=stream)
     if n <= SMALL_TREE:
-        heap = cp.empty_like(source)
+        heap = empty_like(source, stream=stream)
         if n:
             threads = max(32, 1 << (n - 1).bit_length())
-            _build_small_tree[1, threads, launch_stream](
-                *as_numba(source, heap, heap_ids, axes)
+            _build_small_tree[1, threads, numba_stream(stream)](
+                source, heap, heap_ids, axes
             )
         return heap, heap_ids, axes
 
-    _place_levels(source, host_axes, axes, heap_ids, balanced, launch_stream)
-    return source[heap_ids], heap_ids, axes
+    _place_levels(source, host_axes, axes, heap_ids, balanced, stream)
+    return gather(source, heap_ids, stream), heap_ids, axes
 
 
 @jitable

@@ -163,7 +163,7 @@ class RadiusSearches(unittest.TestCase):
                 offsets, indices = gpu.device_query_radius(
                     tree, cp.asarray(queries), 0.3, sort=True
                 )
-                offsets, indices = offsets.get(), indices.get()
+                offsets, indices = offsets.copy_to_host(), indices.copy_to_host()
                 rows = [
                     indices[offsets[i] : offsets[i + 1]].tolist()
                     for i in range(len(queries))

@@ -13,13 +13,26 @@ validate arguments and format results. They delegate everything else to one
 
 import threading
 
-import cupy as cp
 import numpy as np
 
 from . import _heap_search, _leaf_search
 from ._build import bounding_box, build_heap, build_heap_host, split_axes
 from ._config import get_config
-from ._cuda_utils import as_numba, check_device
+from ._device import (
+    as_host,
+    as_numba,
+    check_device,
+    copy,
+    current_device,
+    default_stream,
+    empty,
+    empty_like,
+    ensure_device,
+    record,
+    scatter_rows,
+    to_device,
+    to_host,
+)
 from ._leaf_index import build_leaf_index
 from ._radius_search import RadiusSearchMixin
 from ._results import reported_bounding_box
@@ -75,7 +88,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         if isinstance(source, np.ndarray) and builds_on_host(len(source)):
             self._build_on_host(source, root_bbox)
         else:
-            self._build_on_device(cp.asarray(source), root_bbox)
+            self._build_on_device(ensure_device(source), root_bbox)
 
     def _build_on_host(self, source, root_bbox):
         """Build a small tree from host data on the CPU.
@@ -96,8 +109,8 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
 
     def _build_on_device(self, source, root_bbox):
         """Build the heap on the GPU and keep it there."""
-        check_device(cp.cuda.Device().id)
-        stream = cp.cuda.get_current_stream()
+        check_device(current_device().device_id)
+        stream = default_stream()
         lower, upper, finite = bounding_box(source, stream)
         if not finite:
             raise ValueError("data must contain only finite coordinates")
@@ -133,9 +146,9 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
 
     def _adopt_device(self, arrays, stream, owners=()):
         """Record the device arrays, their readiness event and a kernel view."""
-        self.device_id = cp.cuda.Device().id
+        self.device_id = current_device().device_id
         self._view = DeviceView(*as_numba(*arrays))
-        self._ready = stream.record()
+        self._ready = record(stream)
         self._pending.append((self._ready, owners))
         self._device_arrays = arrays
 
@@ -144,26 +157,27 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         if self._device_arrays is None:
             with self._lock:
                 if self._device_arrays is None:
-                    check_device(cp.cuda.Device().id)
-                    stream = cp.cuda.get_current_stream()
-                    with stream:
-                        arrays = tuple(cp.asarray(array) for array in self._host_arrays)
+                    check_device(current_device().device_id)
+                    stream = default_stream()
+                    arrays = tuple(
+                        to_device(array, stream) for array in self._host_arrays
+                    )
                     self._adopt_device(arrays, stream)
         return self._device_arrays
 
     @property
     def points(self):
-        """cupy.ndarray, shape (n, m): coordinates in heap order."""
+        """Numba device array, shape (n, m): coordinates in heap order."""
         return self._device()[0]
 
     @property
     def ids(self):
-        """cupy.ndarray of int64: the original index of every heap node."""
+        """Numba device array of int64: the original index of every heap node."""
         return self._device()[1]
 
     @property
     def axes(self):
-        """cupy.ndarray of int64: the split axis of every heap level."""
+        """Numba device array of int64: the split axis of every heap level."""
         return self._device()[2]
 
     @property
@@ -185,8 +199,8 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
 
         def build(stream):
             """Copy the heap into original order on the device."""
-            original = cp.empty_like(self.points)
-            original[self.ids] = self.points
+            original = empty_like(self.points, stream=stream)
+            scatter_rows(self.points, self.ids, original, stream)
             return original
 
         return self._derived("original_points", stream, build)
@@ -197,12 +211,11 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
             arrays = self._host_arrays
         if arrays is None:
             stream = self.use_stream()
-            with stream:
-                arrays = tuple(
-                    cp.asnumpy(array, stream=stream)
-                    for array in (self.points, self.ids, self.axes)
-                )
-            stream.synchronize()
+            arrays = tuple(
+                to_host(array, stream, sync=False)
+                for array in (self.points, self.ids, self.axes)
+            )
+            stream.sync()
             with self._lock:
                 self._host_arrays = arrays
         return arrays
@@ -217,8 +230,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
                 data[ids] = points
             else:
                 stream = self.use_stream()
-                data = cp.asnumpy(self.original_points(stream), stream=stream)
-                stream.synchronize()
+                data = to_host(self.original_points(stream), stream)
             self._data = data
         return self._data
 
@@ -229,9 +241,9 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
 
         Parameters
         ----------
-        queries : numpy.ndarray or cupy.ndarray, shape (q, m)
+        queries : numpy.ndarray or numba device array, shape (q, m)
             Validated queries in the tree's dtype. NumPy input returns NumPy
-            output; CuPy input returns CuPy output.
+            output; device input returns Numba device arrays.
         k : int
             Number of neighbors.
         p : float
@@ -239,7 +251,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         bound : float
             Strict upper bound on distances, or ``inf``.
         stream : optional
-            Stream for device work; CuPy's current stream by default.
+            Stream for device work; the legacy default stream by default.
         out : tuple of three CUDA arrays, optional
             Caller-owned ``(distances, indices, counts)`` for device queries.
 
@@ -259,20 +271,18 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
             return distances.astype(self.dtype, copy=False), indices, counts
 
         stream = self.use_stream(stream)
-        with stream:
-            device_queries = cp.asarray(queries)
-            distances, indices, counts = self._nearest_outputs(
-                len(queries), k, out, device_queries
+        device_queries = ensure_device(queries, stream)
+        distances, indices, counts = self._nearest_outputs(
+            len(queries), k, out, device_queries, stream
+        )
+        self._nearest_device(
+            route, device_queries, k, p, bound, distances, indices, counts, stream
+        )
+        self.retain(stream, queries, device_queries, distances, indices, counts)
+        if on_host:
+            return tuple(
+                to_host(array, stream) for array in (distances, indices, counts)
             )
-            self._nearest_device(
-                route, device_queries, k, p, bound, distances, indices, counts, stream
-            )
-            self.retain(stream, queries, device_queries, distances, indices, counts)
-            if on_host:
-                return tuple(
-                    cp.asnumpy(array, stream=stream, blocking=True)
-                    for array in (distances, indices, counts)
-                )
         return distances, indices, counts
 
     def _nearest_device(
@@ -294,20 +304,20 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         # Rank in float64 even when the caller wants float32 distances.
         work = distances
         if distances.dtype != np.float64:
-            work = cp.empty(distances.shape, np.float64)
+            work = empty(distances.shape, np.float64, stream=stream)
         _heap_search.nearest_device(
             self.view, queries, k, bound, p, work, indices, counts, stream
         )
         if work is not distances:
-            distances[...] = work
+            copy(work.reshape(-1), distances.reshape(-1), stream)
 
-    def _nearest_outputs(self, n_queries, k, out, queries):
+    def _nearest_outputs(self, n_queries, k, out, queries, stream):
         """Allocate or validate the ``(distances, indices, counts)`` k-NN outputs."""
         shapes = ((n_queries, k), (n_queries, k), (n_queries,))
         dtypes = (self.dtype, np.int64, np.int64)
         if out is None:
             return tuple(
-                cp.empty(shape, dtype)
+                empty(shape, dtype, stream=stream)
                 for shape, dtype in zip(shapes, dtypes, strict=True)
             )
         if len(out) != 3:
@@ -335,7 +345,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         if version != PICKLE_VERSION:
             raise ValueError(f"unsupported gputree pickle version {version}")
         self.leafsize, self.compact, self.balanced = options
-        points, ids, axes, bbox = (cp.asnumpy(array) for array in arrays)
+        points, ids, axes, bbox = (as_host(array) for array in arrays)
         self._install(bbox, host=(points, ids, axes))
 
 

@@ -2,11 +2,11 @@
 
 from math import inf
 
-import cupy as cp
 import numpy as np
 
 from ._adapter import TreeAdapter
 from ._config import get_config
+from ._device import as_host
 from ._engine import Engine
 from ._heap_search import counts_to_list
 from ._routing import HOST_TREE_LIMIT
@@ -178,7 +178,7 @@ class KDTree(TreeAdapter):
         )
         radii = as_radii(r, batch_shape, p, device=is_device_array(queries))
         if return_length:
-            counts = cp.asnumpy(self._engine.radius_counts(queries, radii, p))
+            counts = as_host(self._engine.radius_counts(queries, radii, p))
             return counts_to_list(counts)
         return self._engine.radius_rows(queries, radii, p, sort=return_sorted)
 

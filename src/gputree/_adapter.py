@@ -1,7 +1,6 @@
 """Behavior shared by the public tree classes."""
 
-import cupy as cp
-
+from ._device import as_host
 from ._engine import Engine
 
 
@@ -32,5 +31,5 @@ class TreeAdapter:
         return f"{name}(n={engine.n}, m={engine.m}, dtype={engine.dtype})"
 
     def _host_result(self, *arrays):
-        """Copy CuPy results to the host; NumPy results pass through."""
-        return tuple(cp.asnumpy(array) for array in arrays)
+        """Copy device results to the host; NumPy results pass through."""
+        return tuple(as_host(array) for array in arrays)

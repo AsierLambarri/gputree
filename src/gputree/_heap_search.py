@@ -12,7 +12,7 @@ from numba import cuda, njit, prange, types
 from numba.typed import List
 
 from ._arithmetic import distance
-from ._cuda_utils import as_numba, numba_stream
+from ._device import as_numba, launch_kernel
 from ._jit import jitable
 from ._traversal import DeviceView, nearest, nearest_k, radius_count, radius_next
 
@@ -104,7 +104,11 @@ def nearest_device(arrays, queries, k, bound, p, distances, indices, counts, str
     """
     if len(queries):
         blocks = (len(queries) + 127) // 128
-        _nearest_kernel[blocks, 128, numba_stream(stream)](
+        launch_kernel(
+            _nearest_kernel,
+            blocks,
+            128,
+            stream,
             *arrays,
             *as_numba(queries),
             float(bound),
@@ -116,7 +120,11 @@ def nearest_device(arrays, queries, k, bound, p, distances, indices, counts, str
 def count_device(arrays, queries, radii, p, counts, stream):
     """Count radius matches with one thread per query."""
     if len(queries):
-        _count_kernel[(len(queries) + 127) // 128, 128, numba_stream(stream)](
+        launch_kernel(
+            _count_kernel,
+            (len(queries) + 127) // 128,
+            128,
+            stream,
             *arrays,
             *as_numba(queries, radii),
             float(p),
@@ -127,7 +135,11 @@ def count_device(arrays, queries, radii, p, counts, stream):
 def fill_device(arrays, queries, radii, p, offsets, output, stream):
     """List radius matches with one thread per query; nothing is written on overflow."""
     if len(queries):
-        _fill_kernel[(len(queries) + 127) // 128, 128, numba_stream(stream)](
+        launch_kernel(
+            _fill_kernel,
+            (len(queries) + 127) // 128,
+            128,
+            stream,
             *arrays,
             *as_numba(queries, radii),
             float(p),
@@ -141,7 +153,11 @@ def distances_device(points, queries, offsets, indices, p, distances, stream):
     ``points`` holds the coordinates in their original order.
     """
     if len(queries):
-        _distances_kernel[(len(queries) + 127) // 128, 128, numba_stream(stream)](
+        launch_kernel(
+            _distances_kernel,
+            (len(queries) + 127) // 128,
+            128,
+            stream,
             *as_numba(points, queries, offsets, indices),
             float(p),
             *as_numba(distances),

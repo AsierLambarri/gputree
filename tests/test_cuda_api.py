@@ -1,6 +1,9 @@
 """Device-resident batches, device functions in user kernels, and streams."""
 
 import gc
+import os
+import subprocess
+import sys
 import unittest
 
 import cupy as cp
@@ -10,6 +13,7 @@ from numba import cuda, float64, int64, njit
 import gputree
 from _support import brute_nearest, brute_radius, require_gpu, tricky_points
 from gputree import cuda as gpu
+from gputree._device import pointer
 
 K = 5
 
@@ -152,6 +156,7 @@ class DeviceBatches(unittest.TestCase):
 
     def test_device_query_outputs_and_validation(self):
         distances, indices, counts = gpu.device_query(self.tree, self.queries, k=4)
+        self.assertIsInstance(indices, cuda.devicearray.DeviceNDArray)
         out = (
             cp.empty((300, 4), cp.float32),
             cp.empty((300, 4), cp.int64),
@@ -159,12 +164,9 @@ class DeviceBatches(unittest.TestCase):
         )
         result = gpu.device_query(self.tree, self.queries, k=4, out=out)
         self.assertTrue(
-            all(
-                a is b or a.data.ptr == b.data.ptr
-                for a, b in zip(result, out, strict=True)
-            )
+            all(pointer(a) == pointer(b) for a, b in zip(result, out, strict=True))
         )
-        np.testing.assert_array_equal(out[1].get(), indices.get())
+        np.testing.assert_array_equal(out[1].get(), indices.copy_to_host())
         with self.assertRaisesRegex(ValueError, "C-contiguous"):
             gpu.device_query(
                 self.tree, self.queries, k=4, out=(out[0][:, :2],) + out[1:]
@@ -186,23 +188,23 @@ class DeviceBatches(unittest.TestCase):
         reference_offsets, reference_indices = gpu.device_query_radius(
             self.tree, self.queries, 0.4, sort=True
         )
-        total = int(reference_offsets[-1].item())
+        total = int(reference_offsets.copy_to_host()[-1])
         offsets = cp.empty(301, cp.int64)
         small = cp.full(total - 1, -7, cp.int64)
         result = gpu.device_query_radius(
             self.tree, self.queries, 0.4, offsets=offsets, indices=small
         )
-        self.assertIs(result[1], small)
+        self.assertEqual(pointer(result[1]), pointer(small))
         # The buffer is too small: it stays untouched and the offsets report the size.
         self.assertGreater(int(offsets[-1].item()), small.size)
         self.assertTrue(bool((small == -7).all()))
-        np.testing.assert_array_equal(offsets.get(), reference_offsets.get())
+        np.testing.assert_array_equal(offsets.get(), reference_offsets.copy_to_host())
         exact = cp.empty(total, cp.int64)
         gpu.device_query_radius(self.tree, self.queries, 0.4, indices=exact, sort=True)
-        np.testing.assert_array_equal(exact.get(), reference_indices.get())
+        np.testing.assert_array_equal(exact.get(), reference_indices.copy_to_host())
 
     def test_streams_and_construction_stream_lifetime(self):
-        expected = gpu.device_query(self.tree, self.queries, k=3)[1].get()
+        expected = gpu.device_query(self.tree, self.queries, k=3)[1].copy_to_host()
         producer = cp.cuda.Stream(non_blocking=True)
         with producer:
             tree = gputree.KDTree(cp.asarray(self.data))
@@ -217,7 +219,7 @@ class DeviceBatches(unittest.TestCase):
             with self.subTest(stream=stream):
                 indices = gpu.device_query(tree, self.queries, k=3, stream=stream)[1]
                 stream.synchronize()
-                np.testing.assert_array_equal(cp.asnumpy(indices), expected)
+                np.testing.assert_array_equal(indices.copy_to_host(), expected)
                 view = gpu.device_view(tree, stream)
                 self.assertEqual(view.points.shape, self.data.shape)
 
@@ -226,6 +228,69 @@ class DeviceBatches(unittest.TestCase):
         self.assertEqual(gpu.explain(self.tree, "nearest", 300, k=100), "heap")
         self.assertEqual(gpu.explain(self.tree, "radius", 10, on_host=True), "host")
         self.assertEqual(gpu.explain(self.tree, "radius", 300, p=1.0), "heap")
+
+
+NO_CUPY_SCRIPT = """
+import sys
+sys.modules["cupy"] = None
+import numpy as np
+import gputree
+import gputree.cuda as gpu
+rng = np.random.default_rng(0)
+data = rng.random((20000, 3)).astype(np.float32)
+tree = gputree.KDTree(data)
+distances, indices, counts = gpu.device_query(tree, data[:100], k=3)
+assert (indices.copy_to_host()[:, 0] == np.arange(100)).all()
+offsets, found = gpu.device_query_radius(tree, data[:100], 0.05, sort=True)
+assert offsets.copy_to_host()[-1] == found.shape[0]
+"""
+
+
+@require_gpu
+class WithoutCupy(unittest.TestCase):
+    def test_package_runs_without_cupy(self):
+        environment = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+        result = subprocess.run(
+            [sys.executable, "-c", NO_CUPY_SCRIPT],
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+
+
+class SpatialQueryOrder(unittest.TestCase):
+    """Sorting queries by home leaf must not change any result."""
+
+    def test_reordered_radius_matches_plain(self):
+        require_gpu(self)
+        from gputree import _leaf_search
+        from gputree._device import as_stream
+
+        stream = as_stream()
+
+        rng = np.random.default_rng(3)
+        data = rng.random((5000, 4)).astype(np.float32)
+        queries = rng.random((700, 4)).astype(np.float32)
+        tree = gputree.KDTree(data)
+        radius = 0.3
+        plain = gpu.device_query_radius(tree, cp.asarray(queries), radius)
+        plain = [cp.asnumpy(cp.asarray(a)) for a in plain]
+        saved = (_leaf_search.ORDER_MIN_POINTS, dict(_leaf_search.ORDER_MIN_QUERIES))
+        _leaf_search.ORDER_MIN_POINTS = 1
+        _leaf_search.ORDER_MIN_QUERIES.update({False: 1, True: 1})
+        try:
+            order = _leaf_search._reorder(
+                tree._engine.leaf_index(stream), cuda.to_device(queries), stream
+            )
+            self.assertIsNotNone(order)
+            reordered = gpu.device_query_radius(tree, cp.asarray(queries), radius)
+        finally:
+            _leaf_search.ORDER_MIN_POINTS, orders = saved
+            _leaf_search.ORDER_MIN_QUERIES.update(orders)
+        for a, b in zip(plain, reordered, strict=True):
+            np.testing.assert_array_equal(a, cp.asnumpy(cp.asarray(b)))
 
 
 if __name__ == "__main__":

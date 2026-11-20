@@ -3,13 +3,20 @@
 import math
 from operator import index
 
-import cupy as cp
 import numpy as np
+from numba import cuda
 
-
-def is_device_array(value):
-    """Return True for objects that implement the CUDA Array Interface."""
-    return hasattr(value, "__cuda_array_interface__")
+from ._device import (
+    as_device_array,
+    as_host,
+    ascontiguous,
+    default_stream,
+    empty,
+    is_device_array,
+    launch,
+    pointer,
+    to_device,
+)
 
 
 def check_positive_int(value, name):
@@ -62,16 +69,19 @@ def check_coordinate_dtype(dtype, name):
 
 
 def _as_array(values):
-    """Return ``values`` as a NumPy or CuPy array without changing its dtype."""
+    """Return ``(on_device, array)`` without changing the dtype.
+
+    CUDA input becomes a Numba device array view; anything else a NumPy array.
+    """
     if is_device_array(values):
-        return cp, cp.asarray(values)
-    return np, np.asarray(values)
+        return True, as_device_array(values)
+    return False, np.asarray(values)
 
 
 def as_points(data):
     """Return source coordinates as a C-contiguous array of their own dtype.
 
-    NumPy input gives a NumPy array and CUDA input a CuPy array. Finiteness
+    NumPy input gives a NumPy array and CUDA input a Numba device array. Finiteness
     is checked during construction, together with the bounding box.
 
     Raises
@@ -81,11 +91,11 @@ def as_points(data):
     ValueError
         If the array is not two-dimensional with at least one column.
     """
-    xp, array = _as_array(data)
+    device, array = _as_array(data)
     check_coordinate_dtype(array.dtype, "data")
     if array.ndim != 2 or array.shape[1] == 0:
         raise ValueError(f"data must have shape (n, m) with m > 0, got {array.shape}")
-    return xp.ascontiguousarray(array)
+    return ascontiguous(array) if device else np.ascontiguousarray(array)
 
 
 def as_queries(X, dimensions, dtype, *, flatten):
@@ -107,15 +117,14 @@ def as_queries(X, dimensions, dtype, *, flatten):
 
     Returns
     -------
-    queries : numpy.ndarray or cupy.ndarray, shape (q, dimensions)
-        NumPy for host input, CuPy for device input. Host coordinates are
-        checked to be finite; device coordinates are not, to avoid a
+    queries : numpy.ndarray or numba device array, shape (q, dimensions)
+        NumPy for host input, a Numba device array for device input. Host
+        coordinates are checked to be finite; device coordinates are not, to avoid a
         synchronization, and must be finite.
     batch_shape : tuple
         Shape of the input without its last axis.
     """
-    xp, array = _as_array(X)
-    device = xp is cp
+    device, array = _as_array(X)
     if array.dtype != dtype:
         raise TypeError(
             f"queries must have the tree's dtype {dtype}, got {array.dtype}"
@@ -134,13 +143,28 @@ def as_queries(X, dimensions, dtype, *, flatten):
                 f"got shape {array.shape}"
             )
         batch_shape = array.shape[:-1]
-    queries = xp.ascontiguousarray(array).reshape(-1, dimensions)
+    if device:
+        queries = ascontiguous(array).reshape(-1, dimensions)
+    else:
+        queries = np.ascontiguousarray(array).reshape(-1, dimensions)
     if not device and not np.isfinite(queries).all():
         raise ValueError("queries must contain only finite coordinates")
     return queries, batch_shape
 
 
-def as_radii(r, batch_shape, p, *, device, keep_sign=False):
+@cuda.jit(cache=True)
+def _normalize_radii(source, mode, out):
+    """Convert radii to float64: absolute values (1), NaN for negatives (2) or as is."""
+    for position in range(cuda.grid(1), out.size, cuda.gridsize(1)):
+        value = float(source[position])
+        if mode == 1:
+            value = abs(value)
+        elif mode == 2 and value < 0:
+            value = np.nan
+        out[position] = value
+
+
+def as_radii(r, batch_shape, p, *, device, keep_sign=False, stream=None):
     """Broadcast radii to the query batch as float64 values on the host or device.
 
     Radii may be Python numbers or floating arrays of any precision; float32
@@ -148,39 +172,53 @@ def as_radii(r, batch_shape, p, *, device, keep_sign=False):
     are rejected. The magnitude is used for the Euclidean norm, like
     numba-kdtree. With ``keep_sign``, negative radii match nothing instead,
     like scikit-learn; they become NaN, which every search route treats as
-    empty.
+    empty. Device radii of the batch's size stay on the device; anything else
+    is prepared on the host and uploaded on ``stream`` when ``device`` is set.
     """
     dtype = getattr(r, "dtype", None)
     if isinstance(r, bool) or (dtype is not None and np.dtype(dtype).kind != "f"):
         raise TypeError(
             f"r must be a float or a floating array, got {dtype or type(r)}"
         )
-    xp = cp if device else np
-    if is_device_array(r) and not device:
-        r = cp.asnumpy(r)
-    radii = xp.broadcast_to(xp.asarray(r, dtype=xp.float64), batch_shape)
-    radii = xp.ascontiguousarray(radii).reshape(-1)
+    mode = 2 if keep_sign else int(p == 2.0)
+    if device and is_device_array(r) and r.size == int(np.prod(batch_shape)):
+        source = ascontiguous(r, stream).reshape(-1)
+        radii = empty(source.size, np.float64, stream=stream)
+        launch(
+            _normalize_radii,
+            source.size,
+            stream or default_stream(),
+            source,
+            mode,
+            radii,
+        )
+        return radii
+    if is_device_array(r):
+        r = as_host(r)
+    radii = np.broadcast_to(np.asarray(r, dtype=np.float64), batch_shape)
+    radii = np.ascontiguousarray(radii).reshape(-1)
     if keep_sign:
-        return xp.where(radii < 0, xp.nan, radii)
-    return xp.abs(radii) if p == 2.0 else radii
+        radii = np.where(radii < 0, np.nan, radii)
+    elif p == 2.0:
+        radii = np.abs(radii)
+    return to_device(radii, stream) if device else radii
 
 
 def check_output(buffer, shape, dtype):
-    """Return a caller-provided output as a CuPy array after checking it.
+    """Return a caller-provided output as a Numba device array after checking it.
 
     The buffer must implement the CUDA Array Interface, be writable,
-    C-contiguous, of the given shape and dtype, and live on the current device.
+    C-contiguous and of the given shape and dtype.
     """
     if not is_device_array(buffer):
         raise TypeError("output buffers must be CUDA arrays")
     if buffer.__cuda_array_interface__["data"][1]:
         raise ValueError("output buffers must be writable")
-    result = cp.asarray(buffer)
+    result = as_device_array(buffer)
     if (
         result.shape != tuple(shape)
         or result.dtype != dtype
-        or not result.flags.c_contiguous
-        or result.device.id != cp.cuda.Device().id
+        or not result.is_c_contiguous()
     ):
         raise ValueError(
             f"output must be a C-contiguous {np.dtype(dtype)} device array "
@@ -190,9 +228,9 @@ def check_output(buffer, shape, dtype):
 
 
 def check_disjoint(*arrays):
-    """Raise if any two CuPy arrays share memory."""
+    """Raise if any two device arrays share memory."""
     spans = sorted(
-        (array.data.ptr, array.data.ptr + array.nbytes)
+        (pointer(array), pointer(array) + array.size * array.dtype.itemsize)
         for array in arrays
         if array.size
     )
