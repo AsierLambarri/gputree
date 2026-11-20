@@ -222,6 +222,27 @@ def _scan(points, ids, start, stop, point, bound, inclusive, k, mode, dimensions
     return (first, first_id, second, second_id), limit, outer
 
 
+@cuda.jit(device=True, inline=True)
+def _store_ranking(ranking, query, lane, k, mode, distances, indices, counts):
+    """Write one query's ranked neighbors from the warp's registers to global memory.
+
+    Lane ``i`` holds rank ``i`` in the first run and rank ``i + 32`` in the
+    second. Missing entries are stored as ``(inf, -1)``.
+    """
+    first, first_id, second, second_id = ranking
+    found = cuda.popc(cuda.ballot_sync(FULL_MASK, lane < k and first_id != MISSING))
+    if mode == TWO_RUNS:
+        found += cuda.popc(cuda.ballot_sync(FULL_MASK, lane + 32 < k and second_id != MISSING))
+    if lane == 0:
+        counts[query] = found
+    if lane < k:
+        distances[query, lane] = first
+        indices[query, lane] = -1 if first_id == MISSING else first_id
+    if mode == TWO_RUNS and lane + 32 < k:
+        distances[query, lane + 32] = second
+        indices[query, lane + 32] = -1 if second_id == MISSING else second_id
+
+
 @cache
 def _nearest_kernel(mode, dimensions):
     """Return the k-NN kernel for one ranking layout and dimension."""
@@ -308,18 +329,7 @@ def _nearest_kernel(mode, dimensions):
                     level += 1
                     break
 
-        first, first_id, second, second_id = ranking
-        found = cuda.popc(cuda.ballot_sync(FULL_MASK, lane < k and first_id != MISSING))
-        if mode == TWO_RUNS:
-            found += cuda.popc(cuda.ballot_sync(FULL_MASK, lane + 32 < k and second_id != MISSING))
-        if lane == 0:
-            counts[query] = found
-        if lane < k:
-            distances[query, lane] = first
-            indices[query, lane] = -1 if first_id == MISSING else first_id
-        if mode == TWO_RUNS and lane + 32 < k:
-            distances[query, lane + 32] = second
-            indices[query, lane + 32] = -1 if second_id == MISSING else second_id
+        _store_ranking(ranking, query, lane, k, mode, distances, indices, counts)
 
     return search
 

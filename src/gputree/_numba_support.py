@@ -118,6 +118,8 @@ def _construct(data, leafsize=10, compact=False, balanced=False, root_bbox=None)
     result_type = tree_type(types.float32 if getattr(data, "dtype", None) == types.float32 else types.float64)
 
     def implementation(data, leafsize=10, compact=False, balanced=False, root_bbox=None):
+
+        """Build the tree in object mode."""
         with objmode(tree=result_type):
             tree = KDTree(data, leafsize, compact, balanced, root_bbox)
         return tree  # noqa: RET504  (objmode needs a named result)
@@ -166,6 +168,8 @@ def _query(tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=np.inf):
     count_type = types.Array(types.int64, 1, "C")
 
     def implementation(tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=np.inf):
+
+        """Search on the CPU when the routing rule allows, else call the Python tree."""
         queries = _host_queries(X, tree._dimensions, dtype)
         _check_options(p, eps)
         if k < 1:
@@ -191,6 +195,8 @@ def _query_radius(tree, X, r, p=2.0, eps=0.0, return_sorted=False, return_length
     rows_type = types.ListType(types.Array(types.int64, 1, "C"))
 
     def implementation(tree, X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False):
+
+        """Search on the CPU when the routing rule allows, else call the Python tree."""
         queries = _host_queries(X, tree._dimensions, dtype)
         _check_options(p, eps)
         radii = np.broadcast_to(np.asarray(r, dtype=np.float64), (queries.shape[0],)).copy()
@@ -218,9 +224,11 @@ def _object_mode_attribute(name, result_type):
 
     @overload_attribute(KDTreeNumbaType, name)
     def getter(tree):
+        """Compile the attribute read for one tree type."""
         typ = result_type(tree)
 
         def implementation(tree):
+            """Read the attribute from the Python tree in object mode."""
             with objmode(value=typ):
                 value = getattr(tree, name)
             return value  # noqa: RET504  (objmode needs a named result)

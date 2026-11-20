@@ -14,7 +14,8 @@ route returns bit-identical results.
 | `cuda.py` | Public CUDA interface: device-resident batches, device functions, `build_block`. |
 | `_config.py` | `set_config`, `get_config` and `config_context`, modeled on scikit-learn. |
 | `_validation.py` | Conversion and checks of user input. |
-| `_engine.py` | `Engine`: owns the heap, streams, buffer lifetimes, derived data and route dispatch. |
+| `_engine.py` | `Engine`: owns the heap, streams, buffer lifetimes, derived data and nearest-neighbor dispatch. |
+| `_radius_search.py`, `_results.py` | Radius counts, lists and CSR results (a mixin of `Engine`), plus the result type and small helpers. |
 | `_routing.py` | Picks the search route for each call. |
 | `_build.py` | Heap construction: GPU level-by-level sort, block-level builds and the CPU builder. |
 | `_arithmetic.py` | Exact distances and the conservative screening thresholds. |
