@@ -74,14 +74,45 @@ class KDTree(TreeAdapter):
         self._engine = Engine(data, dtype=np.float64, leafsize=leafsize, compact=compact_nodes,
                               balanced=balanced_tree)
 
-    data = property(lambda self: self._engine.data)
-    leafsize = property(lambda self: self._engine.leafsize)
-    m = property(lambda self: self._engine.m)
-    n = property(lambda self: self._engine.n)
-    size = property(lambda self: self._engine.n)
-    mins = property(lambda self: self._engine.bbox[0].copy())
-    maxes = property(lambda self: self._engine.bbox[1].copy())
-    indices = property(lambda self: self._engine.host_arrays()[1].copy())
+    @property
+    def data(self):
+        """ndarray, shape (n, m): the indexed points."""
+        return self._engine.data
+
+    @property
+    def leafsize(self):
+        """int: the ``leafsize`` given at construction."""
+        return self._engine.leafsize
+
+    @property
+    def m(self):
+        """int: the dimension of the points."""
+        return self._engine.m
+
+    @property
+    def n(self):
+        """int: the number of points."""
+        return self._engine.n
+
+    @property
+    def size(self):
+        """int: the number of tree nodes, equal to ``n``."""
+        return self._engine.n
+
+    @property
+    def mins(self):
+        """ndarray, shape (m,): the lower corner of the bounding box."""
+        return self._engine.bbox[0].copy()
+
+    @property
+    def maxes(self):
+        """ndarray, shape (m,): the upper corner of the bounding box."""
+        return self._engine.bbox[1].copy()
+
+    @property
+    def indices(self):
+        """ndarray of int64, shape (n,): the original index of every tree node."""
+        return self._engine.host_arrays()[1].copy()
 
     def query(self, x, k=1, eps=0, p=2, distance_upper_bound=inf, workers=1):
         """Query the tree for nearest neighbors.
@@ -169,6 +200,6 @@ class KDTree(TreeAdapter):
         sort = bool(batch_shape) if return_sorted is None else bool(return_sorted)
         offsets, matches = self._engine.radius_lists(queries, radii, p, sort=sort)
         rows = np.empty(len(queries), dtype=object)
-        for row, (start, stop) in enumerate(zip(offsets[:-1], offsets[1:])):
+        for row, (start, stop) in enumerate(zip(offsets[:-1], offsets[1:], strict=True)):
             rows[row] = matches[start:stop].tolist()
         return rows.reshape(batch_shape)[()]

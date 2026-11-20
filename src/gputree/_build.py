@@ -19,9 +19,7 @@ from math import inf
 
 import cupy as cp
 import numpy as np
-from numba import cuda, int32, int64
-
-from numba import njit
+from numba import cuda, int32, int64, njit
 
 from ._cuda_utils import as_numba, numba_stream
 from ._jit import jitable

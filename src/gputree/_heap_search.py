@@ -11,9 +11,9 @@ import numpy as np
 from numba import cuda, njit, prange, types
 from numba.typed import List
 
+from ._arithmetic import distance
 from ._cuda_utils import as_numba, numba_stream
 from ._jit import jitable
-from ._arithmetic import distance
 from ._traversal import DeviceView, nearest, nearest_k, radius_count, radius_next
 
 

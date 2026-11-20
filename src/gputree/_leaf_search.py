@@ -14,7 +14,7 @@ distance. k-NN candidates are ranked by ``(distance, original index)`` in one
 or two sorted register runs of 32 entries.
 """
 
-from functools import lru_cache
+from functools import cache
 from math import inf
 
 from numba import cuda, int32, int64, uint32
@@ -222,7 +222,7 @@ def _scan(points, ids, start, stop, point, bound, inclusive, k, mode, dimensions
     return (first, first_id, second, second_id), limit, outer
 
 
-@lru_cache(maxsize=None)
+@cache
 def _nearest_kernel(mode, dimensions):
     @cuda.jit(cache=True)
     def search(points, ids, ranges, lower, upper, heap, axes, depth, queries, k, bound,
@@ -393,7 +393,7 @@ def _radius_walk(points, ids, ranges, lower, upper, depth, point, radius, lane, 
     return slot
 
 
-@lru_cache(maxsize=None)
+@cache
 def _count_kernel(dimensions):
     @cuda.jit(cache=True)
     def count(points, ids, ranges, lower, upper, depth, queries, radii, counts):
@@ -411,7 +411,7 @@ def _count_kernel(dimensions):
     return count
 
 
-@lru_cache(maxsize=None)
+@cache
 def _fill_kernel(dimensions):
     @cuda.jit(cache=True)
     def fill(points, ids, ranges, lower, upper, depth, queries, radii, offsets, output):

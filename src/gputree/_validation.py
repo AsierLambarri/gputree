@@ -159,6 +159,6 @@ def check_output(buffer, shape, dtype):
 def check_disjoint(*arrays):
     """Raise if any two CuPy arrays share memory."""
     spans = sorted((array.data.ptr, array.data.ptr + array.nbytes) for array in arrays if array.size)
-    for (_, end), (start, _) in zip(spans[:-1], spans[1:]):
+    for (_, end), (start, _) in zip(spans[:-1], spans[1:], strict=True):
         if end > start:
             raise ValueError("input and output buffers must not overlap")

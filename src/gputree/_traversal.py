@@ -271,9 +271,9 @@ def radius_next(view, point, r, node=0, previous=-1, depth=0, p=2.0):
     while 0 <= node < size:
         index = -1
         entering = previous == (node - 1) // 2
-        if entering and not _screened_out(points, node, point, p, outer_limit):
-            if distance(points, node, point, p) <= radius:
-                index = indices[node]
+        matches = entering and not _screened_out(points, node, point, p, outer_limit)
+        if matches and distance(points, node, point, p) <= radius:
+            index = indices[node]
         node, previous, depth = step(points, axes, size, point, node, previous, depth, plane_limit)
         if index >= 0:
             return index, node, previous, depth

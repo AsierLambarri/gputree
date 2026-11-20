@@ -13,7 +13,7 @@ tree and reading ``data``, ``idx`` and ``root_bbox`` also use object mode,
 because the tree owns CuPy arrays, which are Python objects.
 """
 
-from functools import lru_cache
+from functools import cache
 
 import numpy as np
 from numba import njit, objmode, types
@@ -47,7 +47,7 @@ class KDTreeNumbaType(types.Type):
         return tree_type, (self.dtype,)
 
 
-@lru_cache(maxsize=None)
+@cache
 def tree_type(dtype):
     """Return the Numba type for trees with coordinates of Numba type ``dtype``."""
     return KDTreeNumbaType(dtype)
@@ -113,7 +113,7 @@ def _construct(data, leafsize=10, compact=False, balanced=False, root_bbox=None)
     def implementation(data, leafsize=10, compact=False, balanced=False, root_bbox=None):
         with objmode(tree=result_type):
             tree = KDTree(data, leafsize, compact, balanced, root_bbox)
-        return tree
+        return tree  # noqa: RET504  (objmode needs a named result)
 
     return implementation
 
@@ -191,7 +191,7 @@ def _query_radius(tree, X, r, p=2.0, eps=0.0, return_sorted=False, return_length
             return radius_rows_host(tree._points, tree._ids, tree._axes, queries, radii, p, return_sorted)
         with objmode(rows=rows_type):
             rows = tree.query_radius(queries, radii, p, eps, return_sorted, return_length)
-        return rows
+        return rows  # noqa: RET504  (objmode needs a named result)
 
     return implementation
 
@@ -209,7 +209,7 @@ def _object_mode_attribute(name, result_type):
         def implementation(tree):
             with objmode(value=typ):
                 value = getattr(tree, name)
-            return value
+            return value  # noqa: RET504  (objmode needs a named result)
 
         return implementation
 

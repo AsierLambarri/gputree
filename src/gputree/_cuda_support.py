@@ -17,6 +17,7 @@ class _TreeArgument:
     """
 
     def prepare_args(self, ty, val, stream, retr):
+        """Swap a tree argument for its device view, ordered on ``stream``."""
         if isinstance(val, TreeAdapter):
             engine = val._engine
             engine.use_stream(stream)

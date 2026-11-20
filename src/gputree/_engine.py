@@ -297,10 +297,13 @@ class Engine:
         shapes = ((n_queries, k), (n_queries, k), (n_queries,))
         dtypes = (self.dtype, np.int64, np.int64)
         if out is None:
-            return tuple(cp.empty(shape, dtype) for shape, dtype in zip(shapes, dtypes))
+            return tuple(cp.empty(shape, dtype) for shape, dtype in zip(shapes, dtypes, strict=True))
         if len(out) != 3:
             raise ValueError("out must be a tuple (distances, indices, counts)")
-        outputs = tuple(check_output(buffer, shape, dtype) for buffer, shape, dtype in zip(out, shapes, dtypes))
+        outputs = tuple(
+            check_output(buffer, shape, dtype)
+            for buffer, shape, dtype in zip(out, shapes, dtypes, strict=True)
+        )
         check_disjoint(queries, *outputs)
         return outputs
 
@@ -382,8 +385,10 @@ class Engine:
         with stream:
             device_queries, device_radii = cp.asarray(queries), cp.asarray(radii)
             caller_offsets = offsets is not None
-            offsets = check_output(offsets, (n_queries + 1,), np.int64) if caller_offsets else \
-                cp.empty(n_queries + 1, dtype=np.int64)
+            if caller_offsets:
+                offsets = check_output(offsets, (n_queries + 1,), np.int64)
+            else:
+                offsets = cp.empty(n_queries + 1, dtype=np.int64)
             if indices is not None:
                 if not hasattr(indices, "__cuda_array_interface__") or len(indices.shape) != 1:
                     raise ValueError("indices must be a one-dimensional CUDA buffer")
@@ -433,6 +438,7 @@ class Engine:
         self.leafsize, self.compact, self.balanced = options
         points, ids, axes, bbox = (cp.asnumpy(array) for array in arrays)
         self._install(bbox, host=(points, ids, axes))
+
 
 def builds_on_host(n_points):
     """Whether a tree of ``n_points`` from host data is built on the CPU."""

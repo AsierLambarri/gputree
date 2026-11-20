@@ -18,7 +18,7 @@ def as_cupy_stream(stream=None):
     """
     if stream is None:
         return cp.cuda.get_current_stream()
-    if isinstance(stream, (cp.cuda.Stream, cp.cuda.ExternalStream)):
+    if isinstance(stream, cp.cuda.Stream | cp.cuda.ExternalStream):
         return stream
     handle = getattr(stream, "handle", stream)
     handle = getattr(handle, "value", handle)

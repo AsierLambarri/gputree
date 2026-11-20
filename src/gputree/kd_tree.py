@@ -20,6 +20,7 @@ from ._validation import (
     is_device_array,
 )
 
+
 class KDTree(TreeAdapter):
     """Exact k-d tree on an NVIDIA GPU with the interface of ``numba_kdtree.KDTree``.
 
