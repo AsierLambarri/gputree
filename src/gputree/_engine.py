@@ -1,8 +1,8 @@
 """Device storage, construction and query dispatch shared by the public trees.
 
-The public classes in :mod:`gputree.kd_tree`, :mod:`gputree.scipy` and
-:mod:`gputree.sklearn` validate arguments and format results. They delegate
-everything else to one :class:`Engine`, which owns
+The public classes in :mod:`gputree.kd_tree` and :mod:`gputree.sklearn`
+validate arguments and format results. They delegate everything else to one
+:class:`Engine`, which owns
 
 * the canonical heap (``points``, ``ids``, ``axes``), built on the GPU, or on
   the CPU for small host inputs and uploaded on first GPU use,

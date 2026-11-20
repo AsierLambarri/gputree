@@ -47,7 +47,6 @@ class KDTree(TreeAdapter):
 
     See Also
     --------
-    gputree.scipy.KDTree : The same tree with SciPy's interface.
     gputree.sklearn.KDTree : The same tree with scikit-learn's interface.
 
     Notes

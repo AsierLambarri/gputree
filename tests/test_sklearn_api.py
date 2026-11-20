@@ -1,4 +1,4 @@
-"""The SciPy and scikit-learn compatible interfaces."""
+"""The scikit-learn compatible interface and configuration."""
 
 import unittest
 
@@ -7,60 +7,12 @@ from scipy.spatial import KDTree as SciPyKDTree
 
 import gputree
 from _support import brute_radius, require_gpu
-from gputree.scipy import KDTree as GPUSciPyKDTree
 from gputree.sklearn import KDTree as GPUSklearnKDTree
 
 try:
     from sklearn.neighbors import KDTree as SklearnKDTree
 except ImportError:  # pragma: no cover
     SklearnKDTree = None
-
-
-@require_gpu
-class SciPyInterface(unittest.TestCase):
-    def setUp(self):
-        rng = np.random.default_rng(41)
-        self.data = rng.random((400, 3))
-        self.queries = rng.random((3, 4, 3))
-        self.expected, self.actual = SciPyKDTree(self.data), GPUSciPyKDTree(self.data)
-
-    def test_query_shapes_ranks_and_bounds(self):
-        for k in (1, 3, [1, 4], [2, 500]):
-            for x in (self.queries[0, 0], self.queries):
-                with self.subTest(k=k, shape=np.shape(x)):
-                    want = self.expected.query(x, k, p=1.5, distance_upper_bound=0.3)
-                    got = self.actual.query(x, k, p=1.5, distance_upper_bound=0.3, workers=-1)
-                    np.testing.assert_allclose(got[0], want[0])
-                    np.testing.assert_array_equal(got[1], want[1])
-        self.assertEqual(self.actual.query(np.empty((2, 0, 3)))[0].shape, (2, 0))
-
-    def test_query_ball_point(self):
-        for radius in (0.0, 0.2, [0.1, 0.2, 0.3, 0.4]):
-            want = self.expected.query_ball_point(self.queries, radius)
-            got = self.actual.query_ball_point(self.queries, radius)
-            self.assertEqual(got.tolist(), want.tolist())
-            np.testing.assert_array_equal(self.actual.query_ball_point(self.queries, radius, return_length=True),
-                                          self.expected.query_ball_point(self.queries, radius, return_length=True))
-        single = self.actual.query_ball_point(self.queries[0, 0], 0.3)
-        self.assertIsInstance(single, list)
-        self.assertEqual(sorted(single), sorted(self.expected.query_ball_point(self.queries[0, 0], 0.3)))
-
-    def test_attributes_and_errors(self):
-        self.assertEqual((self.actual.n, self.actual.m, self.actual.size), (400, 3, 400))
-        np.testing.assert_array_equal(self.actual.mins, self.data.min(0))
-        np.testing.assert_array_equal(self.actual.maxes, self.data.max(0))
-        np.testing.assert_array_equal(self.actual.data, self.data)
-        with self.assertRaises(NotImplementedError):
-            GPUSciPyKDTree(self.data, boxsize=1.0)
-        with self.assertRaisesRegex(ValueError, "last axis"):
-            self.actual.query(np.zeros(2))
-        with self.assertRaises(ValueError):
-            self.actual.query(self.queries, k=[0])
-        with self.assertRaises(ValueError):
-            self.actual.query(self.queries, workers=0)
-        empty = GPUSciPyKDTree(np.empty((0, 2)))
-        self.assertEqual(empty.query(np.zeros(2)), (np.inf, 0))
-        self.assertEqual(empty.query_ball_point(np.zeros(2), 1.0), [])
 
 
 @require_gpu

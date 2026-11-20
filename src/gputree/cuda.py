@@ -48,7 +48,7 @@ def device_view(tree, stream=None):
 
     Parameters
     ----------
-    tree : gputree.KDTree, gputree.scipy.KDTree or gputree.sklearn.KDTree
+    tree : gputree.KDTree or gputree.sklearn.KDTree
         The tree.
     stream : optional
         The stream of the kernel that will read the view. It is ordered after

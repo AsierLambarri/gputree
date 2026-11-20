@@ -1,10 +1,9 @@
 """Exact k-d trees on NVIDIA GPUs for Python, Numba and CUDA kernels.
 
-Three interfaces share one GPU implementation:
+Two interfaces share one GPU implementation:
 
 - :class:`gputree.KDTree` follows ``numba_kdtree.KDTree`` and can be passed
   to, built in and returned from ``@numba.njit`` functions;
-- :class:`gputree.scipy.KDTree` follows :class:`scipy.spatial.KDTree`;
 - :class:`gputree.sklearn.KDTree` follows :class:`sklearn.neighbors.KDTree`.
 
 :mod:`gputree.cuda` keeps batches on the device and provides device

@@ -19,7 +19,6 @@ Three interfaces share one implementation:
 | Class | Follows | Typical use |
 | --- | --- | --- |
 | `gputree.KDTree` | `numba_kdtree.KDTree` | Drop-in replacement, including inside `@njit` code |
-| `gputree.scipy.KDTree` | `scipy.spatial.KDTree` | `query` and `query_ball_point` |
 | `gputree.sklearn.KDTree` | `sklearn.neighbors.KDTree` | `query` and `query_radius` |
 
 `gputree.cuda` keeps whole batches on the GPU and provides device functions
@@ -120,19 +119,15 @@ Differences from numba-kdtree:
   number of points.
 - `eps` is validated but the search stays exact.
 
-## The SciPy and scikit-learn interfaces
+## The scikit-learn interface
 
 ```python
-from gputree.scipy import KDTree as SciPyKDTree
 from gputree.sklearn import KDTree as SklearnKDTree
 
-distance, index = SciPyKDTree(points).query(points[0], k=[1, 3])
 counts = SklearnKDTree(points, metric="manhattan").query_radius(points[:5], 0.05, count_only=True)
 ```
 
-Both convert coordinates to float64. The SciPy class supports `query` and
-`query_ball_point`, but not periodic boxes or tree-to-tree queries. The
-scikit-learn class supports `query` and `query_radius` for Minkowski metrics,
+It converts coordinates to float64 and supports `query` and `query_radius` for Minkowski metrics,
 but not kernel density or two-point correlation.
 
 ## Device-resident batches

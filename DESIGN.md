@@ -10,7 +10,7 @@ route returns bit-identical results.
 
 | Module | Role |
 | --- | --- |
-| `kd_tree.py`, `scipy.py`, `sklearn.py` | Public classes. They validate arguments, call the engine and format results for their library. |
+| `kd_tree.py`, `sklearn.py` | Public classes. They validate arguments, call the engine and format results for their library. |
 | `cuda.py` | Public CUDA interface: device-resident batches, device functions, `build_block`. |
 | `_config.py` | `set_config`, `get_config` and `config_context`, modeled on scikit-learn. |
 | `_validation.py` | Conversion and checks of user input. |
