@@ -6,10 +6,9 @@ import numpy as np
 from scipy.spatial import KDTree as SciPyKDTree
 
 import gputree
+from _support import brute_radius, require_gpu
 from gputree.scipy import KDTree as GPUSciPyKDTree
 from gputree.sklearn import KDTree as GPUSklearnKDTree
-
-from _support import brute_radius, require_gpu
 
 try:
     from sklearn.neighbors import KDTree as SklearnKDTree
@@ -91,7 +90,7 @@ class SklearnInterface(unittest.TestCase):
         indices = self.tree.query_radius(self.queries, 0.2)
         self.assertEqual([sorted(row.tolist()) for row in indices], [row.tolist() for row in expected])
         indices, distances = self.tree.query_radius(self.queries, 0.2, return_distance=True, sort_results=True)
-        for row, row_distances, query in zip(indices, distances, self.queries):
+        for row, row_distances, query in zip(indices, distances, self.queries, strict=True):
             np.testing.assert_allclose(row_distances, np.linalg.norm(self.data[row] - query, axis=1))
             self.assertTrue(np.all(np.diff(row_distances) >= 0))
         self.assertEqual(self.tree.query_radius(self.queries[:1], -1.0, count_only=True).tolist(), [0])

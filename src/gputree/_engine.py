@@ -12,7 +12,6 @@ everything else to one :class:`Engine`, which owns
 """
 
 import threading
-from dataclasses import dataclass
 
 import cupy as cp
 import numpy as np
@@ -22,6 +21,7 @@ from ._build import bounding_box, build_heap, build_heap_host, split_axes
 from ._config import get_config
 from ._cuda_utils import as_cupy_stream, as_numba, check_device, wait_for
 from ._leaf_index import build_leaf_index
+from ._results import RadiusCSR, reported_bounding_box, sort_rows
 from ._routing import nearest_route, radius_route
 from ._traversal import DeviceView
 from ._validation import as_points, check_disjoint, check_output, check_positive_int, floating_dtype
@@ -30,29 +30,6 @@ PICKLE_VERSION = 1
 
 HOST_BUILD_LIMIT = 2**13
 """Largest tree built on the CPU from host data while the host fallback is on."""
-
-
-@dataclass(frozen=True)
-class RadiusCSR:
-    """Radius matches of a batch of queries in compressed sparse row form.
-
-    Attributes
-    ----------
-    offsets : cupy.ndarray of int64, shape (queries + 1,)
-        Matches of query ``i`` are ``indices[offsets[i]:offsets[i + 1]]``.
-    indices : cupy.ndarray of int64
-        Original indices of the matches. When the buffer is too small, it is
-        left untouched and ``overflow`` is set.
-    required : cupy.ndarray of int64, shape (1,)
-        Total number of matches.
-    overflow : cupy.ndarray of bool, shape (1,)
-        Whether ``required`` exceeds the size of ``indices``.
-    """
-
-    offsets: cp.ndarray
-    indices: cp.ndarray
-    required: cp.ndarray
-    overflow: cp.ndarray
 
 
 class Engine:
@@ -76,6 +53,7 @@ class Engine:
     """
 
     def __init__(self, data, *, dtype=None, leafsize=10, compact=False, balanced=False, root_bbox=None):
+        """Validate the input and build the heap on the CPU or the GPU."""
         self.leafsize = check_positive_int(leafsize, "leafsize")
         self.compact = bool(compact)
         self.balanced = bool(balanced)
@@ -95,16 +73,17 @@ class Engine:
         upper = source.max(axis=0) if n else np.zeros(m, source.dtype)
         axes = split_axes(lower, upper, n.bit_length(), self.compact)
         ids = build_heap_host(source, axes)
-        self._install(_bounding_box(root_bbox, lower, upper), host=(source[ids], ids, axes))
+        self._install(reported_bounding_box(root_bbox, lower, upper), host=(source[ids], ids, axes))
 
     def _build_on_device(self, source, root_bbox):
+        """Build the heap on the GPU and keep it there."""
         check_device(cp.cuda.Device().id)
         stream = cp.cuda.get_current_stream()
         lower, upper, finite = bounding_box(source, stream)
         if not finite:
             raise ValueError("data must contain only finite coordinates")
         arrays = build_heap(source, lower, upper, compact=self.compact, balanced=self.balanced, stream=stream)
-        self._install(_bounding_box(root_bbox, lower, upper), device=arrays, stream=stream, owners=(source,))
+        self._install(reported_bounding_box(root_bbox, lower, upper), device=arrays, stream=stream, owners=(source,))
 
     def _install(self, bbox, *, host=None, device=None, stream=None, owners=()):
         """Adopt heap arrays held on the host, on the device, or both."""
@@ -122,6 +101,7 @@ class Engine:
             self._adopt_device(device, stream, owners)
 
     def _adopt_device(self, arrays, stream, owners=()):
+        """Record the device arrays, their readiness event and a kernel-argument view."""
         self.device_id = cp.cuda.Device().id
         self._view = DeviceView(*as_numba(*arrays))
         self._ready = stream.record()
@@ -294,6 +274,7 @@ class Engine:
         return distances, indices, counts
 
     def _nearest_outputs(self, n_queries, k, out, queries):
+        """Allocate or validate the ``(distances, indices, counts)`` outputs of a k-NN batch."""
         shapes = ((n_queries, k), (n_queries, k), (n_queries,))
         dtypes = (self.dtype, np.int64, np.int64)
         if out is None:
@@ -327,6 +308,7 @@ class Engine:
         return counts
 
     def _count_device(self, route, queries, radii, p, stream):
+        """Count radius matches on the device with the given route."""
         counts = cp.empty(len(queries), dtype=cp.int64)
         if route == "leaf":
             _leaf_search.count(self.leaf_index(stream), queries, radii, counts, stream)
@@ -428,10 +410,12 @@ class Engine:
     # Pickling ----------------------------------------------------------------------
 
     def __getstate__(self):
+        """Return the version 1 pickle state with host arrays."""
         options = (self.leafsize, self.compact, self.balanced)
         return PICKLE_VERSION, options, (*self.host_arrays(), self.bbox)
 
     def __setstate__(self, state):
+        """Restore a pickled tree; arrays stay on the host until a GPU route needs them."""
         version, options, arrays = state
         if version != PICKLE_VERSION:
             raise ValueError(f"unsupported gputree pickle version {version}")
@@ -446,33 +430,4 @@ def builds_on_host(n_points):
     return n_points <= HOST_BUILD_LIMIT and config["host_fallback"] and config["route"] in ("auto", "host")
 
 
-def _bounding_box(root_bbox, lower, upper):
-    """Return the tree's reported box: ``root_bbox`` if given, else the data's."""
-    if root_bbox is None:
-        return np.stack((lower, upper))
-    return _check_root_bbox(root_bbox, lower, upper, lower.dtype)
-
-
-def _check_root_bbox(root_bbox, lower, upper, dtype):
-    bbox = np.asarray(cp.asnumpy(root_bbox) if hasattr(root_bbox, "__cuda_array_interface__") else root_bbox,
-                      dtype=dtype)
-    if bbox.shape != (2, len(lower)):
-        raise ValueError(f"root_bbox must have shape (2, {len(lower)}), got {bbox.shape}")
-    if not (bbox[0] <= bbox[1]).all() or not ((bbox[0] <= lower).all() and (upper <= bbox[1]).all()):
-        raise ValueError("root_bbox must enclose the data")
-    return bbox
-
-
-def sort_rows(offsets, indices, n_points):
-    """Sort every CSR row of original indices in place, on the host or device.
-
-    Rows are sorted together with one integer key ``row * n_points + index``,
-    which one radix sort orders on the GPU.
-    """
-    xp = cp.get_array_module(indices)
-    if not len(indices):
-        return
-    rows = xp.searchsorted(offsets[1:], xp.arange(len(indices)), side="right")
-    keys = rows * n_points + indices
-    keys.sort()
-    indices[...] = keys - rows * n_points
+__all__ = ["Engine", "RadiusCSR"]

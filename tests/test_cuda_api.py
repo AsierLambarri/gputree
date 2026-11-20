@@ -8,9 +8,8 @@ import numpy as np
 from numba import cuda, float64, int64, njit
 
 import gputree
-from gputree import cuda as gpu
-
 from _support import brute_nearest, brute_radius, require_gpu, tricky_points
+from gputree import cuda as gpu
 
 K = 5
 
@@ -125,7 +124,7 @@ class DeviceBatches(unittest.TestCase):
         distances, indices, counts = gpu.query_device(self.tree, self.queries, k=4)
         out = (cp.empty((300, 4), cp.float32), cp.empty((300, 4), cp.int64), cp.empty(300, cp.int64))
         result = gpu.query_device(self.tree, self.queries, k=4, out=out)
-        self.assertTrue(all(a is b or a.data.ptr == b.data.ptr for a, b in zip(result, out)))
+        self.assertTrue(all(a is b or a.data.ptr == b.data.ptr for a, b in zip(result, out, strict=True)))
         np.testing.assert_array_equal(out[1].get(), indices.get())
         with self.assertRaisesRegex(ValueError, "C-contiguous"):
             gpu.query_device(self.tree, self.queries, k=4, out=(out[0][:, :2],) + out[1:])

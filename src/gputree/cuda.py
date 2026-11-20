@@ -24,7 +24,7 @@ import cupy as cp
 
 from ._build import build_block, build_block_into
 from ._cuda_support import tree_argument
-from ._engine import RadiusCSR
+from ._results import RadiusCSR
 from ._routing import nearest_route, radius_route
 from ._traversal import DeviceView, nearest, nearest_k, radius_count, radius_next
 from ._validation import (

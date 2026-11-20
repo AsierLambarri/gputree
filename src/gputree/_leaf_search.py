@@ -224,6 +224,8 @@ def _scan(points, ids, start, stop, point, bound, inclusive, k, mode, dimensions
 
 @cache
 def _nearest_kernel(mode, dimensions):
+    """Return the k-NN kernel for one ranking layout and dimension."""
+
     @cuda.jit(cache=True)
     def search(points, ids, ranges, lower, upper, heap, axes, depth, queries, k, bound,
                distances, indices, counts):
@@ -395,6 +397,8 @@ def _radius_walk(points, ids, ranges, lower, upper, depth, point, radius, lane, 
 
 @cache
 def _count_kernel(dimensions):
+    """Return the radius-count kernel for one dimension."""
+
     @cuda.jit(cache=True)
     def count(points, ids, ranges, lower, upper, depth, queries, radii, counts):
         thread = cuda.grid(1)
@@ -413,6 +417,8 @@ def _count_kernel(dimensions):
 
 @cache
 def _fill_kernel(dimensions):
+    """Return the radius-list kernel for one dimension."""
+
     @cuda.jit(cache=True)
     def fill(points, ids, ranges, lower, upper, depth, queries, radii, offsets, output):
         thread = cuda.grid(1)

@@ -5,9 +5,8 @@ import unittest
 import numpy as np
 
 import gputree
-from gputree import cuda as gpu
-
 from _support import ROUTES, brute_nearest, brute_radius, query_points, require_gpu, tricky_points
+from gputree import cuda as gpu
 
 SIZES = (1, 5, 63, 64, 65, 1000, 4097)
 

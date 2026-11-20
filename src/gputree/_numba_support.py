@@ -40,10 +40,12 @@ class KDTreeNumbaType(types.Type):
     """Numba type of :class:`gputree.KDTree` with float32 or float64 coordinates."""
 
     def __init__(self, dtype):
+        """Create the type for coordinates of Numba type ``dtype``."""
         self.dtype = dtype
         super().__init__(name=f"gputree.KDTree({dtype})")
 
     def __reduce__(self):
+        """Pickle the type by its dtype so cached kernels can be reloaded."""
         return tree_type, (self.dtype,)
 
 
@@ -55,12 +57,14 @@ def tree_type(dtype):
 
 @typeof_impl.register(KDTree)
 def _typeof_tree(tree, context):
+    """Give :class:`gputree.KDTree` instances their Numba type."""
     return tree_type(types.float32 if tree._engine.dtype == np.float32 else types.float64)
 
 
 @register_model(KDTreeNumbaType)
 class _TreeModel(models.StructModel):
     def __init__(self, manager, fe_type):
+        """Create the type for coordinates of Numba type ``dtype``."""
         members = [
             ("owner", types.MemInfoPointer(types.voidptr)),
             ("size", types.int64),
@@ -78,6 +82,7 @@ for _member in ("size", "dimensions", "points", "ids", "axes"):
 
 @unbox(KDTreeNumbaType)
 def _unbox_tree(typ, obj, c):
+    """Unbox a Python tree into its owner reference and host heap arrays."""
     tree = cgutils.create_struct_proxy(typ)(c.context, c.builder)
     member_types = (types.int64, types.int64, types.Array(typ.dtype, 2, "C"),
                     types.Array(types.int64, 1, "C"), types.Array(types.int64, 1, "C"))
@@ -99,6 +104,7 @@ def _unbox_tree(typ, obj, c):
 
 @box(KDTreeNumbaType)
 def _box_tree(typ, value, c):
+    """Box a compiled tree back into the Python object it came from."""
     tree = cgutils.create_struct_proxy(typ)(c.context, c.builder, value=value)
     obj = c.context.nrt.meminfo_data(c.builder, tree.owner)
     c.pyapi.incref(obj)
@@ -108,6 +114,7 @@ def _box_tree(typ, value, c):
 
 @overload(KDTree)
 def _construct(data, leafsize=10, compact=False, balanced=False, root_bbox=None):
+    """Compile ``KDTree(...)`` inside ``@njit`` code as an object-mode call."""
     result_type = tree_type(types.float32 if getattr(data, "dtype", None) == types.float32 else types.float64)
 
     def implementation(data, leafsize=10, compact=False, balanced=False, root_bbox=None):
@@ -120,6 +127,7 @@ def _construct(data, leafsize=10, compact=False, balanced=False, root_bbox=None)
 
 @njit
 def _host_queries(X, dimensions, dtype):
+    """Convert and check query points for the native CPU search."""
     queries = np.ascontiguousarray(np.asarray(X, dtype=dtype))
     if queries.size % dimensions:
         raise ValueError("query size is not a multiple of the tree dimension")
@@ -131,6 +139,7 @@ def _host_queries(X, dimensions, dtype):
 
 @njit
 def _check_options(p, eps):
+    """Validate the Minkowski norm and the approximation tolerance."""
     if not p >= 1.0:
         raise ValueError("p must be in [1, inf]")
     if not eps >= 0.0:
@@ -150,6 +159,7 @@ def _on_host(tree, n_queries, p):
 @overload_method(KDTreeNumbaType, "query")
 @overload_method(KDTreeNumbaType, "query_parallel")
 def _query(tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=np.inf):
+    """Compile ``tree.query`` for ``@njit`` callers."""
     dtype = np.float32 if tree.dtype == types.float32 else np.float64
     distance_type = types.Array(tree.dtype, 2, "C")
     index_type = types.Array(types.int64, 2, "C")
@@ -176,6 +186,7 @@ def _query(tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=np.inf):
 @overload_method(KDTreeNumbaType, "query_radius")
 @overload_method(KDTreeNumbaType, "query_radius_parallel")
 def _query_radius(tree, X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False):
+    """Compile ``tree.query_radius`` for ``@njit`` callers."""
     dtype = np.float32 if tree.dtype == types.float32 else np.float64
     rows_type = types.ListType(types.Array(types.int64, 1, "C"))
 
@@ -198,10 +209,13 @@ def _query_radius(tree, X, r, p=2.0, eps=0.0, return_sorted=False, return_length
 
 @overload_attribute(KDTreeNumbaType, "size")
 def _size(tree):
+    """Compile the ``tree.size`` attribute."""
     return lambda tree: tree._size
 
 
 def _object_mode_attribute(name, result_type):
+    """Register an attribute that is read from the Python tree in object mode."""
+
     @overload_attribute(KDTreeNumbaType, name)
     def getter(tree):
         typ = result_type(tree)

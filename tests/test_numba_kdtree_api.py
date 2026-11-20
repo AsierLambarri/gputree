@@ -12,9 +12,8 @@ import numpy as np
 from numba.typed import List
 
 import gputree
-from gputree.kd_tree import KDTreeType
-
 from _support import brute_nearest, require_gpu
+from gputree.kd_tree import KDTreeType
 
 try:
     from numba_kdtree import KDTree as UpstreamKDTree
@@ -36,7 +35,7 @@ class Interface(unittest.TestCase):
         for k in (1, 6):
             expected = upstream.query(self.queries, k)
             actual = self.tree.query_parallel(self.queries, k)
-            for got, want in zip(actual, expected):
+            for got, want in zip(actual, expected, strict=True):
                 self.assertEqual(got.dtype, want.dtype)
                 np.testing.assert_allclose(got, want, rtol=1e-6)
         expected = upstream.query_radius(self.queries, 0.2, return_sorted=True)
@@ -81,7 +80,7 @@ class Interface(unittest.TestCase):
     def test_device_input(self):
         expected = self.tree.query(self.queries, 4)
         actual = self.tree.query(cp.asarray(self.queries), 4)
-        for got, want in zip(actual, expected):
+        for got, want in zip(actual, expected, strict=True):
             np.testing.assert_array_equal(got, want)
         device_tree = gputree.KDTree(cp.asarray(self.data))
         np.testing.assert_array_equal(device_tree.query(self.queries, 4)[1], expected[1])

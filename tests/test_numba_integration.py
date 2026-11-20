@@ -8,7 +8,6 @@ import numpy as np
 from numba import njit, prange
 
 import gputree
-
 from _support import require_gpu
 
 KHULUD = Path(__file__).resolve().parents[2] / "khulud"
@@ -43,10 +42,10 @@ class CompiledCallers(unittest.TestCase):
         compiled = _search(tree, queries, 5, 0.2)
         python = (*tree.query(queries, 5), tree.query_radius(queries, 0.2, return_sorted=True),
                   tree.query_radius(queries, 0.2, return_length=True))
-        for got, want in zip(compiled[:3], python[:3]):
+        for got, want in zip(compiled[:3], python[:3], strict=True):
             self.assertEqual(got.dtype, want.dtype)
             np.testing.assert_array_equal(got, want)
-        for got, want in zip(compiled[3:], python[3:]):
+        for got, want in zip(compiled[3:], python[3:], strict=True):
             self.assertEqual([row.tolist() for row in got], [row.tolist() for row in want])
 
     def test_small_trees_on_the_cpu_and_large_ones_on_the_gpu(self):
@@ -89,7 +88,9 @@ class CompiledCallers(unittest.TestCase):
         upstream = runpy.run_path(str(KHULUD / "src/khulud/mbms/range_search.py"))["_query_neighbors"]
         replay = jit(**{**upstream.targetoptions, "cache": False})(upstream.py_func)
         options = (data, 0.8, len(data), data.shape[1], 55, True, True)
-        for got, want in zip(replay(gputree.KDTree(data), *options), replay(UpstreamKDTree(data), *options)):
+        actual = replay(gputree.KDTree(data), *options)
+        expected = replay(UpstreamKDTree(data), *options)
+        for got, want in zip(actual, expected, strict=True):
             np.testing.assert_allclose(got, want, rtol=1e-6)
 
 

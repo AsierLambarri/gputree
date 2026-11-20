@@ -15,3 +15,15 @@ test = ["scipy>=1.14", "numba-kdtree==0.6.0"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "N", "B", "UP", "SIM", "C4", "RET"]
+# X is the argument name used by scikit-learn and numba-kdtree.
+ignore = ["N803"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["gputree", "_support"]
