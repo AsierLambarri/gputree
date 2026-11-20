@@ -98,7 +98,8 @@ tree, rows = neighbors(points, 0.01)
   Missing neighbors are `inf` and `-1`.
 - `query_radius(X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False)`
   returns a Numba typed list of int64 arrays. `return_length` gives
-  one-element arrays with the counts.
+  one-element arrays with the counts. Without `return_sorted=True`, the order
+  within a row is unspecified and can change with the batch size.
 - `query_parallel` and `query_radius_parallel` are aliases, since every query
   already runs in parallel.
 - Attributes: `data`, `idx`, `size`, `leafsize`, `root_bbox`.

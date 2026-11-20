@@ -26,7 +26,7 @@ route returns bit-identical results.
 | `_warp.py` | Warp reductions and sorted register runs. |
 | `_numba_support.py`, `_cuda_support.py` | Numba typing for `@njit` callers and the kernel-argument extension. |
 | `_jit.py`, `_cuda_utils.py` | Helpers for dual-target compilation, streams and launches. |
-| `_adapter.py`, `_tree.py`, `device.py`, `block.py` | Shared base class and backward-compatible import paths. |
+| `_adapter.py`, `_tree.py` | Shared base class and the import path used by version 1 pickles. |
 
 Code that should run on both the CPU and the GPU is written once as a plain
 Python function and registered with `_jit.jitable`. That decorator installs a

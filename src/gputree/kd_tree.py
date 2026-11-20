@@ -149,7 +149,9 @@ class KDTree(TreeAdapter):
         eps : float, default=0.0
             Accepted for compatibility; the search is always exact.
         return_sorted : bool, default=False
-            Sort every row by original index.
+            Sort every row by original index. Otherwise the order within a
+            row is unspecified and can change with the batch size, because
+            different batch sizes may use different search routes.
         return_length : bool, default=False
             Return only the number of matches.
 

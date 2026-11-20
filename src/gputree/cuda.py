@@ -16,9 +16,7 @@ The device functions are also callable from ``@numba.njit`` code on host
 arrays, which makes them easy to test.
 """
 
-import warnings
 from math import inf
-from types import SimpleNamespace
 
 import cupy as cp
 
@@ -126,8 +124,9 @@ def device_query_radius(tree, X, r, p=2.0, eps=0.0, *, stream=None, offsets=None
         the host. If it is too small, it is left untouched; ``offsets`` stays
         valid, and ``offsets[-1] > indices.size`` signals the overflow.
     sort : bool, default=False
-        Sort each row by original index. Rows otherwise follow the search
-        order. Sorting reads the result size on the host.
+        Sort each row by original index. Otherwise the order within a row is
+        unspecified and can change with the batch size or search route.
+        Sorting reads the result size on the host.
 
     Returns
     -------
@@ -176,13 +175,3 @@ def explain(tree, operation, n_queries, *, k=1, p=2.0, on_host=False):
     if operation == "radius":
         return radius_route(engine.n, n_queries, engine.m, p, on_host=on_host)
     raise ValueError(f"operation must be 'nearest' or 'radius', got {operation!r}")
-
-
-def compile_queries(tree, *, stream=None, cache_dir=None):
-    """Deprecated: pass the tree itself to ``@njit`` code.
-
-    Returns an object whose ``tree`` attribute is ``tree``.
-    """
-    warnings.warn("compile_queries is no longer needed; pass the tree to @njit functions directly",
-                  DeprecationWarning, stacklevel=2)
-    return SimpleNamespace(tree=tree)
