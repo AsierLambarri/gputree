@@ -5,7 +5,14 @@ import unittest
 import numpy as np
 
 import gputree
-from _support import ROUTES, brute_nearest, brute_radius, query_points, require_gpu, tricky_points
+from _support import (
+    ROUTES,
+    brute_nearest,
+    brute_radius,
+    query_points,
+    require_gpu,
+    tricky_points,
+)
 from gputree import cuda as gpu
 
 SIZES = (1, 5, 63, 64, 65, 1000, 4097)
@@ -24,14 +31,22 @@ def _serves(route, p, k):
 @require_gpu
 class NearestNeighbors(unittest.TestCase):
     def check_routes(self, data, queries, k, p=2.0, bound=np.inf):
-        expected = brute_nearest(data.astype(np.float64), queries.astype(np.float64), k, p, bound)
+        expected = brute_nearest(
+            data.astype(np.float64), queries.astype(np.float64), k, p, bound
+        )
         tree = gputree.KDTree(data)
         for route in ROUTES:
             if not _serves(route, p, k):
                 continue
-            with self.subTest(route=route, n=len(data), m=data.shape[1], k=k, p=p, bound=bound), \
-                    gputree.config_context(route=route):
-                distances, indices, counts = tree.query(queries, k=k, p=p, distance_upper_bound=bound)
+            with (
+                self.subTest(
+                    route=route, n=len(data), m=data.shape[1], k=k, p=p, bound=bound
+                ),
+                gputree.config_context(route=route),
+            ):
+                distances, indices, counts = tree.query(
+                    queries, k=k, p=p, distance_upper_bound=bound
+                )
                 self.assertEqual(distances.dtype, data.dtype)
                 np.testing.assert_array_equal(indices, expected[1])
                 np.testing.assert_array_equal(counts, expected[2])
@@ -75,24 +90,38 @@ class NearestNeighbors(unittest.TestCase):
         np.testing.assert_array_equal(indices, -1)
         np.testing.assert_array_equal(distances, np.inf)
         np.testing.assert_array_equal(counts, 0)
-        self.assertEqual([len(row) for row in tree.query_radius(np.zeros((2, 3)), 1.0)], [0, 0])
+        self.assertEqual(
+            [len(row) for row in tree.query_radius(np.zeros((2, 3)), 1.0)], [0, 0]
+        )
 
 
 @require_gpu
 class RadiusSearches(unittest.TestCase):
     def check_routes(self, data, queries, radii, p=2.0):
-        expected = brute_radius(data.astype(np.float64), queries.astype(np.float64), np.abs(radii), p)
+        expected = brute_radius(
+            data.astype(np.float64), queries.astype(np.float64), np.abs(radii), p
+        )
         tree = gputree.KDTree(data)
         for route in ROUTES:
             if not _serves(route, p, 1):
                 continue
-            with self.subTest(route=route, n=len(data), m=data.shape[1], p=p), gputree.config_context(route=route):
+            with (
+                self.subTest(route=route, n=len(data), m=data.shape[1], p=p),
+                gputree.config_context(route=route),
+            ):
                 rows = tree.query_radius(queries, radii, p=p, return_sorted=True)
-                self.assertEqual([row.tolist() for row in rows], [row.tolist() for row in expected])
+                self.assertEqual(
+                    [row.tolist() for row in rows], [row.tolist() for row in expected]
+                )
                 counts = tree.query_radius(queries, radii, p=p, return_length=True)
-                self.assertEqual([row[0] for row in counts], [len(row) for row in expected])
+                self.assertEqual(
+                    [row[0] for row in counts], [len(row) for row in expected]
+                )
                 unsorted = tree.query_radius(queries, radii, p=p)
-                self.assertEqual([sorted(row.tolist()) for row in unsorted], [row.tolist() for row in expected])
+                self.assertEqual(
+                    [sorted(row.tolist()) for row in unsorted],
+                    [row.tolist() for row in expected],
+                )
 
     def test_radii_from_zero_to_everything(self):
         rng = np.random.default_rng(17)
@@ -111,23 +140,33 @@ class RadiusSearches(unittest.TestCase):
         radii = rng.random(len(queries)) * 0.3 - 0.1
         self.check_routes(data, queries, radii)
         # A radius equal to an exact distance includes that point.
-        exact = np.sqrt(np.sum((data[5].astype(np.float64) - queries[0].astype(np.float64)) ** 2))
+        exact = np.sqrt(
+            np.sum((data[5].astype(np.float64) - queries[0].astype(np.float64)) ** 2)
+        )
         self.check_routes(data, queries[:1], np.float64(exact))
         for p in (1.0, np.inf, 2.5):
             self.check_routes(data, queries, np.float64(0.2), p=p)
 
     def test_device_csr_matches_on_every_route(self):
         import cupy as cp
+
         rng = np.random.default_rng(23)
         data = tricky_points(rng, 5000, 6, np.float32)
         queries = query_points(rng, data, 64)
-        expected = brute_radius(data.astype(np.float64), queries.astype(np.float64), 0.3)
+        expected = brute_radius(
+            data.astype(np.float64), queries.astype(np.float64), 0.3
+        )
         tree = gputree.KDTree(data)
         for route in ("leaf", "heap"):
             with self.subTest(route=route), gputree.config_context(route=route):
-                offsets, indices = gpu.device_query_radius(tree, cp.asarray(queries), 0.3, sort=True)
+                offsets, indices = gpu.device_query_radius(
+                    tree, cp.asarray(queries), 0.3, sort=True
+                )
                 offsets, indices = offsets.get(), indices.get()
-                rows = [indices[offsets[i]:offsets[i + 1]].tolist() for i in range(len(queries))]
+                rows = [
+                    indices[offsets[i] : offsets[i + 1]].tolist()
+                    for i in range(len(queries))
+                ]
                 self.assertEqual(rows, [row.tolist() for row in expected])
 
 

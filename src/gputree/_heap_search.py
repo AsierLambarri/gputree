@@ -31,7 +31,9 @@ def _fill_row(view, point, radius, p, start, stop, output):
     """Write the radius matches of one query to ``output[start:stop]``."""
     node, previous, depth = 0, -1, 0
     for slot in range(start, stop):
-        output[slot], node, previous, depth = radius_next(view, point, radius, node, previous, depth, p)
+        output[slot], node, previous, depth = radius_next(
+            view, point, radius, node, previous, depth, p
+        )
 
 
 @jitable
@@ -47,7 +49,9 @@ def _nearest_kernel(points, ids, axes, queries, bound, p, distances, indices, co
     query = cuda.grid(1)
     if query < queries.shape[0]:
         view = DeviceView(points, ids, axes)
-        counts[query] = _nearest_row(view, queries[query], bound, p, distances[query], indices[query])
+        counts[query] = _nearest_row(
+            view, queries[query], bound, p, distances[query], indices[query]
+        )
 
 
 @cuda.jit(cache=True)
@@ -55,7 +59,9 @@ def _count_kernel(points, ids, axes, queries, radii, p, counts):
     """Thread-per-query radius-count kernel."""
     query = cuda.grid(1)
     if query < queries.shape[0]:
-        counts[query] = radius_count(DeviceView(points, ids, axes), queries[query], radii[query], p)
+        counts[query] = radius_count(
+            DeviceView(points, ids, axes), queries[query], radii[query], p
+        )
 
 
 @cuda.jit(cache=True)
@@ -63,8 +69,15 @@ def _fill_kernel(points, ids, axes, queries, radii, p, offsets, output):
     """Thread-per-query radius-list kernel."""
     query = cuda.grid(1)
     if query < queries.shape[0] and offsets[queries.shape[0]] <= output.shape[0]:
-        _fill_row(DeviceView(points, ids, axes), queries[query], radii[query], p, offsets[query],
-                  offsets[query + 1], output)
+        _fill_row(
+            DeviceView(points, ids, axes),
+            queries[query],
+            radii[query],
+            p,
+            offsets[query],
+            offsets[query + 1],
+            output,
+        )
 
 
 @cuda.jit(cache=True)
@@ -72,7 +85,15 @@ def _distances_kernel(points, queries, offsets, indices, p, distances):
     """Thread-per-query kernel computing the distance of each CSR match."""
     query = cuda.grid(1)
     if query < queries.shape[0]:
-        _row_distances(points, queries[query], offsets[query], offsets[query + 1], indices, p, distances)
+        _row_distances(
+            points,
+            queries[query],
+            offsets[query],
+            offsets[query + 1],
+            indices,
+            p,
+            distances,
+        )
 
 
 def nearest_device(arrays, queries, k, bound, p, distances, indices, counts, stream):
@@ -84,7 +105,11 @@ def nearest_device(arrays, queries, k, bound, p, distances, indices, counts, str
     if len(queries):
         blocks = (len(queries) + 127) // 128
         _nearest_kernel[blocks, 128, numba_stream(stream)](
-            *arrays, *as_numba(queries), float(bound), float(p), *as_numba(distances, indices, counts),
+            *arrays,
+            *as_numba(queries),
+            float(bound),
+            float(p),
+            *as_numba(distances, indices, counts),
         )
 
 
@@ -92,7 +117,10 @@ def count_device(arrays, queries, radii, p, counts, stream):
     """Count radius matches with one thread per query."""
     if len(queries):
         _count_kernel[(len(queries) + 127) // 128, 128, numba_stream(stream)](
-            *arrays, *as_numba(queries, radii), float(p), *as_numba(counts),
+            *arrays,
+            *as_numba(queries, radii),
+            float(p),
+            *as_numba(counts),
         )
 
 
@@ -100,15 +128,23 @@ def fill_device(arrays, queries, radii, p, offsets, output, stream):
     """List radius matches with one thread per query; nothing is written on overflow."""
     if len(queries):
         _fill_kernel[(len(queries) + 127) // 128, 128, numba_stream(stream)](
-            *arrays, *as_numba(queries, radii), float(p), *as_numba(offsets, output),
+            *arrays,
+            *as_numba(queries, radii),
+            float(p),
+            *as_numba(offsets, output),
         )
 
 
 def distances_device(points, queries, offsets, indices, p, distances, stream):
-    """Compute the distance of every CSR match to its query; ``points`` is in original order."""
+    """Compute the distance of every CSR match to its query.
+
+    ``points`` holds the coordinates in their original order.
+    """
     if len(queries):
         _distances_kernel[(len(queries) + 127) // 128, 128, numba_stream(stream)](
-            *as_numba(points, queries, offsets, indices), float(p), *as_numba(distances),
+            *as_numba(points, queries, offsets, indices),
+            float(p),
+            *as_numba(distances),
         )
 
 
@@ -123,7 +159,9 @@ def nearest_host(points, ids, axes, queries, k, bound, p):
     indices = np.empty((queries.shape[0], k), dtype=np.int64)
     counts = np.empty(queries.shape[0], dtype=np.int64)
     for query in prange(queries.shape[0]):
-        counts[query] = _nearest_row(view, queries[query], bound, p, distances[query], indices[query])
+        counts[query] = _nearest_row(
+            view, queries[query], bound, p, distances[query], indices[query]
+        )
     return distances, indices, counts
 
 
@@ -143,7 +181,15 @@ def fill_host(points, ids, axes, queries, radii, p, offsets):
     view = DeviceView(points, ids, axes)
     output = np.empty(offsets[-1], dtype=np.int64)
     for query in prange(queries.shape[0]):
-        _fill_row(view, queries[query], radii[query], p, offsets[query], offsets[query + 1], output)
+        _fill_row(
+            view,
+            queries[query],
+            radii[query],
+            p,
+            offsets[query],
+            offsets[query + 1],
+            output,
+        )
     return output
 
 
@@ -152,7 +198,15 @@ def distances_host(points, queries, offsets, indices, p):
     """Compute the distance of every CSR match to its query on the CPU."""
     distances = np.empty(len(indices), dtype=np.float64)
     for query in prange(queries.shape[0]):
-        _row_distances(points, queries[query], offsets[query], offsets[query + 1], indices, p, distances)
+        _row_distances(
+            points,
+            queries[query],
+            offsets[query],
+            offsets[query + 1],
+            indices,
+            p,
+            distances,
+        )
     return distances
 
 
@@ -163,7 +217,9 @@ def _row_matches(view, point, radius, p):
     count = 0
     node, previous, depth = 0, -1, 0
     while True:
-        index, node, previous, depth = radius_next(view, point, radius, node, previous, depth, p)
+        index, node, previous, depth = radius_next(
+            view, point, radius, node, previous, depth, p
+        )
         if index < 0:
             return matches[:count].copy()
         if count == len(matches):
@@ -209,7 +265,7 @@ def _insertion_sort(values):
 def sort_rows_host(offsets, indices):
     """Sort every CSR row in place: insertion sort for short rows, else ``np.sort``."""
     for row in prange(len(offsets) - 1):
-        _insertion_sort(indices[offsets[row]:offsets[row + 1]])
+        _insertion_sort(indices[offsets[row] : offsets[row + 1]])
 
 
 @njit(parallel=True, cache=True)
@@ -221,7 +277,7 @@ def rows_to_list(flat, offsets, sort):
     for _ in range(n_rows):
         rows.append(empty)
     for query in prange(n_rows):
-        row = flat[offsets[query]:offsets[query + 1]].copy()
+        row = flat[offsets[query] : offsets[query + 1]].copy()
         if sort:
             _insertion_sort(row)
         rows[query] = row

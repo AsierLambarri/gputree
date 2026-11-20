@@ -60,7 +60,9 @@ def pivot_index(node, base, span, last):
 
 
 @cuda.jit(device=True, inline=True)
-def _compare_exchange(points, tags, ids, size, axis, first, second, ascending, tie_break):
+def _compare_exchange(
+    points, tags, ids, size, axis, first, second, ascending, tie_break
+):
     """Order two sort slots by ``(tag, coordinate[, index])``."""
     tag_first, tag_second = tags[first], tags[second]
     id_first, id_second = ids[first], ids[second]
@@ -74,7 +76,20 @@ def _compare_exchange(points, tags, ids, size, axis, first, second, ascending, t
 
 
 @cuda.jit(device=True)
-def sort_and_place(points, heap, heap_ids, axes, tags, ids, size, span, root, level, write_points, tie_break):
+def sort_and_place(
+    points,
+    heap,
+    heap_ids,
+    axes,
+    tags,
+    ids,
+    size,
+    span,
+    root,
+    level,
+    write_points,
+    tie_break,
+):
     """Build one subtree with all threads of a block.
 
     ``ids[:size]`` must hold the point ids of the subtree. ``tags`` and ``ids``
@@ -105,7 +120,17 @@ def sort_and_place(points, heap, heap_ids, axes, tags, ids, size, span, root, le
                         second = first ^ stride
                         if second > first:
                             ascending = (first & width) == 0
-                            _compare_exchange(points, tags, ids, size, axis, first, second, ascending, tie_break)
+                            _compare_exchange(
+                                points,
+                                tags,
+                                ids,
+                                size,
+                                axis,
+                                first,
+                                second,
+                                ascending,
+                                tie_break,
+                            )
                         first += threads
                     cuda.syncthreads()
                     stride //= 2
@@ -200,7 +225,20 @@ def build_block_into(points, heap, indices, axes, scratch_tags, scratch_ids):
     for slot in range(thread, size, cuda.blockDim.x):
         scratch_ids[slot] = slot
     span = 1 << (height - 1) if height else 0
-    sort_and_place(points, heap, indices, axes, scratch_tags, scratch_ids, size, span, 0, 0, True, True)
+    sort_and_place(
+        points,
+        heap,
+        indices,
+        axes,
+        scratch_tags,
+        scratch_ids,
+        size,
+        span,
+        0,
+        0,
+        True,
+        True,
+    )
     return DeviceView(heap, indices, axes)
 
 
@@ -215,11 +253,15 @@ def _build_small_tree(points, heap, heap_ids, axes):
     span = 1
     while 2 * span <= size:
         span *= 2
-    sort_and_place(points, heap, heap_ids, axes, tags, ids, size, span, 0, 0, True, True)
+    sort_and_place(
+        points, heap, heap_ids, axes, tags, ids, size, span, 0, 0, True, True
+    )
 
 
 @cuda.jit
-def _finish_subtrees(points, sorted_ids, heap_ids, axes, base, span, last, level, tie_break):
+def _finish_subtrees(
+    points, sorted_ids, heap_ids, axes, base, span, last, level, tie_break
+):
     """Finish every subtree of ``level`` in its own block.
 
     The previous global sort grouped the ids by parent, with the parent's
@@ -234,11 +276,26 @@ def _finish_subtrees(points, sorted_ids, heap_ids, axes, base, span, last, level
     if subtree % 2:
         start = pivot_index(parent_base + ordinal, parent_base, parent_span, last) + 1
     else:
-        start = parent_base + ordinal * (parent_span - 1) + min(last, ordinal * parent_span)
+        start = (
+            parent_base + ordinal * (parent_span - 1) + min(last, ordinal * parent_span)
+        )
     size = span - 1 + min(span, max(0, last - subtree * span))
     for slot in range(cuda.threadIdx.x, size, cuda.blockDim.x):
         ids[slot] = sorted_ids[start + slot]
-    sort_and_place(points, points, heap_ids, axes, tags, ids, size, span, base + subtree, level, False, tie_break)
+    sort_and_place(
+        points,
+        points,
+        heap_ids,
+        axes,
+        tags,
+        ids,
+        size,
+        span,
+        base + subtree,
+        level,
+        False,
+        tie_break,
+    )
 
 
 @cuda.jit
@@ -302,9 +359,13 @@ def bounding_box(points, stream):
         threads = min(points.size, 2**16)
         blocks = (threads + 255) // 256
         _bounding_box_kernel[blocks, 256, numba_stream(stream)](
-            as_numba(points.reshape(-1))[0], dimensions, *as_numba(lower, upper, nonfinite),
+            as_numba(points.reshape(-1))[0],
+            dimensions,
+            *as_numba(lower, upper, nonfinite),
         )
-        lower, upper, nonfinite = (cp.asnumpy(array, stream=stream) for array in (lower, upper, nonfinite))
+        lower, upper, nonfinite = (
+            cp.asnumpy(array, stream=stream) for array in (lower, upper, nonfinite)
+        )
     stream.synchronize()
     return lower, upper, not nonfinite[0]
 
@@ -345,6 +406,57 @@ def split_axes(lower, upper, height, compact):
     return axes
 
 
+def _sort_level(source, ids, tags, axis, balanced, keys):
+    """Return the order that sorts ``ids`` by ``(tag, coordinate on axis)``.
+
+    float32 trees without explicit tie breaks pack each pair into one 64-bit
+    key (``keys`` is the scratch buffer); the others use a lexicographic sort,
+    with the original index as the last key when ``balanced``.
+    """
+    if keys is not None:
+        _pack_float32_keys(source, ids, tags, axis, source.shape[1], keys)
+        return cp.argsort(keys)
+    coordinates = source[ids, axis]
+    # cupy.lexsort promotes to float64, which is exact for these ids.
+    sort_keys = (ids, coordinates, tags) if balanced else (coordinates, tags)
+    return cp.lexsort(cp.stack(sort_keys))
+
+
+def _place_levels(source, host_axes, axes, heap_ids, balanced, launch_stream):
+    """Place the heap level by level with device-wide sorts.
+
+    Once every remaining subtree fits in one block, a single launch of
+    :func:`_finish_subtrees` places all of them.
+    """
+    n = source.shape[0]
+    height = n.bit_length()
+    ids = cp.arange(n, dtype=cp.int64)
+    tags = cp.zeros(n, dtype=cp.int64)
+    last = n - ((1 << (height - 1)) - 1)
+    use_radix = source.dtype == np.float32 and not balanced and n < 2**32
+    keys = cp.empty(n, dtype=cp.uint64) if use_radix else None
+    for level in range(height):
+        span = 1 << (height - level - 1)
+        base = (1 << level) - 1
+        if 2 * span <= SUBTREE_CAPACITY:
+            blocks = min(1 << level, n - base)
+            _finish_subtrees[blocks, SUBTREE_CAPACITY, launch_stream](
+                *as_numba(source, ids, heap_ids, axes),
+                base,
+                span,
+                last,
+                level,
+                balanced,
+            )
+            return
+        order = _sort_level(source, ids, tags, int(host_axes[level]), balanced, keys)
+        tags, ids = tags[order], ids[order]
+        blocks = (n + 127) // 128
+        _retag[blocks, 128, launch_stream](
+            *as_numba(ids, tags, heap_ids), base, span, last
+        )
+
+
 def build_heap(source, lower, upper, *, compact, balanced, stream):
     """Build the heap from device coordinates.
 
@@ -368,7 +480,7 @@ def build_heap(source, lower, upper, *, compact, balanced, stream):
     axes : cupy.ndarray of int64, shape (n.bit_length(),)
         Split axis of every level.
     """
-    n, dimensions = source.shape
+    n = source.shape[0]
     height = n.bit_length()
     host_axes = split_axes(lower, upper, height, compact)
     axes = cp.asarray(host_axes)
@@ -378,35 +490,12 @@ def build_heap(source, lower, upper, *, compact, balanced, stream):
         heap = cp.empty_like(source)
         if n:
             threads = max(32, 1 << (n - 1).bit_length())
-            _build_small_tree[1, threads, launch_stream](*as_numba(source, heap, heap_ids, axes))
+            _build_small_tree[1, threads, launch_stream](
+                *as_numba(source, heap, heap_ids, axes)
+            )
         return heap, heap_ids, axes
 
-    ids = cp.arange(n, dtype=cp.int64)
-    tags = cp.zeros(n, dtype=cp.int64)
-    last = n - ((1 << (height - 1)) - 1)
-    use_radix = source.dtype == np.float32 and not balanced and n < 2**32
-    keys = cp.empty(n, dtype=cp.uint64) if use_radix else None
-    for level in range(height):
-        span = 1 << (height - level - 1)
-        base = (1 << level) - 1
-        if 2 * span <= SUBTREE_CAPACITY:
-            blocks = min(1 << level, n - base)
-            _finish_subtrees[blocks, SUBTREE_CAPACITY, launch_stream](
-                *as_numba(source, ids, heap_ids, axes), base, span, last, level, balanced,
-            )
-            break
-        axis = int(host_axes[level])
-        if use_radix:
-            _pack_float32_keys(source, ids, tags, axis, dimensions, keys)
-            order = cp.argsort(keys)
-        else:
-            coordinates = source[ids, axis]
-            # cupy.lexsort promotes to float64, which is exact for these ids.
-            sort_keys = (ids, coordinates, tags) if balanced else (coordinates, tags)
-            order = cp.lexsort(cp.stack(sort_keys))
-        tags, ids = tags[order], ids[order]
-        blocks = (n + 127) // 128
-        _retag[blocks, 128, launch_stream](*as_numba(ids, tags, heap_ids), base, span, last)
+    _place_levels(source, host_axes, axes, heap_ids, balanced, launch_stream)
     return source[heap_ids], heap_ids, axes
 
 

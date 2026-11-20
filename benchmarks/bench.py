@@ -72,17 +72,23 @@ def knn_case(tree, reference, queries, k, repeat):
     expected_distances, expected_indices = reference.query(queries, k=k)
     expected_distances = expected_distances.reshape(len(queries), k)
     np.testing.assert_allclose(distances.get(), expected_distances, rtol=1e-5)
-    valid = np.mean(indices.get() == np.asarray(expected_indices).reshape(len(queries), k))
+    valid = np.mean(
+        indices.get() == np.asarray(expected_indices).reshape(len(queries), k)
+    )
     elapsed = median_ms(lambda: gpu.device_query(tree, device_queries, k=k), repeat)
     return elapsed, f"ids={valid:.4f}"
 
 
 def count_case(tree, reference, queries, radius, repeat):
     device_queries = cp.asarray(queries)
-    counts = np.concatenate(tree.query_radius(device_queries, radius, return_length=True))
+    counts = np.concatenate(
+        tree.query_radius(device_queries, radius, return_length=True)
+    )
     expected = reference.query_ball_point(queries, radius, return_length=True)
     np.testing.assert_array_equal(counts, expected)
-    elapsed = median_ms(lambda: tree.query_radius(device_queries, radius, return_length=True), repeat)
+    elapsed = median_ms(
+        lambda: tree.query_radius(device_queries, radius, return_length=True), repeat
+    )
     return elapsed, f"mean={counts.mean():.1f}"
 
 
@@ -91,7 +97,9 @@ def list_case(tree, reference, queries, radius, repeat):
     offsets = gpu.device_query_radius(tree, device_queries, radius)[0].get()
     expected = reference.query_ball_point(queries, radius, return_length=True)
     np.testing.assert_array_equal(np.diff(offsets), expected)
-    elapsed = median_ms(lambda: gpu.device_query_radius(tree, device_queries, radius), repeat)
+    elapsed = median_ms(
+        lambda: gpu.device_query_radius(tree, device_queries, radius), repeat
+    )
     return elapsed, f"total={offsets[-1]}"
 
 
@@ -101,28 +109,56 @@ def cpu_time(cpu_tree, operation, queries, argument, repeat):
     if operation == "knn":
         return median_ms(lambda: cpu_tree.query_parallel(queries, argument), repeat)
     count = operation == "count"
-    return median_ms(lambda: cpu_tree.query_radius_parallel(queries, argument, return_length=count), repeat)
+    return median_ms(
+        lambda: cpu_tree.query_radius_parallel(queries, argument, return_length=count),
+        repeat,
+    )
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--points", type=int, nargs="+", default=[4096, 65536, 1048576])
     parser.add_argument("--dimensions", type=int, nargs="+", default=[3, 6])
-    parser.add_argument("--batches", type=int, nargs="+", default=[32, 2047, 2048, 8192])
+    parser.add_argument(
+        "--batches", type=int, nargs="+", default=[32, 2047, 2048, 8192]
+    )
     parser.add_argument("--k", type=int, nargs="+", default=[1, 8, 16, 64])
-    parser.add_argument("--densities", nargs="+", default=list(DENSITIES), choices=list(DENSITIES))
-    parser.add_argument("--distributions", nargs="+", default=["uniform"],
-                        choices=["uniform", "clustered", "anisotropic"])
-    parser.add_argument("--operations", nargs="+", default=["knn", "count", "lists"],
-                        choices=["knn", "count", "lists", "self"])
+    parser.add_argument(
+        "--densities", nargs="+", default=list(DENSITIES), choices=list(DENSITIES)
+    )
+    parser.add_argument(
+        "--distributions",
+        nargs="+",
+        default=["uniform"],
+        choices=["uniform", "clustered", "anisotropic"],
+    )
+    parser.add_argument(
+        "--operations",
+        nargs="+",
+        default=["knn", "count", "lists"],
+        choices=["knn", "count", "lists", "self"],
+    )
     parser.add_argument("--repeat", type=int, default=7)
     parser.add_argument("--cpu", action="store_true", help="also time numba-kdtree")
     args = parser.parse_args(argv)
     warnings.filterwarnings("ignore", message="Grid size")
 
     writer = csv.writer(sys.stdout)
-    writer.writerow(["operation", "distribution", "points", "dims", "batch", "parameter",
-                     "gpu_ms", "cpu_ms", "check"])
+    writer.writerow(
+        [
+            "operation",
+            "distribution",
+            "points",
+            "dims",
+            "batch",
+            "parameter",
+            "gpu_ms",
+            "cpu_ms",
+            "check",
+        ]
+    )
     for n_points in args.points:
         for n_dims in args.dimensions:
             for distribution in args.distributions:
@@ -133,6 +169,7 @@ def main(argv=None):
                 cpu_tree = None
                 if args.cpu:
                     from numba_kdtree import KDTree as CPUKDTree
+
                     cpu_tree = CPUKDTree(data)
                 for batch in args.batches:
                     queries = make_points(rng, batch, n_dims, distribution)
@@ -144,15 +181,34 @@ def main(argv=None):
                     for density in args.densities:
                         radius = pilot_radius(reference, queries, density)
                         if "count" in args.operations:
-                            cases.append((f"count-{density}", radius, count_case, queries))
+                            cases.append(
+                                (f"count-{density}", radius, count_case, queries)
+                            )
                         if "lists" in args.operations:
-                            cases.append((f"lists-{density}", radius, list_case, queries))
+                            cases.append(
+                                (f"lists-{density}", radius, list_case, queries)
+                            )
                     for operation, parameter, case, batch_queries in cases:
-                        gpu_ms, check = case(tree, reference, batch_queries, parameter, args.repeat)
+                        gpu_ms, check = case(
+                            tree, reference, batch_queries, parameter, args.repeat
+                        )
                         kind = operation.split("-")[0].replace("self", "knn")
-                        cpu_ms = cpu_time(cpu_tree, kind, batch_queries, parameter, args.repeat)
-                        writer.writerow([operation, distribution, n_points, n_dims, batch,
-                                         f"{parameter:.6g}", f"{gpu_ms:.3f}", f"{cpu_ms:.3f}", check])
+                        cpu_ms = cpu_time(
+                            cpu_tree, kind, batch_queries, parameter, args.repeat
+                        )
+                        writer.writerow(
+                            [
+                                operation,
+                                distribution,
+                                n_points,
+                                n_dims,
+                                batch,
+                                f"{parameter:.6g}",
+                                f"{gpu_ms:.3f}",
+                                f"{cpu_ms:.3f}",
+                                check,
+                            ]
+                        )
                         sys.stdout.flush()
 
 

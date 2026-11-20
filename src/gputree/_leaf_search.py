@@ -55,7 +55,11 @@ def ranking_mode(k):
 
 @cuda.jit(device=True, inline=True)
 def _level_shape(depth, level):
-    """Return ``(width, shift)``: children per node and leaves per child at ``level``."""
+    """Return ``(width, shift)`` at ``level``.
+
+    ``width`` is the number of children per node and ``2 ** shift`` the number
+    of leaves per child.
+    """
     remaining = depth - level * BITS
     shift = max(0, remaining - BITS)
     return 1 << (remaining - shift), shift
@@ -75,8 +79,10 @@ def _box_gap(lower, upper, box, point, points, dimensions):
     total = narrow(points, point, 0.0)
     for axis in range(dimensions):
         coordinate = narrow(points, point, point[axis])
-        gap = max(narrow(points, point, lower[axis, box]) - coordinate,
-                  coordinate - narrow(points, point, upper[axis, box]))
+        gap = max(
+            narrow(points, point, lower[axis, box]) - coordinate,
+            coordinate - narrow(points, point, upper[axis, box]),
+        )
         if gap > 0:
             total += gap * gap
     return total
@@ -104,7 +110,9 @@ def _point_gap(points, row, point, dimensions):
     """Return the screened squared distance between a packed point and ``point``."""
     total = narrow(points, point, 0.0)
     for axis in range(dimensions):
-        delta = narrow(points, point, point[axis]) - narrow(points, point, points[row, axis])
+        delta = narrow(points, point, point[axis]) - narrow(
+            points, point, points[row, axis]
+        )
         total += delta * delta
     return total
 
@@ -171,12 +179,16 @@ def _offer(first, first_id, second, second_id, candidate, candidate_id, lane, mo
                 below_id = cuda.shfl_up_sync(FULL_MASK, second_id, 1)
                 if lane == 0:
                     below, below_id = carry, carry_id
-                second, second_id = insert_into_run(second, second_id, below, below_id, value, value_id)
+                second, second_id = insert_into_run(
+                    second, second_id, below, below_id, value, value_id
+                )
             below = cuda.shfl_up_sync(FULL_MASK, first, 1)
             below_id = cuda.shfl_up_sync(FULL_MASK, first_id, 1)
             if lane == 0:
                 below, below_id = -inf, int64(-1)
-            first, first_id = insert_into_run(first, first_id, below, below_id, value, value_id)
+            first, first_id = insert_into_run(
+                first, first_id, below, below_id, value, value_id
+            )
             present &= present - uint32(1)
         return first, first_id, second, second_id
 
@@ -184,7 +196,9 @@ def _offer(first, first_id, second, second_id, candidate, candidate_id, lane, mo
     if mode == TWO_RUNS:
         low, low_id, _, _ = split_runs(second, second_id, candidate, candidate_id, lane)
         candidate, candidate_id = merge_bitonic(low, low_id, lane)
-    low, low_id, high, high_id = split_runs(first, first_id, candidate, candidate_id, lane)
+    low, low_id, high, high_id = split_runs(
+        first, first_id, candidate, candidate_id, lane
+    )
     first, first_id = merge_bitonic(low, low_id, lane)
     if mode == TWO_RUNS:
         second, second_id = merge_bitonic(high, high_id, lane)
@@ -202,7 +216,22 @@ def _kth_distance(first, second, k, mode):
 
 
 @cuda.jit(device=True, inline=True)
-def _scan(points, ids, start, stop, point, bound, inclusive, k, mode, dimensions, lane, ranking, limit, outer):
+def _scan(
+    points,
+    ids,
+    start,
+    stop,
+    point,
+    bound,
+    inclusive,
+    k,
+    mode,
+    dimensions,
+    lane,
+    ranking,
+    limit,
+    outer,
+):
     """Rank the packed points ``start:stop`` and tighten the cutoff."""
     first, first_id, second, second_id = ranking
     for chunk in range(start, stop, 32):
@@ -213,7 +242,14 @@ def _scan(points, ids, start, stop, point, bound, inclusive, k, mode, dimensions
             if exact <= limit and (exact < bound or inclusive):
                 candidate, candidate_id = exact, ids[row]
         first, first_id, second, second_id = _offer(
-            first, first_id, second, second_id, candidate, candidate_id, lane, mode,
+            first,
+            first_id,
+            second,
+            second_id,
+            candidate,
+            candidate_id,
+            lane,
+            mode,
         )
         kth = _kth_distance(first, second, k, mode)
         if kth < limit:
@@ -223,8 +259,24 @@ def _scan(points, ids, start, stop, point, bound, inclusive, k, mode, dimensions
 
 
 @cuda.jit(device=True, inline=True)
-def _descend(node, level, depth, saved_base, saved_mask, outer, seed_first, seed_stop,
-             lower, upper, point, points, ranges, missing, lane, dimensions):
+def _descend(
+    node,
+    level,
+    depth,
+    saved_base,
+    saved_mask,
+    outer,
+    seed_first,
+    seed_stop,
+    lower,
+    upper,
+    point,
+    points,
+    ranges,
+    missing,
+    lane,
+    dimensions,
+):
     """Test the children of box ``node`` and move into the closest survivor.
 
     Children that lie entirely inside the seed range are skipped. The lane
@@ -258,8 +310,21 @@ def _descend(node, level, depth, saved_base, saved_mask, outer, seed_first, seed
 
 
 @cuda.jit(device=True, inline=True)
-def _backtrack(level, saved_base, saved_mask, gap, gap_level, outer, lower, upper, point, points,
-               missing, lane, dimensions):
+def _backtrack(
+    level,
+    saved_base,
+    saved_mask,
+    gap,
+    gap_level,
+    outer,
+    lower,
+    upper,
+    point,
+    points,
+    missing,
+    lane,
+    dimensions,
+):
     """Climb to the deepest level that still has children to visit.
 
     Returns ``(node, level, saved_mask, gap, gap_level)``; ``node`` is 0 when
@@ -302,7 +367,9 @@ def _store_ranking(ranking, query, lane, k, mode, distances, indices, counts):
     first, first_id, second, second_id = ranking
     found = cuda.popc(cuda.ballot_sync(FULL_MASK, lane < k and first_id != MISSING))
     if mode == TWO_RUNS:
-        found += cuda.popc(cuda.ballot_sync(FULL_MASK, lane + 32 < k and second_id != MISSING))
+        found += cuda.popc(
+            cuda.ballot_sync(FULL_MASK, lane + 32 < k and second_id != MISSING)
+        )
     if lane == 0:
         counts[query] = found
     if lane < k:
@@ -318,8 +385,22 @@ def _nearest_kernel(mode, dimensions):
     """Return the k-NN kernel for one ranking layout and dimension."""
 
     @cuda.jit(cache=True)
-    def search(points, ids, ranges, lower, upper, heap, axes, depth, queries, k, bound,
-               distances, indices, counts):
+    def search(
+        points,
+        ids,
+        ranges,
+        lower,
+        upper,
+        heap,
+        axes,
+        depth,
+        queries,
+        k,
+        bound,
+        distances,
+        indices,
+        counts,
+    ):
         """Warp-per-query k-NN search."""
         thread = cuda.grid(1)
         query = thread // 32
@@ -333,12 +414,28 @@ def _nearest_kernel(mode, dimensions):
         ranking = (inf, int64(MISSING), inf, int64(MISSING))
 
         # Seed the ranking with a contiguous range around the query's own leaf.
-        seed_first, seed_stop = _seed_leaves(ranges, depth, _home_leaf(heap, axes, depth, point), k)
+        seed_first, seed_stop = _seed_leaves(
+            ranges, depth, _home_leaf(heap, axes, depth, point), k
+        )
         seed_start, seed_end = ranges[seed_first, 0], ranges[seed_stop - 1, 1]
         limit = bound
         outer = outer_threshold(points, point, limit)
-        ranking, limit, outer = _scan(points, ids, seed_start, seed_end, point,
-                                      bound, inclusive, k, mode, dimensions, lane, ranking, limit, outer)
+        ranking, limit, outer = _scan(
+            points,
+            ids,
+            seed_start,
+            seed_end,
+            point,
+            bound,
+            inclusive,
+            k,
+            mode,
+            dimensions,
+            lane,
+            ranking,
+            limit,
+            outer,
+        )
 
         node = int32(1 if seed_stop - seed_first < leaves else 0)
         level = 0
@@ -349,20 +446,61 @@ def _nearest_kernel(mode, dimensions):
         while node:
             descended = False
             if node < leaves:
-                node, level, saved_base, saved_mask, gap, gap_level, descended = _descend(
-                    node, level, depth, saved_base, saved_mask, outer, seed_first, seed_stop,
-                    lower, upper, point, points, ranges, missing, lane, dimensions,
+                node, level, saved_base, saved_mask, gap, gap_level, descended = (
+                    _descend(
+                        node,
+                        level,
+                        depth,
+                        saved_base,
+                        saved_mask,
+                        outer,
+                        seed_first,
+                        seed_stop,
+                        lower,
+                        upper,
+                        point,
+                        points,
+                        ranges,
+                        missing,
+                        lane,
+                        dimensions,
+                    )
                 )
             if descended:
                 continue
             if node >= leaves:
                 start, stop = _leaf_span(ranges, node, 0)
-                ranking, limit, outer = _scan(points, ids, start, stop, point, bound, inclusive,
-                                              k, mode, dimensions, lane, ranking, limit, outer)
+                ranking, limit, outer = _scan(
+                    points,
+                    ids,
+                    start,
+                    stop,
+                    point,
+                    bound,
+                    inclusive,
+                    k,
+                    mode,
+                    dimensions,
+                    lane,
+                    ranking,
+                    limit,
+                    outer,
+                )
 
             node, level, saved_mask, gap, gap_level = _backtrack(
-                level, saved_base, saved_mask, gap, gap_level, outer, lower, upper, point, points,
-                missing, lane, dimensions,
+                level,
+                saved_base,
+                saved_mask,
+                gap,
+                gap_level,
+                outer,
+                lower,
+                upper,
+                point,
+                points,
+                missing,
+                lane,
+                dimensions,
             )
 
         _store_ranking(ranking, query, lane, k, mode, distances, indices, counts)
@@ -389,7 +527,20 @@ def _accept_boxes(ids, ranges, base, shift, inside, lane, slot, output):
 
 
 @cuda.jit(device=True, inline=True)
-def _scan_leaf(points, ids, ranges, node, point, radius, inner, outer, lane, slot, output, dimensions):
+def _scan_leaf(
+    points,
+    ids,
+    ranges,
+    node,
+    point,
+    radius,
+    inner,
+    outer,
+    lane,
+    slot,
+    output,
+    dimensions,
+):
     """Test the points of one leaf against the radius, 32 at a time.
 
     Returns ``slot`` advanced by the number of matches; their ids are written
@@ -413,7 +564,20 @@ def _scan_leaf(points, ids, ranges, node, point, radius, inner, outer, lane, slo
 
 
 @cuda.jit(device=True)
-def _radius_walk(points, ids, ranges, lower, upper, depth, point, radius, lane, slot, output, dimensions):
+def _radius_walk(
+    points,
+    ids,
+    ranges,
+    lower,
+    upper,
+    depth,
+    point,
+    radius,
+    lane,
+    slot,
+    output,
+    dimensions,
+):
     """Visit every point within ``radius``; return ``slot`` advanced by the match count.
 
     Matches are written to ``output[slot:]`` in visiting order unless
@@ -432,7 +596,9 @@ def _radius_walk(points, ids, ranges, lower, upper, depth, point, radius, lane, 
             base = node * width
             inside = partial = False
             if lane < width:
-                near, far = _box_gaps(lower, upper, base + lane, point, points, dimensions)
+                near, far = _box_gaps(
+                    lower, upper, base + lane, point, points, dimensions
+                )
                 inside = far < inner
                 partial = not inside and near <= outer
             slot = _accept_boxes(ids, ranges, base, shift, inside, lane, slot, output)
@@ -446,7 +612,20 @@ def _radius_walk(points, ids, ranges, lower, upper, depth, point, radius, lane, 
                 level += 1
                 continue
         else:
-            slot = _scan_leaf(points, ids, ranges, node, point, radius, inner, outer, lane, slot, output, dimensions)
+            slot = _scan_leaf(
+                points,
+                ids,
+                ranges,
+                node,
+                point,
+                radius,
+                inner,
+                outer,
+                lane,
+                slot,
+                output,
+                dimensions,
+            )
 
         node = 0
         while level:
@@ -475,8 +654,20 @@ def _count_kernel(dimensions):
             radius = radii[query]
             total = int64(0)
             if radius >= 0.0:
-                total = _radius_walk(points, ids, ranges, lower, upper, depth, queries[query], radius,
-                                     thread % 32, int64(0), None, dimensions)
+                total = _radius_walk(
+                    points,
+                    ids,
+                    ranges,
+                    lower,
+                    upper,
+                    depth,
+                    queries[query],
+                    radius,
+                    thread % 32,
+                    int64(0),
+                    None,
+                    dimensions,
+                )
             if thread % 32 == 0:
                 counts[query] = total
 
@@ -493,9 +684,25 @@ def _fill_kernel(dimensions):
         thread = cuda.grid(1)
         query = thread // 32
         # Write nothing when the caller's buffer cannot hold every match.
-        if query < queries.shape[0] and offsets[queries.shape[0]] <= output.shape[0] and radii[query] >= 0.0:
-            _radius_walk(points, ids, ranges, lower, upper, depth, queries[query], radii[query],
-                         thread % 32, offsets[query], output, dimensions)
+        if (
+            query < queries.shape[0]
+            and offsets[queries.shape[0]] <= output.shape[0]
+            and radii[query] >= 0.0
+        ):
+            _radius_walk(
+                points,
+                ids,
+                ranges,
+                lower,
+                upper,
+                depth,
+                queries[query],
+                radii[query],
+                thread % 32,
+                offsets[query],
+                output,
+                dimensions,
+            )
 
     return fill
 
@@ -522,15 +729,24 @@ def nearest(index, queries, k, bound, distances, indices, counts, stream):
         return
     kernel = _nearest_kernel(ranking_mode(k), queries.shape[1])
     kernel[(len(queries) + 3) // 4, 128, numba_stream(stream)](
-        *index.views, index.depth, *as_numba(queries), k, float(bound), *as_numba(distances, indices, counts),
+        *index.views,
+        index.depth,
+        *as_numba(queries),
+        k,
+        float(bound),
+        *as_numba(distances, indices, counts),
     )
 
 
 def count(index, queries, radii, counts, stream):
     """Count the points within ``radii[i]`` of every query ``i``."""
     if len(queries):
-        _count_kernel(queries.shape[1])[(len(queries) + 3) // 4, 128, numba_stream(stream)](
-            *index.views[:5], index.depth, *as_numba(queries, radii, counts),
+        _count_kernel(queries.shape[1])[
+            (len(queries) + 3) // 4, 128, numba_stream(stream)
+        ](
+            *index.views[:5],
+            index.depth,
+            *as_numba(queries, radii, counts),
         )
 
 
@@ -540,6 +756,10 @@ def fill(index, queries, radii, offsets, output, stream):
     Nothing is written when ``offsets[-1]`` exceeds the size of ``output``.
     """
     if len(queries):
-        _fill_kernel(queries.shape[1])[(len(queries) + 3) // 4, 128, numba_stream(stream)](
-            *index.views[:5], index.depth, *as_numba(queries, radii, offsets, output),
+        _fill_kernel(queries.shape[1])[
+            (len(queries) + 3) // 4, 128, numba_stream(stream)
+        ](
+            *index.views[:5],
+            index.depth,
+            *as_numba(queries, radii, offsets, output),
         )

@@ -22,7 +22,9 @@ class StreamOrderingMixin:
         stream = as_cupy_stream(stream)
         wait_for(stream, self._ready)
         with self._lock:
-            self._pending = [(event, owners) for event, owners in self._pending if not event.done]
+            self._pending = [
+                (event, owners) for event, owners in self._pending if not event.done
+            ]
         return stream
 
     def retain(self, stream, *owners):

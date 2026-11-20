@@ -28,7 +28,8 @@ class TreeAdapter:
     def __repr__(self):
         """Return the class, size, dimension and dtype."""
         engine = self._engine
-        return f"{type(self).__module__}.{type(self).__name__}(n={engine.n}, m={engine.m}, dtype={engine.dtype})"
+        name = f"{type(self).__module__}.{type(self).__name__}"
+        return f"{name}(n={engine.n}, m={engine.m}, dtype={engine.dtype})"
 
     def _host_result(self, *arrays):
         """Copy CuPy results to the host; NumPy results pass through."""

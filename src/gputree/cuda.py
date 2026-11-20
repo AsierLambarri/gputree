@@ -35,8 +35,18 @@ from ._validation import (
 )
 
 __all__ = [
-    "DeviceView", "build_block", "build_block_into", "device_view", "explain", "nearest", "nearest_k",
-    "device_query", "device_query_radius", "radius_count", "radius_next", "tree_argument",
+    "DeviceView",
+    "build_block",
+    "build_block_into",
+    "device_view",
+    "explain",
+    "nearest",
+    "nearest_k",
+    "device_query",
+    "device_query_radius",
+    "radius_count",
+    "radius_next",
+    "tree_argument",
 ]
 
 
@@ -69,7 +79,9 @@ def _device_queries(engine, X, stream):
     return queries
 
 
-def device_query(tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=inf, *, stream=None, out=None):
+def device_query(
+    tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=inf, *, stream=None, out=None
+):
     """Find the ``k`` nearest neighbors of every query and keep the results on the GPU.
 
     Parameters
@@ -102,7 +114,9 @@ def device_query(tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=inf, *, stre
     return engine.nearest(queries, k, p, bound, stream=stream, out=out)
 
 
-def device_query_radius(tree, X, r, p=2.0, eps=0.0, *, stream=None, offsets=None, indices=None, sort=False):
+def device_query_radius(
+    tree, X, r, p=2.0, eps=0.0, *, stream=None, offsets=None, indices=None, sort=False
+):
     """Find every point within ``r`` of each query and return CSR arrays on the GPU.
 
     Parameters
@@ -143,7 +157,9 @@ def device_query_radius(tree, X, r, p=2.0, eps=0.0, *, stream=None, offsets=None
     queries = _device_queries(engine, X, stream)
     with stream:
         radii = as_radii(r, (len(queries),), p, device=True)
-    return engine.radius_csr(queries, radii, p, sort=sort, stream=stream, offsets=offsets, indices=indices)
+    return engine.radius_csr(
+        queries, radii, p, sort=sort, stream=stream, offsets=offsets, indices=indices
+    )
 
 
 def explain(tree, operation, n_queries, *, k=1, p=2.0, on_host=False):

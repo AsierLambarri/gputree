@@ -47,8 +47,8 @@ def brute_nearest(data, queries, k, p=2.0, bound=np.inf):
         admissible = np.flatnonzero((row < bound) | (inclusive & (row == bound)))
         order = admissible[np.lexsort((admissible, row[admissible]))][:k]
         counts[query] = len(order)
-        distances[query, :len(order)] = row[order]
-        indices[query, :len(order)] = order
+        distances[query, : len(order)] = row[order]
+        indices[query, : len(order)] = order
     return distances, indices, counts
 
 
@@ -56,14 +56,16 @@ def brute_radius(data, queries, radii, p=2.0):
     """Return the sorted original indices within every query's radius."""
     table = _all_distances(data, queries, p)
     radii = np.broadcast_to(radii, (len(queries),))
-    return [np.flatnonzero(table[query] <= radii[query]) for query in range(len(queries))]
+    return [
+        np.flatnonzero(table[query] <= radii[query]) for query in range(len(queries))
+    ]
 
 
 def tricky_points(rng, n, m, dtype):
     """Uniform points with duplicates, a shared coordinate and a far outlier."""
     points = rng.random((n, m))
     if n > 8:
-        points[n // 2:n // 2 + 4] = points[1]
+        points[n // 2 : n // 2 + 4] = points[1]
         points[: n // 4, 0] = 0.5
         points[-1] = 10.0
     return points.astype(dtype)

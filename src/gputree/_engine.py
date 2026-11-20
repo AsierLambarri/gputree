@@ -26,7 +26,13 @@ from ._results import reported_bounding_box
 from ._routing import nearest_route
 from ._streams import StreamOrderingMixin
 from ._traversal import DeviceView
-from ._validation import as_points, check_disjoint, check_output, check_positive_int, floating_dtype
+from ._validation import (
+    as_points,
+    check_disjoint,
+    check_output,
+    check_positive_int,
+    floating_dtype,
+)
 
 PICKLE_VERSION = 1
 
@@ -54,7 +60,16 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         A box that must enclose the data. Kept for compatibility.
     """
 
-    def __init__(self, data, *, dtype=None, leafsize=10, compact=False, balanced=False, root_bbox=None):
+    def __init__(
+        self,
+        data,
+        *,
+        dtype=None,
+        leafsize=10,
+        compact=False,
+        balanced=False,
+        root_bbox=None,
+    ):
         """Validate the input and build the heap on the CPU or the GPU."""
         self.leafsize = check_positive_int(leafsize, "leafsize")
         self.compact = bool(compact)
@@ -67,7 +82,10 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
             self._build_on_device(cp.asarray(source), root_bbox)
 
     def _build_on_host(self, source, root_bbox):
-        """Build small trees from host data on the CPU; the GPU copy is made on first use."""
+        """Build a small tree from host data on the CPU.
+
+        The GPU copy is made the first time a GPU route needs it.
+        """
         if not np.isfinite(source).all():
             raise ValueError("data must contain only finite coordinates")
         n, m = source.shape
@@ -75,7 +93,10 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         upper = source.max(axis=0) if n else np.zeros(m, source.dtype)
         axes = split_axes(lower, upper, n.bit_length(), self.compact)
         ids = build_heap_host(source, axes)
-        self._install(reported_bounding_box(root_bbox, lower, upper), host=(source[ids], ids, axes))
+        self._install(
+            reported_bounding_box(root_bbox, lower, upper),
+            host=(source[ids], ids, axes),
+        )
 
     def _build_on_device(self, source, root_bbox):
         """Build the heap on the GPU and keep it there."""
@@ -84,8 +105,20 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         lower, upper, finite = bounding_box(source, stream)
         if not finite:
             raise ValueError("data must contain only finite coordinates")
-        arrays = build_heap(source, lower, upper, compact=self.compact, balanced=self.balanced, stream=stream)
-        self._install(reported_bounding_box(root_bbox, lower, upper), device=arrays, stream=stream, owners=(source,))
+        arrays = build_heap(
+            source,
+            lower,
+            upper,
+            compact=self.compact,
+            balanced=self.balanced,
+            stream=stream,
+        )
+        self._install(
+            reported_bounding_box(root_bbox, lower, upper),
+            device=arrays,
+            stream=stream,
+            owners=(source,),
+        )
 
     def _install(self, bbox, *, host=None, device=None, stream=None, owners=()):
         """Adopt heap arrays held on the host, on the device, or both."""
@@ -103,7 +136,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
             self._adopt_device(device, stream, owners)
 
     def _adopt_device(self, arrays, stream, owners=()):
-        """Record the device arrays, their readiness event and a kernel-argument view."""
+        """Record the device arrays, their readiness event and a kernel view."""
         self.device_id = cp.cuda.Device().id
         self._view = DeviceView(*as_numba(*arrays))
         self._ready = stream.record()
@@ -144,17 +177,22 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         return self._view
 
     def leaf_index(self, stream):
-        """Return the :class:`~gputree._leaf_index.LeafIndex`, building it on first use."""
-        return self._derived("leaf_index", stream,
-                             lambda stream: build_leaf_index(self.points, self.ids, self.axes, stream))
+        """Return the :class:`~gputree._leaf_index.LeafIndex`, built on first use."""
+        return self._derived(
+            "leaf_index",
+            stream,
+            lambda stream: build_leaf_index(self.points, self.ids, self.axes, stream),
+        )
 
     def original_points(self, stream):
         """Return the coordinates in their original order on the device."""
+
         def build(stream):
             """Copy the heap into original order on the device."""
             original = cp.empty_like(self.points)
             original[self.ids] = self.points
             return original
+
         return self._derived("original_points", stream, build)
 
     def host_arrays(self):
@@ -164,7 +202,10 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         if arrays is None:
             stream = self.use_stream()
             with stream:
-                arrays = tuple(cp.asnumpy(array, stream=stream) for array in (self.points, self.ids, self.axes))
+                arrays = tuple(
+                    cp.asnumpy(array, stream=stream)
+                    for array in (self.points, self.ids, self.axes)
+                )
             stream.synchronize()
             with self._lock:
                 self._host_arrays = arrays
@@ -216,33 +257,63 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         on_host = isinstance(queries, np.ndarray)
         route = nearest_route(self.n, len(queries), self.m, k, p, on_host=on_host)
         if route == "host":
-            distances, indices, counts = _heap_search.nearest_host(*self.host_arrays(), queries, k, bound, p)
+            distances, indices, counts = _heap_search.nearest_host(
+                *self.host_arrays(), queries, k, bound, p
+            )
             return distances.astype(self.dtype, copy=False), indices, counts
 
         stream = self.use_stream(stream)
         with stream:
             device_queries = cp.asarray(queries)
-            distances, indices, counts = self._nearest_outputs(len(queries), k, out, device_queries)
-            if route == "leaf":
-                _leaf_search.nearest(self.leaf_index(stream), device_queries, k, bound,
-                                     distances, indices, counts, stream)
-            else:
-                # Rank in float64 even when the caller wants float32 distances.
-                work = distances if distances.dtype == np.float64 else cp.empty(distances.shape, np.float64)
-                _heap_search.nearest_device(self.view, device_queries, k, bound, p, work, indices, counts, stream)
-                if work is not distances:
-                    distances[...] = work
+            distances, indices, counts = self._nearest_outputs(
+                len(queries), k, out, device_queries
+            )
+            self._nearest_device(
+                route, device_queries, k, p, bound, distances, indices, counts, stream
+            )
             self.retain(stream, queries, device_queries, distances, indices, counts)
             if on_host:
-                return tuple(cp.asnumpy(array, stream=stream, blocking=True) for array in (distances, indices, counts))
+                return tuple(
+                    cp.asnumpy(array, stream=stream, blocking=True)
+                    for array in (distances, indices, counts)
+                )
         return distances, indices, counts
 
+    def _nearest_device(
+        self, route, queries, k, p, bound, distances, indices, counts, stream
+    ):
+        """Run a k-NN batch on the device with the given route."""
+        if route == "leaf":
+            _leaf_search.nearest(
+                self.leaf_index(stream),
+                queries,
+                k,
+                bound,
+                distances,
+                indices,
+                counts,
+                stream,
+            )
+            return
+        # Rank in float64 even when the caller wants float32 distances.
+        work = distances
+        if distances.dtype != np.float64:
+            work = cp.empty(distances.shape, np.float64)
+        _heap_search.nearest_device(
+            self.view, queries, k, bound, p, work, indices, counts, stream
+        )
+        if work is not distances:
+            distances[...] = work
+
     def _nearest_outputs(self, n_queries, k, out, queries):
-        """Allocate or validate the ``(distances, indices, counts)`` outputs of a k-NN batch."""
+        """Allocate or validate the ``(distances, indices, counts)`` k-NN outputs."""
         shapes = ((n_queries, k), (n_queries, k), (n_queries,))
         dtypes = (self.dtype, np.int64, np.int64)
         if out is None:
-            return tuple(cp.empty(shape, dtype) for shape, dtype in zip(shapes, dtypes, strict=True))
+            return tuple(
+                cp.empty(shape, dtype)
+                for shape, dtype in zip(shapes, dtypes, strict=True)
+            )
         if len(out) != 3:
             raise ValueError("out must be a tuple (distances, indices, counts)")
         outputs = tuple(
@@ -260,7 +331,10 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         return PICKLE_VERSION, options, (*self.host_arrays(), self.bbox)
 
     def __setstate__(self, state):
-        """Restore a pickled tree; arrays stay on the host until a GPU route needs them."""
+        """Restore a pickled tree.
+
+        The arrays stay on the host until a GPU route needs them.
+        """
         version, options, arrays = state
         if version != PICKLE_VERSION:
             raise ValueError(f"unsupported gputree pickle version {version}")
@@ -272,7 +346,11 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
 def builds_on_host(n_points):
     """Whether a tree of ``n_points`` from host data is built on the CPU."""
     config = get_config()
-    return n_points <= HOST_BUILD_LIMIT and config["host_fallback"] and config["route"] in ("auto", "host")
+    return (
+        n_points <= HOST_BUILD_LIMIT
+        and config["host_fallback"]
+        and config["route"] in ("auto", "host")
+    )
 
 
 __all__ = ["Engine"]

@@ -20,7 +20,14 @@ def _search(tree, queries, k, radius):
 @njit
 def _build_and_return(points):
     tree = gputree.KDTree(points, 12)
-    return tree, tree.size, tree.leafsize, tree.data.shape[0], tree.idx.shape[0], tree.root_bbox[1, 0]
+    return (
+        tree,
+        tree.size,
+        tree.leafsize,
+        tree.data.shape[0],
+        tree.idx.shape[0],
+        tree.root_bbox[1, 0],
+    )
 
 
 @njit(parallel=True)
@@ -36,13 +43,18 @@ def _parallel_caller(tree, queries):
 class CompiledCallers(unittest.TestCase):
     def check_against_python(self, tree, queries):
         compiled = _search(tree, queries, 5, 0.2)
-        python = (*tree.query(queries, 5), tree.query_radius(queries, 0.2, return_sorted=True),
-                  tree.query_radius(queries, 0.2, return_length=True))
+        python = (
+            *tree.query(queries, 5),
+            tree.query_radius(queries, 0.2, return_sorted=True),
+            tree.query_radius(queries, 0.2, return_length=True),
+        )
         for got, want in zip(compiled[:3], python[:3], strict=True):
             self.assertEqual(got.dtype, want.dtype)
             np.testing.assert_array_equal(got, want)
         for got, want in zip(compiled[3:], python[3:], strict=True):
-            self.assertEqual([row.tolist() for row in got], [row.tolist() for row in want])
+            self.assertEqual(
+                [row.tolist() for row in got], [row.tolist() for row in want]
+            )
 
     def test_small_trees_on_the_cpu_and_large_ones_on_the_gpu(self):
         rng = np.random.default_rng(61)
@@ -52,7 +64,10 @@ class CompiledCallers(unittest.TestCase):
             queries = rng.random((batch, m)).astype(np.float32)
             with self.subTest(n=n):
                 self.check_against_python(tree, queries)
-            with self.subTest(n=n, fallback=False), gputree.config_context(host_fallback=False):
+            with (
+                self.subTest(n=n, fallback=False),
+                gputree.config_context(host_fallback=False),
+            ):
                 self.check_against_python(tree, queries)
 
     def test_construct_return_and_attributes(self):
@@ -61,7 +76,9 @@ class CompiledCallers(unittest.TestCase):
         self.assertIsInstance(tree, gputree.KDTree)
         self.assertEqual((size, leafsize, n_data, n_idx), (300, 12, 300, 300))
         self.assertEqual(upper, points[:, 0].max())
-        np.testing.assert_array_equal(tree.query(points[:4], 1)[1].ravel(), np.arange(4))
+        np.testing.assert_array_equal(
+            tree.query(points[:4], 1)[1].ravel(), np.arange(4)
+        )
 
     def test_parallel_caller_and_errors(self):
         rng = np.random.default_rng(71)

@@ -17,7 +17,7 @@ test = ["scipy>=1.14", "numba-kdtree==0.6.0"]
 where = ["src"]
 
 [tool.ruff]
-line-length = 120
+line-length = 88
 target-version = "py312"
 
 [tool.ruff.lint]

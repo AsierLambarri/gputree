@@ -42,7 +42,9 @@ def prefers_host(n_points, n_queries, dimensions):
 def _forced(route, supported):
     """Return the forced route, or raise if it cannot serve the call."""
     if route not in supported:
-        raise ValueError(f"route {route!r} cannot serve this query; it supports {supported}")
+        raise ValueError(
+            f"route {route!r} cannot serve this query; it supports {supported}"
+        )
     return route
 
 
@@ -71,7 +73,11 @@ def nearest_route(n_points, n_queries, dimensions, k, p, *, on_host):
         supported.append("leaf")
     if config["route"] != "auto":
         return _forced(config["route"], supported)
-    if "host" in supported and config["host_fallback"] and prefers_host(n_points, n_queries, dimensions):
+    if (
+        "host" in supported
+        and config["host_fallback"]
+        and prefers_host(n_points, n_queries, dimensions)
+    ):
         return "host"
     return "leaf" if "leaf" in supported else "heap"
 
@@ -86,6 +92,10 @@ def radius_route(n_points, n_queries, dimensions, p, *, on_host):
         supported.append("leaf")
     if config["route"] != "auto":
         return _forced(config["route"], supported)
-    if "host" in supported and config["host_fallback"] and prefers_host(n_points, n_queries, dimensions):
+    if (
+        "host" in supported
+        and config["host_fallback"]
+        and prefers_host(n_points, n_queries, dimensions)
+    ):
         return "host"
     return "leaf" if "leaf" in supported else "heap"

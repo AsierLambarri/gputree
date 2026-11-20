@@ -10,9 +10,13 @@ from ._engine import Engine
 from ._validation import as_queries, as_radii, check_p, check_positive_int
 
 _METRIC_NORMS = {
-    "euclidean": 2.0, "l2": 2.0,
-    "manhattan": 1.0, "cityblock": 1.0, "l1": 1.0,
-    "chebyshev": inf, "infinity": inf,
+    "euclidean": 2.0,
+    "l2": 2.0,
+    "manhattan": 1.0,
+    "cityblock": 1.0,
+    "l1": 1.0,
+    "chebyshev": inf,
+    "infinity": inf,
 }
 
 
@@ -21,7 +25,9 @@ def _metric_norm(metric, p):
     if metric in ("minkowski", "p"):
         return check_p(p)
     if metric not in _METRIC_NORMS:
-        raise ValueError(f"metric {metric!r} is not supported; use one of {KDTree.valid_metrics}")
+        raise ValueError(
+            f"metric {metric!r} is not supported; use one of {KDTree.valid_metrics}"
+        )
     return _METRIC_NORMS[metric]
 
 
@@ -29,12 +35,14 @@ def _object_rows(offsets, values):
     """Split CSR rows into an object array of NumPy arrays."""
     rows = np.empty(len(offsets) - 1, dtype=object)
     for row in range(len(rows)):
-        rows[row] = values[offsets[row]:offsets[row + 1]]
+        rows[row] = values[offsets[row] : offsets[row + 1]]
     return rows
 
 
 class KDTree(TreeAdapter):
-    """Exact k-d tree on an NVIDIA GPU with the interface of :class:`sklearn.neighbors.KDTree`.
+    """Exact k-d tree on an NVIDIA GPU with scikit-learn's interface.
+
+    Follows :class:`sklearn.neighbors.KDTree`.
 
     Parameters
     ----------
@@ -55,7 +63,17 @@ class KDTree(TreeAdapter):
         Supported metric names.
     """
 
-    valid_metrics = ("euclidean", "l2", "minkowski", "p", "manhattan", "cityblock", "l1", "chebyshev", "infinity")
+    valid_metrics = (
+        "euclidean",
+        "l2",
+        "minkowski",
+        "p",
+        "manhattan",
+        "cityblock",
+        "l1",
+        "chebyshev",
+        "infinity",
+    )
 
     def __init__(self, X, leaf_size=40, metric="minkowski", **kwargs):
         """Build the tree; see the class docstring for the parameters."""
@@ -75,10 +93,20 @@ class KDTree(TreeAdapter):
         """Return validated 2-D query points."""
         queries, batch_shape = as_queries(X, self._engine.m, np.float64, flatten=False)
         if len(batch_shape) != 1:
-            raise ValueError(f"X must be a 2-D array of shape (n_queries, {self._engine.m})")
+            raise ValueError(
+                f"X must be a 2-D array of shape (n_queries, {self._engine.m})"
+            )
         return queries
 
-    def query(self, X, k=1, return_distance=True, dualtree=False, breadth_first=False, sort_results=True):
+    def query(
+        self,
+        X,
+        k=1,
+        return_distance=True,
+        dualtree=False,
+        breadth_first=False,
+        sort_results=True,
+    ):
         """Query the tree for the ``k`` nearest neighbors.
 
         Parameters
@@ -103,13 +131,20 @@ class KDTree(TreeAdapter):
         """
         k = check_positive_int(k, "k")
         if k > self._engine.n:
-            raise ValueError(f"k must be less than or equal to the number of training points ({self._engine.n})")
+            raise ValueError(
+                "k must be less than or equal to the number of training points "
+                f"({self._engine.n})"
+            )
         queries = self._queries(X)
-        distances, indices, _ = self._host_result(*self._engine.nearest(queries, k, self.p, inf))
+        distances, indices, _ = self._host_result(
+            *self._engine.nearest(queries, k, self.p, inf)
+        )
         indices = indices.astype(np.intp, copy=False)
         return (distances, indices) if return_distance else indices
 
-    def query_radius(self, X, r, return_distance=False, count_only=False, sort_results=False):
+    def query_radius(
+        self, X, r, return_distance=False, count_only=False, sort_results=False
+    ):
         """Find the points within distance ``r`` of each query point.
 
         Parameters
@@ -143,7 +178,9 @@ class KDTree(TreeAdapter):
         xp = cp.get_array_module(queries)
         radii = as_radii(r, (len(queries),), self.p, device=xp is cp, keep_sign=True)
         if count_only:
-            return cp.asnumpy(self._engine.radius_counts(queries, radii, self.p)).astype(np.intp)
+            return cp.asnumpy(
+                self._engine.radius_counts(queries, radii, self.p)
+            ).astype(np.intp)
         offsets, indices = self._engine.radius_lists(queries, radii, self.p, sort=True)
         index_rows = _object_rows(offsets, indices.astype(np.intp, copy=False))
         if not return_distance:

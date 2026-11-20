@@ -24,7 +24,9 @@ from ._cuda_utils import as_numba, numba_stream
 LEAF_CAPACITY = 128
 """Threads per packing block; leaves never exceed 63 points plus 25 pivots."""
 
-LeafIndex = namedtuple("LeafIndex", "points ids ranges lower upper heap axes depth views")
+LeafIndex = namedtuple(
+    "LeafIndex", "points ids ranges lower upper heap axes depth views"
+)
 LeafIndex.__doc__ = """Device arrays of the leaf index.
 
 Attributes
@@ -78,7 +80,9 @@ def _leaf_lengths(masks, span, last, lengths):
 
 
 @cuda.jit
-def _pack_leaves(points, ids, packed, packed_ids, ranges, depth, span, last, masks, ends):
+def _pack_leaves(
+    points, ids, packed, packed_ids, ranges, depth, span, last, masks, ends
+):
     """Copy one leaf per block: its bottom subtree, then its routed pivots."""
     leaf = cuda.blockIdx.x
     lane = cuda.threadIdx.x
@@ -108,7 +112,10 @@ def _pack_leaves(points, ids, packed, packed_ids, ranges, depth, span, last, mas
 
 @cuda.jit(device=True, inline=True)
 def block_extrema(low, high):
-    """Return the block-wide minimum of ``low`` and maximum of ``high`` (128 threads)."""
+    """Return the block-wide minimum of ``low`` and maximum of ``high``.
+
+    The block must have :data:`LEAF_CAPACITY` (128) threads.
+    """
     lane = cuda.threadIdx.x
     minimums = cuda.shared.array(LEAF_CAPACITY, float64)
     maximums = cuda.shared.array(LEAF_CAPACITY, float64)
@@ -159,6 +166,59 @@ def leaf_depth(n):
     return max(0, n.bit_length() - 6)
 
 
+def _pack(heap, heap_ids, axes, depth, span, last):
+    """Pack every bottom subtree and its routed pivots into a contiguous leaf.
+
+    Returns the packed coordinates, their original indices and the range of
+    every leaf. Runs on CuPy's current stream.
+    """
+    n, dimensions = heap.shape
+    leaves = 1 << depth
+    launch_stream = numba_stream(cp.cuda.get_current_stream())
+    packed = cp.empty((n, dimensions), dtype=heap.dtype, order="F")
+    packed_ids = cp.empty_like(heap_ids)
+    ranges = cp.empty((leaves, 2), dtype=cp.int32)
+    masks = cp.zeros(leaves, dtype=cp.uint32)
+    lengths = cp.empty(leaves, dtype=cp.int32)
+    blocks = (leaves + 127) // 128
+    _route_pivots[blocks, 128, launch_stream](*as_numba(heap, axes, masks))
+    _leaf_lengths[blocks, 128, launch_stream](
+        as_numba(masks)[0], span, last, as_numba(lengths)[0]
+    )
+    ends = cp.cumsum(lengths, dtype=cp.int32)
+    _pack_leaves[leaves, LEAF_CAPACITY, launch_stream](
+        *as_numba(heap, heap_ids, packed, packed_ids, ranges),
+        depth,
+        span,
+        last,
+        *as_numba(masks, ends),
+    )
+    return packed, packed_ids, ranges
+
+
+def _boxes(packed, ranges, depth):
+    """Compute the box of every leaf, then merge boxes up to the root.
+
+    Returns axis-major ``lower`` and ``upper`` corners indexed by one-based
+    node number. Runs on CuPy's current stream.
+    """
+    dimensions = packed.shape[1]
+    leaves = 1 << depth
+    launch_stream = numba_stream(cp.cuda.get_current_stream())
+    lower = cp.empty((dimensions, 2 * leaves), dtype=packed.dtype)
+    upper = cp.empty_like(lower)
+    boxes = as_numba(lower, upper)
+    _leaf_boxes[leaves * dimensions, LEAF_CAPACITY, launch_stream](
+        *as_numba(packed, ranges), *boxes
+    )
+    for level in range(depth - 1, -1, -1):
+        first = 1 << level
+        _parent_boxes[(first * dimensions + 127) // 128, 128, launch_stream](
+            *boxes, first
+        )
+    return lower, upper
+
+
 def build_leaf_index(heap, heap_ids, axes, stream):
     """Build the leaf index of a non-empty heap.
 
@@ -177,33 +237,14 @@ def build_leaf_index(heap, heap_ids, axes, stream):
     -------
     LeafIndex
     """
-    n, dimensions = heap.shape
+    n = heap.shape[0]
     if not 0 < n < 2**31:
         raise ValueError("the leaf index needs between 1 and 2**31 - 1 points")
     depth = leaf_depth(n)
-    leaves = 1 << depth
     span = 1 << (n.bit_length() - depth - 1)
     last = n - ((1 << (n.bit_length() - 1)) - 1)
-    launch_stream = numba_stream(stream)
     with stream:
-        packed = cp.empty((n, dimensions), dtype=heap.dtype, order="F")
-        packed_ids = cp.empty_like(heap_ids)
-        ranges = cp.empty((leaves, 2), dtype=cp.int32)
-        lower = cp.empty((dimensions, 2 * leaves), dtype=heap.dtype)
-        upper = cp.empty_like(lower)
-        masks = cp.zeros(leaves, dtype=cp.uint32)
-        lengths = cp.empty(leaves, dtype=cp.int32)
-        blocks = (leaves + 127) // 128
-        _route_pivots[blocks, 128, launch_stream](*as_numba(heap, axes, masks))
-        _leaf_lengths[blocks, 128, launch_stream](as_numba(masks)[0], span, last, as_numba(lengths)[0])
-        ends = cp.cumsum(lengths, dtype=cp.int32)
-        _pack_leaves[leaves, LEAF_CAPACITY, launch_stream](
-            *as_numba(heap, heap_ids, packed, packed_ids, ranges), depth, span, last, *as_numba(masks, ends),
-        )
-        boxes = as_numba(lower, upper)
-        _leaf_boxes[leaves * dimensions, LEAF_CAPACITY, launch_stream](*as_numba(packed, ranges), *boxes)
-        for level in range(depth - 1, -1, -1):
-            first = 1 << level
-            _parent_boxes[(first * dimensions + 127) // 128, 128, launch_stream](*boxes, first)
+        packed, packed_ids, ranges = _pack(heap, heap_ids, axes, depth, span, last)
+        lower, upper = _boxes(packed, ranges, depth)
     arrays = (packed, packed_ids, ranges, lower, upper, heap, axes)
     return LeafIndex(*arrays, depth, as_numba(*arrays))

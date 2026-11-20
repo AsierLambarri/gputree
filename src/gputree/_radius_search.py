@@ -22,7 +22,9 @@ class RadiusSearchMixin:
 
         NumPy queries and radii give a NumPy result, CuPy ones a CuPy result.
         """
-        route = radius_route(self.n, len(queries), self.m, p, on_host=isinstance(queries, np.ndarray))
+        route = radius_route(
+            self.n, len(queries), self.m, p, on_host=isinstance(queries, np.ndarray)
+        )
         if route == "host":
             return _heap_search.count_host(*self.host_arrays(), queries, radii, p)
         stream = self.use_stream(stream)
@@ -48,26 +50,38 @@ class RadiusSearchMixin:
 
         Queries and radii may live on the host or the device.
         """
-        route = radius_route(self.n, len(queries), self.m, p, on_host=isinstance(queries, np.ndarray))
+        route = radius_route(
+            self.n, len(queries), self.m, p, on_host=isinstance(queries, np.ndarray)
+        )
         if route == "host":
             points, ids, axes = self.host_arrays()
             counts = _heap_search.count_host(points, ids, axes, queries, radii, p)
             offsets = np.zeros(len(queries) + 1, dtype=np.int64)
             np.cumsum(counts, out=offsets[1:])
-            indices = _heap_search.fill_host(points, ids, axes, queries, radii, p, offsets)
+            indices = _heap_search.fill_host(
+                points, ids, axes, queries, radii, p, offsets
+            )
             if sort:
                 _heap_search.sort_rows_host(offsets, indices)
             return offsets, indices
         offsets, indices = self.radius_csr(queries, radii, p, sort=sort, route=route)
         stream = cp.cuda.get_current_stream()
-        return cp.asnumpy(offsets, stream=stream), cp.asnumpy(indices, stream=stream, blocking=True)
+        return cp.asnumpy(offsets, stream=stream), cp.asnumpy(
+            indices, stream=stream, blocking=True
+        )
 
     def radius_rows(self, queries, radii, p, *, sort=False):
         """List radius matches as a Numba typed list of int64 arrays on the host."""
-        route = radius_route(self.n, len(queries), self.m, p, on_host=isinstance(queries, np.ndarray))
+        route = radius_route(
+            self.n, len(queries), self.m, p, on_host=isinstance(queries, np.ndarray)
+        )
         if route == "host":
-            return _heap_search.radius_rows_host(*self.host_arrays(), queries, radii, p, sort)
-        device_offsets, device_indices = self.radius_csr(queries, radii, p, sort=sort, route=route)
+            return _heap_search.radius_rows_host(
+                *self.host_arrays(), queries, radii, p, sort
+            )
+        device_offsets, device_indices = self.radius_csr(
+            queries, radii, p, sort=sort, route=route
+        )
         stream = cp.cuda.get_current_stream()
         offsets = cp.asnumpy(device_offsets, stream=stream)
         # Rows are copied out below, so a pooled pinned buffer can be reused at once.
@@ -77,7 +91,18 @@ class RadiusSearchMixin:
         stream.synchronize()
         return _heap_search.rows_to_list(indices, offsets, False)
 
-    def radius_csr(self, queries, radii, p, *, sort=False, stream=None, offsets=None, indices=None, route=None):
+    def radius_csr(
+        self,
+        queries,
+        radii,
+        p,
+        *,
+        sort=False,
+        stream=None,
+        offsets=None,
+        indices=None,
+        route=None,
+    ):
         """List radius matches on the device as CSR ``(offsets, indices)`` arrays.
 
         With a caller-provided ``indices`` buffer, counting, scanning and
@@ -91,43 +116,82 @@ class RadiusSearchMixin:
         stream = self.use_stream(stream)
         with stream:
             device_queries, device_radii = cp.asarray(queries), cp.asarray(radii)
-            caller_offsets = offsets is not None
-            if caller_offsets:
-                offsets = check_output(offsets, (n_queries + 1,), np.int64)
-            else:
-                offsets = cp.empty(n_queries + 1, dtype=np.int64)
-            if indices is not None:
-                if not hasattr(indices, "__cuda_array_interface__") or len(indices.shape) != 1:
-                    raise ValueError("indices must be a one-dimensional CUDA buffer")
-                indices = check_output(indices, indices.shape, np.int64)
-                check_disjoint(device_queries, offsets, indices)
-            elif caller_offsets:
-                check_disjoint(device_queries, offsets)
+            offsets, indices = _csr_outputs(n_queries, device_queries, offsets, indices)
 
             offsets[0] = 0
             counts = self._count_device(route, device_queries, device_radii, p, stream)
             cp.cumsum(counts, out=offsets[1:])
             if indices is None:
                 indices = cp.empty(int(offsets[-1].item()), dtype=np.int64)
-            if route == "leaf":
-                _leaf_search.fill(self.leaf_index(stream), device_queries, device_radii, offsets, indices, stream)
-            else:
-                _heap_search.fill_device(self.view, device_queries, device_radii, p, offsets, indices, stream)
+            self._fill_device(
+                route, device_queries, device_radii, p, offsets, indices, stream
+            )
             if sort:
                 required = int(offsets[-1].item())
                 if required <= indices.size:
                     sort_rows(offsets, indices[:required], self.n)
-            self.retain(stream, queries, radii, device_queries, device_radii, counts, offsets, indices)
+            self.retain(
+                stream,
+                queries,
+                radii,
+                device_queries,
+                device_radii,
+                counts,
+                offsets,
+                indices,
+            )
         return offsets, indices
+
+    def _fill_device(self, route, queries, radii, p, offsets, indices, stream):
+        """Write radius matches into CSR slots on the device with the given route."""
+        if route == "leaf":
+            _leaf_search.fill(
+                self.leaf_index(stream), queries, radii, offsets, indices, stream
+            )
+        else:
+            _heap_search.fill_device(
+                self.view, queries, radii, p, offsets, indices, stream
+            )
 
     def radius_distances(self, queries, offsets, indices, p):
         """Return the exact distance of every CSR match to its query, on the host."""
-        if isinstance(queries, np.ndarray) and radius_route(self.n, len(queries), self.m, p, on_host=True) == "host":
+        if (
+            isinstance(queries, np.ndarray)
+            and radius_route(self.n, len(queries), self.m, p, on_host=True) == "host"
+        ):
             return _heap_search.distances_host(self.data, queries, offsets, indices, p)
         stream = self.use_stream()
         with stream:
             device_offsets, device_indices = cp.asarray(offsets), cp.asarray(indices)
             distances = cp.empty(len(device_indices), dtype=np.float64)
-            _heap_search.distances_device(self.original_points(stream), cp.asarray(queries), device_offsets,
-                                          device_indices, p, distances, stream)
+            _heap_search.distances_device(
+                self.original_points(stream),
+                cp.asarray(queries),
+                device_offsets,
+                device_indices,
+                p,
+                distances,
+                stream,
+            )
             return cp.asnumpy(distances, stream=stream, blocking=True)
+
+
+def _csr_outputs(n_queries, queries, offsets, indices):
+    """Allocate or validate the CSR ``offsets`` and ``indices`` buffers.
+
+    A missing ``indices`` buffer stays None; it is allocated once the total
+    is known.
+    """
+    caller_offsets = offsets is not None
+    if caller_offsets:
+        offsets = check_output(offsets, (n_queries + 1,), np.int64)
+    else:
+        offsets = cp.empty(n_queries + 1, dtype=np.int64)
+    if indices is not None:
+        if not hasattr(indices, "__cuda_array_interface__") or len(indices.shape) != 1:
+            raise ValueError("indices must be a one-dimensional CUDA buffer")
+        indices = check_output(indices, indices.shape, np.int64)
+        check_disjoint(queries, offsets, indices)
+    elif caller_offsets:
+        check_disjoint(queries, offsets)
+    return offsets, indices

@@ -67,9 +67,17 @@ class KDTree(TreeAdapter):
     array([[0, 1]])
     """
 
-    def __init__(self, data, leafsize=10, compact=False, balanced=False, root_bbox=None):
+    def __init__(
+        self, data, leafsize=10, compact=False, balanced=False, root_bbox=None
+    ):
         """Build the tree; see the class docstring for the parameters."""
-        self._engine = Engine(data, leafsize=leafsize, compact=compact, balanced=balanced, root_bbox=root_bbox)
+        self._engine = Engine(
+            data,
+            leafsize=leafsize,
+            compact=compact,
+            balanced=balanced,
+            root_bbox=root_bbox,
+        )
 
     @property
     def data(self):
@@ -93,7 +101,7 @@ class KDTree(TreeAdapter):
 
     @property
     def root_bbox(self):
-        """ndarray, shape (2, m): the bounding box given at construction or of the data."""
+        """ndarray, shape (2, m): the bounding box given or computed at construction."""
         return self._engine.bbox.copy()
 
     def query(self, X, k=1, p=2.0, eps=0.0, distance_upper_bound=inf):
@@ -134,7 +142,9 @@ class KDTree(TreeAdapter):
         """Same as :meth:`query`; every query runs in parallel."""
         return self.query(X, k, p, eps, distance_upper_bound)
 
-    def query_radius(self, X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False):
+    def query_radius(
+        self, X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False
+    ):
         """Find every point within distance ``r`` of each query point.
 
         Parameters
@@ -163,14 +173,18 @@ class KDTree(TreeAdapter):
         """
         p = check_p(p)
         check_eps(eps)
-        queries, batch_shape = as_queries(X, self._engine.m, self._engine.dtype, flatten=True)
+        queries, batch_shape = as_queries(
+            X, self._engine.m, self._engine.dtype, flatten=True
+        )
         radii = as_radii(r, batch_shape, p, device=is_device_array(queries))
         if return_length:
             counts = cp.asnumpy(self._engine.radius_counts(queries, radii, p))
             return counts_to_list(counts)
         return self._engine.radius_rows(queries, radii, p, sort=return_sorted)
 
-    def query_radius_parallel(self, X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False):
+    def query_radius_parallel(
+        self, X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False
+    ):
         """Same as :meth:`query_radius`; every query runs in parallel."""
         return self.query_radius(X, r, p, eps, return_sorted, return_length)
 
@@ -183,7 +197,12 @@ class KDTree(TreeAdapter):
         """
         engine = self._engine
         config = get_config()
-        if engine.n and engine.n <= HOST_TREE_LIMIT and config["host_fallback"] and config["route"] in ("auto", "host"):
+        if (
+            engine.n
+            and engine.n <= HOST_TREE_LIMIT
+            and config["host_fallback"]
+            and config["route"] in ("auto", "host")
+        ):
             points, ids, axes = engine.host_arrays()
         else:
             points = np.empty((0, engine.m), dtype=engine.dtype)

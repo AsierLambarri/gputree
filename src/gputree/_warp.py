@@ -85,7 +85,9 @@ def split_runs(distance, index, other_distance, other_index, lane):
 
 
 @cuda.jit(device=True, inline=True)
-def insert_into_run(distance, index, below_distance, below_index, candidate, candidate_index):
+def insert_into_run(
+    distance, index, below_distance, below_index, candidate, candidate_index
+):
     """Return this lane's entry after inserting one candidate into a run.
 
     ``below_*`` is the entry of the previous lane, or ``-inf`` for lane 0.

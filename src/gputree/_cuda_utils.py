@@ -45,7 +45,10 @@ def launch(kernel, threads, stream, *args, block=128):
     """
     if threads <= 0:
         return
-    args = tuple(cuda.as_cuda_array(arg, sync=False) if isinstance(arg, cp.ndarray) else arg for arg in args)
+    args = tuple(
+        cuda.as_cuda_array(arg, sync=False) if isinstance(arg, cp.ndarray) else arg
+        for arg in args
+    )
     kernel[(threads + block - 1) // block, block, numba_stream(stream)](*args)
 
 
@@ -53,12 +56,16 @@ def check_device(device_id):
     """Raise unless CuPy and Numba both target the CUDA device ``device_id``."""
     current = cp.cuda.Device().id
     if current != device_id:
-        raise ValueError(f"the tree lives on CUDA device {device_id}, but CuPy's current device is {current}")
+        raise ValueError(
+            f"the tree lives on CUDA device {device_id}, "
+            f"but CuPy's current device is {current}"
+        )
     numba_device = cuda.current_context().device.id
     if numba_device != device_id:
         raise ValueError(
-            f"the tree lives on CUDA device {device_id}, but Numba's current device is {numba_device}; "
-            f"select it with numba.cuda.select_device({device_id}) or numba.cuda.gpus[{device_id}]"
+            f"the tree lives on CUDA device {device_id}, "
+            f"but Numba's current device is {numba_device}; select it with "
+            f"numba.cuda.select_device({device_id}) or numba.cuda.gpus[{device_id}]"
         )
 
 

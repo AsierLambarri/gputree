@@ -17,7 +17,9 @@ def check_positive_int(value, name):
     try:
         result = index(value)
     except TypeError:
-        raise TypeError(f"{name} must be an integer, got {type(value).__name__}") from None
+        raise TypeError(
+            f"{name} must be an integer, got {type(value).__name__}"
+        ) from None
     if result < 1:
         raise ValueError(f"{name} must be positive, got {result}")
     return result
@@ -111,11 +113,17 @@ def as_queries(X, dimensions, dtype, *, flatten):
     _check_real(array)
     if flatten:
         if array.size % dimensions:
-            raise ValueError(f"query size {array.size} is not a multiple of the dimension {dimensions}")
+            raise ValueError(
+                f"query size {array.size} is not a multiple "
+                f"of the dimension {dimensions}"
+            )
         batch_shape = (array.size // dimensions,)
     else:
         if array.ndim == 0 or array.shape[-1] != dimensions:
-            raise ValueError(f"queries must have a last axis of length {dimensions}, got shape {array.shape}")
+            raise ValueError(
+                f"queries must have a last axis of length {dimensions}, "
+                f"got shape {array.shape}"
+            )
         batch_shape = array.shape[:-1]
     queries = xp.ascontiguousarray(array, dtype=dtype).reshape(-1, dimensions)
     if not device and not np.isfinite(queries).all():
@@ -151,15 +159,26 @@ def check_output(buffer, shape, dtype):
     if buffer.__cuda_array_interface__["data"][1]:
         raise ValueError("output buffers must be writable")
     result = cp.asarray(buffer)
-    if (result.shape != tuple(shape) or result.dtype != dtype or not result.flags.c_contiguous
-            or result.device.id != cp.cuda.Device().id):
-        raise ValueError(f"output must be a C-contiguous {np.dtype(dtype)} device array of shape {tuple(shape)}")
+    if (
+        result.shape != tuple(shape)
+        or result.dtype != dtype
+        or not result.flags.c_contiguous
+        or result.device.id != cp.cuda.Device().id
+    ):
+        raise ValueError(
+            f"output must be a C-contiguous {np.dtype(dtype)} device array "
+            f"of shape {tuple(shape)}"
+        )
     return result
 
 
 def check_disjoint(*arrays):
     """Raise if any two CuPy arrays share memory."""
-    spans = sorted((array.data.ptr, array.data.ptr + array.nbytes) for array in arrays if array.size)
+    spans = sorted(
+        (array.data.ptr, array.data.ptr + array.nbytes)
+        for array in arrays
+        if array.size
+    )
     for (_, end), (start, _) in zip(spans[:-1], spans[1:], strict=True):
         if end > start:
             raise ValueError("input and output buffers must not overlap")

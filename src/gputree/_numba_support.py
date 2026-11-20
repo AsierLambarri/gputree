@@ -58,7 +58,9 @@ def tree_type(dtype):
 @typeof_impl.register(KDTree)
 def _typeof_tree(tree, context):
     """Give :class:`gputree.KDTree` instances their Numba type."""
-    return tree_type(types.float32 if tree._engine.dtype == np.float32 else types.float64)
+    return tree_type(
+        types.float32 if tree._engine.dtype == np.float32 else types.float64
+    )
 
 
 @register_model(KDTreeNumbaType)
@@ -84,8 +86,13 @@ for _member in ("size", "dimensions", "points", "ids", "axes"):
 def _unbox_tree(typ, obj, c):
     """Unbox a Python tree into its owner reference and host heap arrays."""
     tree = cgutils.create_struct_proxy(typ)(c.context, c.builder)
-    member_types = (types.int64, types.int64, types.Array(typ.dtype, 2, "C"),
-                    types.Array(types.int64, 1, "C"), types.Array(types.int64, 1, "C"))
+    member_types = (
+        types.int64,
+        types.int64,
+        types.Array(typ.dtype, 2, "C"),
+        types.Array(types.int64, 1, "C"),
+        types.Array(types.int64, 1, "C"),
+    )
     arrays = c.pyapi.call_method(obj, "_njit_arrays", ())
     failed = cgutils.alloca_once_value(c.builder, cgutils.is_null(c.builder, arrays))
     with c.builder.if_then(c.builder.not_(c.builder.load(failed))):
@@ -115,10 +122,15 @@ def _box_tree(typ, value, c):
 @overload(KDTree)
 def _construct(data, leafsize=10, compact=False, balanced=False, root_bbox=None):
     """Compile ``KDTree(...)`` inside ``@njit`` code as an object-mode call."""
-    result_type = tree_type(types.float32 if getattr(data, "dtype", None) == types.float32 else types.float64)
+    result_type = tree_type(
+        types.float32
+        if getattr(data, "dtype", None) == types.float32
+        else types.float64
+    )
 
-    def implementation(data, leafsize=10, compact=False, balanced=False, root_bbox=None):
-
+    def implementation(
+        data, leafsize=10, compact=False, balanced=False, root_bbox=None
+    ):
         """Build the tree in object mode."""
         with objmode(tree=result_type):
             tree = KDTree(data, leafsize, compact, balanced, root_bbox)
@@ -168,7 +180,6 @@ def _query(tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=np.inf):
     count_type = types.Array(types.int64, 1, "C")
 
     def implementation(tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=np.inf):
-
         """Search on the CPU when the routing rule allows, else call the Python tree."""
         queries = _host_queries(X, tree._dimensions, dtype)
         _check_options(p, eps)
@@ -178,10 +189,14 @@ def _query(tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=np.inf):
             raise ValueError("distance_upper_bound must not be NaN")
         if _on_host(tree, queries.shape[0], p):
             bound = abs(distance_upper_bound) if p == 2.0 else distance_upper_bound
-            distances, indices, counts = nearest_host(tree._points, tree._ids, tree._axes, queries, k, bound, p)
+            distances, indices, counts = nearest_host(
+                tree._points, tree._ids, tree._axes, queries, k, bound, p
+            )
             return distances.astype(dtype), indices, counts
         with objmode(distances=distance_type, indices=index_type, counts=count_type):
-            distances, indices, counts = tree.query(queries, k, p, eps, distance_upper_bound)
+            distances, indices, counts = tree.query(
+                queries, k, p, eps, distance_upper_bound
+            )
         return distances, indices, counts
 
     return implementation
@@ -194,20 +209,29 @@ def _query_radius(tree, X, r, p=2.0, eps=0.0, return_sorted=False, return_length
     dtype = np.float32 if tree.dtype == types.float32 else np.float64
     rows_type = types.ListType(types.Array(types.int64, 1, "C"))
 
-    def implementation(tree, X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False):
-
+    def implementation(
+        tree, X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False
+    ):
         """Search on the CPU when the routing rule allows, else call the Python tree."""
         queries = _host_queries(X, tree._dimensions, dtype)
         _check_options(p, eps)
-        radii = np.broadcast_to(np.asarray(r, dtype=np.float64), (queries.shape[0],)).copy()
+        radii = np.broadcast_to(
+            np.asarray(r, dtype=np.float64), (queries.shape[0],)
+        ).copy()
         if p == 2.0:
             radii = np.abs(radii)
         if _on_host(tree, queries.shape[0], p):
             if return_length:
-                return counts_to_list(count_host(tree._points, tree._ids, tree._axes, queries, radii, p))
-            return radius_rows_host(tree._points, tree._ids, tree._axes, queries, radii, p, return_sorted)
+                return counts_to_list(
+                    count_host(tree._points, tree._ids, tree._axes, queries, radii, p)
+                )
+            return radius_rows_host(
+                tree._points, tree._ids, tree._axes, queries, radii, p, return_sorted
+            )
         with objmode(rows=rows_type):
-            rows = tree.query_radius(queries, radii, p, eps, return_sorted, return_length)
+            rows = tree.query_radius(
+                queries, radii, p, eps, return_sorted, return_length
+            )
         return rows  # noqa: RET504  (objmode needs a named result)
 
     return implementation

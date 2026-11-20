@@ -41,12 +41,19 @@ class Interface(unittest.TestCase):
         expected = upstream.query_radius(self.queries, 0.2, return_sorted=True)
         actual = self.tree.query_radius_parallel(self.queries, 0.2, return_sorted=True)
         self.assertIsInstance(actual, type(expected))
-        self.assertEqual([row.tolist() for row in actual], [row.tolist() for row in expected])
+        self.assertEqual(
+            [row.tolist() for row in actual], [row.tolist() for row in expected]
+        )
 
     def test_result_types_and_shapes(self):
         distances, indices, counts = self.tree.query(self.queries[0], k=3)
-        self.assertEqual((distances.shape, indices.shape, counts.shape), ((1, 3), (1, 3), (1,)))
-        self.assertEqual((distances.dtype, indices.dtype, counts.dtype), (np.float32, np.int64, np.int64))
+        self.assertEqual(
+            (distances.shape, indices.shape, counts.shape), ((1, 3), (1, 3), (1,))
+        )
+        self.assertEqual(
+            (distances.dtype, indices.dtype, counts.dtype),
+            (np.float32, np.int64, np.int64),
+        )
         rows = self.tree.query_radius(self.queries, 0.2)
         self.assertIsInstance(rows, List)
         self.assertTrue(all(row.dtype == np.int64 for row in rows))
@@ -60,21 +67,29 @@ class Interface(unittest.TestCase):
         tree = gputree.KDTree(points, 4, True, True, [[-2, -1], [2, 1]])
         distances, indices, counts = tree.query(points[0], 6, distance_upper_bound=1)
         np.testing.assert_array_equal(indices, [[0, 1, -1, -1, -1, -1]])
-        np.testing.assert_array_equal(distances, [[0, 0, np.inf, np.inf, np.inf, np.inf]])
+        np.testing.assert_array_equal(
+            distances, [[0, 0, np.inf, np.inf, np.inf, np.inf]]
+        )
         np.testing.assert_array_equal(counts, [2])
         rows = tree.query_radius(points[:3], np.array([0, 1, 2]), return_sorted=True)
-        self.assertEqual([row.tolist() for row in rows], [[0, 1], [0, 1, 2, 3], [0, 1, 2, 3]])
+        self.assertEqual(
+            [row.tolist() for row in rows], [[0, 1], [0, 1, 2, 3], [0, 1, 2, 3]]
+        )
         # The magnitude of a negative Euclidean radius or bound is used.
         rows = tree.query_radius(points[:1], -1.0, return_sorted=True)
         self.assertEqual(rows[0].tolist(), [0, 1, 2, 3])
-        np.testing.assert_array_equal(tree.query(points[0], 2, distance_upper_bound=-1)[1], [[0, 1]])
+        np.testing.assert_array_equal(
+            tree.query(points[0], 2, distance_upper_bound=-1)[1], [[0, 1]]
+        )
 
     def test_attributes(self):
         np.testing.assert_array_equal(self.tree.data, self.data)
         self.assertEqual(sorted(self.tree.idx.tolist()), list(range(len(self.data))))
         self.assertEqual(self.tree.size, len(self.data))
         self.assertEqual(self.tree.leafsize, 10)
-        np.testing.assert_array_equal(self.tree.root_bbox, [self.data.min(0), self.data.max(0)])
+        np.testing.assert_array_equal(
+            self.tree.root_bbox, [self.data.min(0), self.data.max(0)]
+        )
         self.assertIs(KDTreeType, gputree.KDTree)
 
     def test_device_input(self):
@@ -83,7 +98,9 @@ class Interface(unittest.TestCase):
         for got, want in zip(actual, expected, strict=True):
             np.testing.assert_array_equal(got, want)
         device_tree = gputree.KDTree(cp.asarray(self.data))
-        np.testing.assert_array_equal(device_tree.query(self.queries, 4)[1], expected[1])
+        np.testing.assert_array_equal(
+            device_tree.query(self.queries, 4)[1], expected[1]
+        )
 
     def test_invalid_arguments(self):
         with self.assertRaisesRegex(ValueError, "positive"):
@@ -116,24 +133,36 @@ class Pickling(unittest.TestCase):
         tree = gputree.KDTree(data, leafsize=7, compact=True)
         restored = pickle.loads(pickle.dumps(tree))
         self.assertEqual(restored.leafsize, 7)
-        np.testing.assert_array_equal(restored.query(data[:5], 3)[1], tree.query(data[:5], 3)[1])
+        np.testing.assert_array_equal(
+            restored.query(data[:5], 3)[1], tree.query(data[:5], 3)[1]
+        )
         version, options, arrays = tree.__getstate__()
         self.assertEqual((version, options, len(arrays)), (1, (7, True, False), 4))
 
     def test_legacy_import_paths_and_fresh_process(self):
         from gputree import _tree
+
         rng = np.random.default_rng(37)
         data = rng.random((100, 2)).astype(np.float32)
         state = gputree.KDTree(data).__getstate__()
         legacy = _tree.KDTree.__new__(_tree.KDTree)
         legacy.__setstate__(state)
-        np.testing.assert_array_equal(legacy.query(data[:3], 2)[1], gputree.KDTree(data).query(data[:3], 2)[1])
+        np.testing.assert_array_equal(
+            legacy.query(data[:3], 2)[1], gputree.KDTree(data).query(data[:3], 2)[1]
+        )
         with TemporaryDirectory() as directory:
             path = Path(directory) / "tree.pkl"
             path.write_bytes(pickle.dumps(gputree.KDTree(data)))
-            script = (f"import pickle; tree = pickle.load(open({str(path)!r}, 'rb')); "
-                      "print(tree.query(tree.data[:2], 1)[1].ravel())")
-            output = subprocess.run([sys.executable, "-c", script], check=True, capture_output=True, text=True)
+            script = (
+                f"import pickle; tree = pickle.load(open({str(path)!r}, 'rb')); "
+                "print(tree.query(tree.data[:2], 1)[1].ravel())"
+            )
+            output = subprocess.run(
+                [sys.executable, "-c", script],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
             self.assertEqual(output.stdout.split(), ["[0", "1]"])
 
 
@@ -143,7 +172,9 @@ class ExactRanking(unittest.TestCase):
         data = np.zeros((70, 2), dtype=np.float32)
         data[::2] = 1
         expected = brute_nearest(data.astype(np.float64), np.zeros((1, 2)), 40)
-        np.testing.assert_array_equal(gputree.KDTree(data).query(np.zeros(2), 40)[1], expected[1])
+        np.testing.assert_array_equal(
+            gputree.KDTree(data).query(np.zeros(2), 40)[1], expected[1]
+        )
 
 
 if __name__ == "__main__":

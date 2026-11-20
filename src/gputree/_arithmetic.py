@@ -179,19 +179,30 @@ def screened_squared_distance(points, row, point):
 
 @jitable
 def plane_threshold(points, point, limit):
-    """Return the screened split-plane offset beyond which a subtree is farther than ``limit``."""
+    """Return the screened split-plane offset beyond which a subtree is too far.
+
+    A subtree whose screened offset exceeds this value is farther than ``limit``.
+    """
     unit = roundoff(points, point)
-    bound = float64(limit) * (1.0 + 4.0 * unit) + 2.0 * smallest_subnormal(points, point)
+    bound = float64(limit) * (1.0 + 4.0 * unit) + 2.0 * smallest_subnormal(
+        points, point
+    )
     return narrow(points, point, bound)
 
 
 @jitable
 def outer_threshold(points, point, limit):
-    """Return the screened squared distance above which a point is farther than ``limit``."""
+    """Return the screened squared distance above which a point is too far.
+
+    A point whose screened squared distance exceeds this value is farther than
+    ``limit``.
+    """
     dimensions = points.shape[1]
     unit = roundoff(points, point)
     bound = float64(limit) * float64(limit) * (1.0 + 2.0 * (dimensions + 4) * unit)
-    return narrow(points, point, bound + (dimensions + 2) * smallest_subnormal(points, point))
+    return narrow(
+        points, point, bound + (dimensions + 2) * smallest_subnormal(points, point)
+    )
 
 
 @jitable
@@ -200,5 +211,6 @@ def inner_threshold(points, point, limit):
     dimensions = points.shape[1]
     unit = roundoff(points, point)
     bound = float64(limit) * float64(limit) * (1.0 - 2.0 * (dimensions + 4) * unit)
-    return narrow(points, point, bound - (dimensions + 2) * smallest_subnormal(points, point))
-
+    return narrow(
+        points, point, bound - (dimensions + 2) * smallest_subnormal(points, point)
+    )

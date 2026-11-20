@@ -137,12 +137,16 @@ def nearest(view, point, distance_upper_bound=math.inf, p=2.0):
             candidate = distance(points, node, point, p)
             index = indices[node]
             admissible = candidate < bound or (inclusive and candidate == bound)
-            if admissible and (best_index < 0 or (candidate, index) < (best, best_index)):
+            if admissible and (
+                best_index < 0 or (candidate, index) < (best, best_index)
+            ):
                 best = candidate
                 best_index = index
                 plane_limit = plane_threshold(points, point, best)
                 outer_limit = outer_threshold(points, point, best)
-        node, previous, depth = step(points, axes, size, point, node, previous, depth, plane_limit)
+        node, previous, depth = step(
+            points, axes, size, point, node, previous, depth, plane_limit
+        )
     return best, best_index
 
 
@@ -152,7 +156,10 @@ def _sift_down(distances, indices, size):
     root = 0
     while 2 * root + 1 < size:
         child = 2 * root + 1
-        if child + 1 < size and (distances[child + 1], indices[child + 1]) > (distances[child], indices[child]):
+        if child + 1 < size and (distances[child + 1], indices[child + 1]) > (
+            distances[child],
+            indices[child],
+        ):
             child += 1
         if (distances[root], indices[root]) >= (distances[child], indices[child]):
             return
@@ -227,7 +234,9 @@ def nearest_k(view, point, distances, indices, distance_upper_bound=math.inf, p=
                 if found == k:
                     plane_limit = plane_threshold(points, point, distances[0])
                     outer_limit = outer_threshold(points, point, distances[0])
-        node, previous, depth = step(points, axes, size, point, node, previous, depth, plane_limit)
+        node, previous, depth = step(
+            points, axes, size, point, node, previous, depth, plane_limit
+        )
 
     # Heap sort: repeatedly move the largest remaining entry to the end.
     for end in range(found - 1, 0, -1):
@@ -274,7 +283,9 @@ def radius_next(view, point, r, node=0, previous=-1, depth=0, p=2.0):
         matches = entering and not _screened_out(points, node, point, p, outer_limit)
         if matches and distance(points, node, point, p) <= radius:
             index = indices[node]
-        node, previous, depth = step(points, axes, size, point, node, previous, depth, plane_limit)
+        node, previous, depth = step(
+            points, axes, size, point, node, previous, depth, plane_limit
+        )
         if index >= 0:
             return index, node, previous, depth
     return -1, -1, -1, 0
@@ -302,5 +313,7 @@ def radius_count(view, point, r, p=2.0):
         entering = previous == (node - 1) // 2
         if entering and not _screened_out(points, node, point, p, outer_limit):
             count += int(distance(points, node, point, p) <= radius)
-        node, previous, depth = step(points, axes, size, point, node, previous, depth, plane_limit)
+        node, previous, depth = step(
+            points, axes, size, point, node, previous, depth, plane_limit
+        )
     return count
