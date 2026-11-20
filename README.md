@@ -14,7 +14,7 @@ distances, indices, counts = tree.query(points[:5], k=8)
 neighbors = tree.query_radius(points[:5], r=0.01, return_sorted=True)
 ```
 
-Three interfaces share one implementation:
+Two interfaces share one implementation:
 
 | Class | Follows | Typical use |
 | --- | --- | --- |
@@ -139,17 +139,18 @@ from gputree import cuda as gpu
 device_points = cp.asarray(points)
 tree = KDTree(device_points)
 
-distances, indices, counts = gpu.query_device(tree, device_points[:1000], k=4)
-csr = gpu.query_radius_csr(tree, device_points[:1000], 0.01, sort=True)
-rows = csr.indices[:int(csr.required.item())]
+distances, indices, counts = gpu.device_query(tree, device_points[:1000], k=4)
+offsets, matches = gpu.device_query_radius(tree, device_points[:1000], 0.01, sort=True)
+first_row = matches[offsets[0]:offsets[1]]
 ```
 
 Inputs and outputs can be any objects that implement the CUDA Array
 Interface. Device coordinates are not checked for NaN, to avoid a
 synchronization. Pass `out=(distances, indices, counts)` to reuse buffers.
-CSR offsets are int64 with one entry per query plus a terminal entry.
-If you supply an `indices` buffer that is too small, it is left untouched and
-`csr.overflow` is set; the offsets and `required` stay valid.
+Radius results are CSR arrays: int64 `offsets` with one entry per query plus a
+terminal entry holding the total, and the matching `indices`. If you supply an
+`indices` buffer that is too small, it is left untouched; `offsets` stays
+valid and `offsets[-1] > len(indices)` signals the overflow.
 
 `gpu.explain(tree, "nearest", n_queries, k=...)` reports which search route a
 call would use.

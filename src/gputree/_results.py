@@ -1,32 +1,7 @@
-"""Result containers and small helpers for the engine."""
-
-from dataclasses import dataclass
+"""Small helpers for the engine: the reported bounding box and CSR row sorting."""
 
 import cupy as cp
 import numpy as np
-
-
-@dataclass(frozen=True)
-class RadiusCSR:
-    """Radius matches of a batch of queries in compressed sparse row form.
-
-    Attributes
-    ----------
-    offsets : cupy.ndarray of int64, shape (queries + 1,)
-        Matches of query ``i`` are ``indices[offsets[i]:offsets[i + 1]]``.
-    indices : cupy.ndarray of int64
-        Original indices of the matches. When the buffer is too small, it is
-        left untouched and ``overflow`` is set.
-    required : cupy.ndarray of int64, shape (1,)
-        Total number of matches.
-    overflow : cupy.ndarray of bool, shape (1,)
-        Whether ``required`` exceeds the size of ``indices``.
-    """
-
-    offsets: cp.ndarray
-    indices: cp.ndarray
-    required: cp.ndarray
-    overflow: cp.ndarray
 
 
 def reported_bounding_box(root_bbox, lower, upper):

@@ -120,38 +120,36 @@ class DeviceBatches(unittest.TestCase):
         self.queries = cp.asarray(rng.random((300, 6)).astype(np.float32))
         self.tree = gputree.KDTree(cp.asarray(self.data))
 
-    def test_query_device_outputs_and_validation(self):
-        distances, indices, counts = gpu.query_device(self.tree, self.queries, k=4)
+    def test_device_query_outputs_and_validation(self):
+        distances, indices, counts = gpu.device_query(self.tree, self.queries, k=4)
         out = (cp.empty((300, 4), cp.float32), cp.empty((300, 4), cp.int64), cp.empty(300, cp.int64))
-        result = gpu.query_device(self.tree, self.queries, k=4, out=out)
+        result = gpu.device_query(self.tree, self.queries, k=4, out=out)
         self.assertTrue(all(a is b or a.data.ptr == b.data.ptr for a, b in zip(result, out, strict=True)))
         np.testing.assert_array_equal(out[1].get(), indices.get())
         with self.assertRaisesRegex(ValueError, "C-contiguous"):
-            gpu.query_device(self.tree, self.queries, k=4, out=(out[0][:, :2],) + out[1:])
+            gpu.device_query(self.tree, self.queries, k=4, out=(out[0][:, :2],) + out[1:])
         with self.assertRaisesRegex(ValueError, "overlap"):
             alias = self.queries.view(cp.int64).reshape(-1)[:300]
-            gpu.query_device(self.tree, self.queries, k=1,
+            gpu.device_query(self.tree, self.queries, k=1,
                              out=(cp.empty((300, 1), cp.float32), alias.reshape(300, 1), cp.empty(300, cp.int64)))
 
-    def test_radius_csr_capacity_and_sorting(self):
-        reference = gpu.query_radius_csr(self.tree, self.queries, 0.4, sort=True)
-        total = int(reference.required.item())
+    def test_device_query_radius_capacity_and_sorting(self):
+        reference_offsets, reference_indices = gpu.device_query_radius(self.tree, self.queries, 0.4, sort=True)
+        total = int(reference_offsets[-1].item())
         offsets = cp.empty(301, cp.int64)
         small = cp.full(total - 1, -7, cp.int64)
-        result = gpu.query_radius_csr(self.tree, self.queries, 0.4, offsets=offsets, indices=small)
-        self.assertTrue(bool(result.overflow.item()))
+        result = gpu.device_query_radius(self.tree, self.queries, 0.4, offsets=offsets, indices=small)
+        self.assertIs(result[1], small)
+        # The buffer is too small: it stays untouched and the offsets report the size.
+        self.assertGreater(int(offsets[-1].item()), small.size)
         self.assertTrue(bool((small == -7).all()))
-        np.testing.assert_array_equal(offsets.get(), reference.offsets.get())
-        required = result.required.copy()
-        offsets.fill(0)  # The reported size is independent of the caller's offsets.
-        self.assertEqual(int(result.required.item()), int(required.item()))
+        np.testing.assert_array_equal(offsets.get(), reference_offsets.get())
         exact = cp.empty(total, cp.int64)
-        result = gpu.query_radius_csr(self.tree, self.queries, 0.4, indices=exact, sort=True)
-        self.assertFalse(bool(result.overflow.item()))
-        np.testing.assert_array_equal(exact.get(), reference.indices.get())
+        gpu.device_query_radius(self.tree, self.queries, 0.4, indices=exact, sort=True)
+        np.testing.assert_array_equal(exact.get(), reference_indices.get())
 
     def test_streams_and_construction_stream_lifetime(self):
-        expected = gpu.query_device(self.tree, self.queries, k=3)[1].get()
+        expected = gpu.device_query(self.tree, self.queries, k=3)[1].get()
         producer = cp.cuda.Stream(non_blocking=True)
         with producer:
             tree = gputree.KDTree(cp.asarray(self.data))
@@ -160,7 +158,7 @@ class DeviceBatches(unittest.TestCase):
         for stream in (cp.cuda.Stream(non_blocking=True), cuda.stream(), cp.cuda.Stream.null,
                        cp.cuda.Stream.ptds):
             with self.subTest(stream=stream):
-                indices = gpu.query_device(tree, self.queries, k=3, stream=stream)[1]
+                indices = gpu.device_query(tree, self.queries, k=3, stream=stream)[1]
                 stream.synchronize()
                 np.testing.assert_array_equal(cp.asnumpy(indices), expected)
                 view = gpu.device_view(tree, stream)

@@ -22,7 +22,7 @@ from ._config import get_config
 from ._cuda_utils import as_numba, check_device
 from ._leaf_index import build_leaf_index
 from ._radius_search import RadiusSearchMixin
-from ._results import RadiusCSR, reported_bounding_box
+from ._results import reported_bounding_box
 from ._routing import nearest_route
 from ._streams import StreamOrderingMixin
 from ._traversal import DeviceView
@@ -275,4 +275,4 @@ def builds_on_host(n_points):
     return n_points <= HOST_BUILD_LIMIT and config["host_fallback"] and config["route"] in ("auto", "host")
 
 
-__all__ = ["Engine", "RadiusCSR"]
+__all__ = ["Engine"]

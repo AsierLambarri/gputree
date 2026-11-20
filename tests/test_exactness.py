@@ -125,8 +125,8 @@ class RadiusSearches(unittest.TestCase):
         tree = gputree.KDTree(data)
         for route in ("leaf", "heap"):
             with self.subTest(route=route), gputree.config_context(route=route):
-                result = gpu.query_radius_csr(tree, cp.asarray(queries), 0.3, sort=True)
-                offsets, indices = result.offsets.get(), result.indices.get()
+                offsets, indices = gpu.device_query_radius(tree, cp.asarray(queries), 0.3, sort=True)
+                offsets, indices = offsets.get(), indices.get()
                 rows = [indices[offsets[i]:offsets[i + 1]].tolist() for i in range(len(queries))]
                 self.assertEqual(rows, [row.tolist() for row in expected])
 

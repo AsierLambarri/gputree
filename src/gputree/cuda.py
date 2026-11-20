@@ -1,7 +1,7 @@
 """CUDA interfaces: device-resident batches and functions for user kernels.
 
 Batched queries
-    :func:`query_device` and :func:`query_radius_csr` take and return CUDA
+    :func:`device_query` and :func:`device_query_radius` take and return CUDA
     arrays on a stream, without host synchronization where possible.
 
 Inside ``@numba.cuda.jit`` kernels
@@ -24,7 +24,6 @@ import cupy as cp
 
 from ._build import build_block, build_block_into
 from ._cuda_support import tree_argument
-from ._results import RadiusCSR
 from ._routing import nearest_route, radius_route
 from ._traversal import DeviceView, nearest, nearest_k, radius_count, radius_next
 from ._validation import (
@@ -38,8 +37,8 @@ from ._validation import (
 )
 
 __all__ = [
-    "DeviceView", "RadiusCSR", "build_block", "build_block_into", "device_view", "explain", "nearest", "nearest_k",
-    "query_device", "query_radius_csr", "radius_count", "radius_next", "tree_argument",
+    "DeviceView", "build_block", "build_block_into", "device_view", "explain", "nearest", "nearest_k",
+    "device_query", "device_query_radius", "radius_count", "radius_next", "tree_argument",
 ]
 
 
@@ -72,7 +71,7 @@ def _device_queries(engine, X, stream):
     return queries
 
 
-def query_device(tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=inf, *, stream=None, out=None):
+def device_query(tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=inf, *, stream=None, out=None):
     """Find the ``k`` nearest neighbors of every query and keep the results on the GPU.
 
     Parameters
@@ -105,7 +104,7 @@ def query_device(tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=inf, *, stre
     return engine.nearest(queries, k, p, bound, stream=stream, out=out)
 
 
-def query_radius_csr(tree, X, r, p=2.0, eps=0.0, *, stream=None, offsets=None, indices=None, sort=False):
+def device_query_radius(tree, X, r, p=2.0, eps=0.0, *, stream=None, offsets=None, indices=None, sort=False):
     """Find every point within ``r`` of each query and return CSR arrays on the GPU.
 
     Parameters
@@ -124,15 +123,19 @@ def query_radius_csr(tree, X, r, p=2.0, eps=0.0, *, stream=None, offsets=None, i
         Caller-owned offsets.
     indices : CUDA array of int64, optional
         Caller-owned output. Supplying it avoids reading the result size on
-        the host. If it is too small, it is left untouched and the returned
-        ``overflow`` flag is set; ``offsets`` and ``required`` stay valid.
+        the host. If it is too small, it is left untouched; ``offsets`` stays
+        valid, and ``offsets[-1] > indices.size`` signals the overflow.
     sort : bool, default=False
         Sort each row by original index. Rows otherwise follow the search
         order. Sorting reads the result size on the host.
 
     Returns
     -------
-    RadiusCSR
+    offsets : cupy.ndarray of int64, shape (q + 1,)
+        Matches of query ``i`` are ``indices[offsets[i]:offsets[i + 1]]``;
+        ``offsets[-1]`` is the total number of matches.
+    indices : cupy.ndarray of int64
+        Original indices of the matches.
     """
     engine = tree._engine
     p = check_p(p)

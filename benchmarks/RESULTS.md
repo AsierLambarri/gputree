@@ -6,8 +6,8 @@ Times are warmed wall-clock medians. Every GPU result was checked against SciPy 
 
 "Before" is the 0.1 implementation at commit `39a9cbd`. "After" is the 0.2 rewrite described in
 [DESIGN.md](../DESIGN.md). The CPU column is numba-kdtree with host input and output, from the same run as
-"Before". GPU columns use resident CuPy input and output (`gputree.cuda.query_device`,
-`query_radius_csr`, and `query_radius(..., return_length=True)` on device queries). Rerun with
+"Before". GPU columns use resident CuPy input and output (`gputree.cuda.device_query`,
+`device_query_radius`, and `query_radius(..., return_length=True)` on device queries). Rerun with
 `benchmarks/bench.py --cpu`.
 
 ## Summary

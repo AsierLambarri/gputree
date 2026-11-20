@@ -9,7 +9,7 @@ import cupy as cp
 import numpy as np
 
 from . import _heap_search, _leaf_search
-from ._results import RadiusCSR, sort_rows
+from ._results import sort_rows
 from ._routing import radius_route
 from ._validation import check_disjoint, check_output
 
@@ -58,29 +58,27 @@ class RadiusSearchMixin:
             if sort:
                 _heap_search.sort_rows_host(offsets, indices)
             return offsets, indices
-        result = self.radius_csr(queries, radii, p, sort=sort, route=route)
+        offsets, indices = self.radius_csr(queries, radii, p, sort=sort, route=route)
         stream = cp.cuda.get_current_stream()
-        offsets = cp.asnumpy(result.offsets, stream=stream)
-        indices = cp.asnumpy(result.indices, stream=stream, blocking=True)
-        return offsets, indices
+        return cp.asnumpy(offsets, stream=stream), cp.asnumpy(indices, stream=stream, blocking=True)
 
     def radius_rows(self, queries, radii, p, *, sort=False):
         """List radius matches as a Numba typed list of int64 arrays on the host."""
         route = radius_route(self.n, len(queries), self.m, p, on_host=isinstance(queries, np.ndarray))
         if route == "host":
             return _heap_search.radius_rows_host(*self.host_arrays(), queries, radii, p, sort)
-        result = self.radius_csr(queries, radii, p, sort=sort, route=route)
+        device_offsets, device_indices = self.radius_csr(queries, radii, p, sort=sort, route=route)
         stream = cp.cuda.get_current_stream()
-        offsets = cp.asnumpy(result.offsets, stream=stream)
+        offsets = cp.asnumpy(device_offsets, stream=stream)
         # Rows are copied out below, so a pooled pinned buffer can be reused at once.
-        staging = cp.cuda.alloc_pinned_memory(result.indices.nbytes)
-        indices = np.frombuffer(staging, dtype=np.int64, count=result.indices.size)
-        result.indices.get(stream=stream, out=indices)
+        staging = cp.cuda.alloc_pinned_memory(device_indices.nbytes)
+        indices = np.frombuffer(staging, dtype=np.int64, count=device_indices.size)
+        device_indices.get(stream=stream, out=indices)
         stream.synchronize()
         return _heap_search.rows_to_list(indices, offsets, False)
 
     def radius_csr(self, queries, radii, p, *, sort=False, stream=None, offsets=None, indices=None, route=None):
-        """List radius matches on the device as a :class:`RadiusCSR`.
+        """List radius matches on the device as CSR ``(offsets, indices)`` arrays.
 
         With a caller-provided ``indices`` buffer, counting, scanning and
         filling run without a host synchronization unless ``sort`` is set.
@@ -109,18 +107,18 @@ class RadiusSearchMixin:
             offsets[0] = 0
             counts = self._count_device(route, device_queries, device_radii, p, stream)
             cp.cumsum(counts, out=offsets[1:])
-            required = offsets[-1:].copy()
             if indices is None:
-                indices = cp.empty(int(required.item()), dtype=np.int64)
+                indices = cp.empty(int(offsets[-1].item()), dtype=np.int64)
             if route == "leaf":
                 _leaf_search.fill(self.leaf_index(stream), device_queries, device_radii, offsets, indices, stream)
             else:
                 _heap_search.fill_device(self.view, device_queries, device_radii, p, offsets, indices, stream)
-            overflow = required > indices.size
-            if sort and not bool(overflow.item()):
-                sort_rows(offsets, indices[:int(required.item())], self.n)
+            if sort:
+                required = int(offsets[-1].item())
+                if required <= indices.size:
+                    sort_rows(offsets, indices[:required], self.n)
             self.retain(stream, queries, radii, device_queries, device_radii, counts, offsets, indices)
-        return RadiusCSR(offsets, indices, required, overflow)
+        return offsets, indices
 
     def radius_distances(self, queries, offsets, indices, p):
         """Return the exact distance of every CSR match to its query, on the host."""
