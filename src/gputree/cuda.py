@@ -1,7 +1,8 @@
 """Explicit CUDA extensions for either public tree adapter."""
+from ._cuda_support import tree_argument
 from ._engine import RadiusCSR
 from .block import build_block
-from .device import nearest, radius_count, radius_next
+from .device import DeviceView, nearest, radius_count, radius_next
 from .native import compile_queries
 
 

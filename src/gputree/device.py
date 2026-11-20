@@ -9,17 +9,6 @@ DeviceView = namedtuple("DeviceView", "points indices axes")
 
 
 @cuda.jit(device=True, inline=True)
-def _pivot_index(node, base, span, last):
-    # A subtree spans full levels plus up to span entries on the last level.
-    ordinal = node - base
-    leftmost = ordinal * span
-    start = base + ordinal * (span - 1) + min(last, leftmost)
-    half = span // 2
-    left_size = half - 1 + min(half, max(0, last - leftmost))
-    return start + left_size
-
-
-@cuda.jit(device=True, inline=True)
 def _axis_sq(points, node, point, axis):
     delta = float64(points[node, axis]) - float64(point[axis])
     return delta * delta

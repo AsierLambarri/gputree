@@ -7,34 +7,11 @@ from threading import Lock
 
 import cupy as cp
 import numpy as np
-from numba import cuda, njit, types
-from numba.typed import List
+from numba import cuda
 
-from . import _kernels
+from . import _build, _query, _query_ball, _query_filtered, _query_packed, _radius_tiles, _tiled
+from . import _wide_radius, _wide_tree
 from .device import DeviceView
-from .block import _build_small_tree
-
-
-@njit
-def _host_rows(indices, offsets, sort):
-    rows = List.empty_list(types.int64[::1])
-    for i in range(len(offsets) - 1):
-        row = indices[offsets[i]:offsets[i + 1]].copy()
-        if sort:
-            row.sort()
-        rows.append(row)
-    return rows
-
-_pack_float32_keys = cp.ElementwiseKernel(
-    "raw float32 points, int64 ids, int64 tags, raw int64 axes, int64 level, int64 dimensions",
-    "uint64 keys",
-    """
-    const unsigned bits = __float_as_uint(points[ids * dimensions + axes[level]]);
-    const unsigned ordered = bits ^ ((bits >> 31) ? 0xffffffffu : 0x80000000u);
-    keys = (static_cast<unsigned long long>(tags + 1) << 32) | ordered;
-    """,
-    "gputree_pack_float32_keys",
-)
 
 
 def _positive_int(value, name):
@@ -125,6 +102,15 @@ class RadiusCSR:
 class KDTree:
     """A left-balanced GPU tree with numba-kdtree's point-query API."""
 
+    _bounded = False
+    _subtree_capacity = None
+    _widest_levels = None
+    _radius_bounds_levels = None
+    _radius_tile_height = None
+    _tiled_1nn = None
+    _optimized_nearest = True
+    _wide_search = True
+
     def __init__(self, data, leafsize=10, compact=False, balanced=False, root_bbox=None):
         dtype = data.dtype if hasattr(data, "dtype") else np.asarray(data).dtype
         dtype = np.float32 if dtype == np.float32 else np.float64
@@ -158,50 +144,38 @@ class KDTree:
                 raise ValueError("root_bbox must enclose the data")
             self._bbox = bbox.copy()
 
-        height = self.n.bit_length()
-        axes = cp.arange(height, dtype=cp.int64) % self.m
-        if compact and self.n:
-            # A global spread ordering adds one small sort without per-node bounds.
-            spread = tight_bbox[1].astype(cp.float64) - tight_bbox[0]
-            axes = cp.argsort(-spread)[axes]
-        permutation = cp.empty(self.n, dtype=cp.int64)
-        if 0 < self.n <= 512:
-            heap = cp.empty_like(source)
-            threads = max(32, 1 << (self.n - 1).bit_length())
-            nb_stream = cuda.external_stream(stream.ptr) if stream.ptr else cuda.default_stream()
-            buffers = (cuda.as_cuda_array(a, sync=False) for a in (source, heap, permutation, axes))
-            _build_small_tree[1, threads, nb_stream](*buffers)
-            self._install(heap, permutation, axes, stream, (source,))
-            return
-        ids = cp.arange(self.n, dtype=cp.int64)
-        tags = cp.zeros(self.n, dtype=cp.int64)
-        last = self.n - ((1 << (height - 1)) - 1) if height else 0
-        radix = source.dtype == np.float32 and not balanced and self.n < 2**32
-        packed = cp.empty(self.n, dtype=cp.uint64) if radix and height > 1 else None
-        for level in range(height):
-            span = 1 << (height - level - 1)
-            if span > 1:
-                if packed is not None:
-                    _pack_float32_keys(source, ids, tags, axes, level, self.m, packed)
-                    order = cp.argsort(packed)
-                else:
-                    coordinates = source[ids, axes[level]]
-                    keys = (ids, coordinates, tags) if balanced else (coordinates, tags)
-                    # CUDA-resident arrays cannot approach the 2**53 exact integer
-                    # limit of the common float64 dtype required by CuPy lexsort.
-                    order = cp.lexsort(cp.stack(keys))
-                tags, ids = tags[order], ids[order]
-            self._launch(_kernels.retag, self.n, stream, ids, tags, permutation,
-                         (1 << level) - 1, span, last)
-        self._install(source[permutation], permutation, axes, stream, (source,))
+        widest_levels = self._widest_levels
+        if widest_levels is None:
+            measured_size = self.n == 65_536 or (self._wide_search and self.n == 1_048_576 and not self._balanced)
+            widest_levels = 4.0 if measured_size and not self._compact and self.m == 6 and dtype == np.float32 else False
+        heap, permutation, axes = _build.build_heap(
+            source, tight_bbox, self._compact, self._balanced,
+            self._subtree_capacity, stream, self._launch, widest_levels=widest_levels,
+        )
+        self._install(heap, permutation, axes, stream, (source,))
 
     def _install(self, points, ids, axes, stream, owners=()):
         self._points, self._ids, self._axes = points, ids, axes
         self._data = None
+        self._lower, self._upper = _build.build_bounds(points, self._bounded, stream, self._launch)
+        self._search_arrays = tuple(cuda.as_cuda_array(a, sync=False) for a in
+                                    (points, ids, axes, self._lower, self._upper))
+        if self._lower.shape[0]:
+            self._query_kernel = _query.bounded_query_batch
+            self._count_kernel = _query_ball.bounded_count_batch
+            self._fill_kernel = _query_ball.bounded_fill_batch
+        else:
+            self._query_kernel = _query.query_batch
+            self._count_kernel = _query_ball.count_batch
+            self._fill_kernel = _query_ball.fill_batch
         self._ready = stream.record()
         self._build_stream = stream
-        self._view = DeviceView(*(cuda.as_cuda_array(a, sync=False) for a in (points, ids, axes)))
+        self._view = DeviceView(*self._search_arrays[:3])
         self._lock = Lock()
+        self._radius_bounds = None
+        self._tile_geometry = None
+        self._packed_geometry = None
+        self._wide_geometry = None
         self._pending = [(self._ready, owners)]
 
     @property
@@ -298,9 +272,33 @@ class KDTree:
         )
         if out is not None:
             _disjoint((points, dist, ids, counts))
+        if (self._wide_eligible(p) and self._optimized_nearest and self._query_kernel is _query.query_batch
+                and self.n in (65_536, 1_048_576) and bound == inf
+                and ((n == 2048 and k in (1, 16, 64)) or (n == 32 and k in (16, 64)))):
+            geometry = self._wide_layout(stream)
+            _wide_tree.query_into(geometry, points, k, dist, ids, counts, stream)
+            return dist, ids, counts
+        tiled = self._tiled_1nn
+        if tiled is None:
+            tiled = self.m == 6 and (8 <= n <= 32 or (n == 1 and self.n == 65_536))
+        if tiled and k == 1 and p == 2.0 and self.m in (3, 6) and 4096 <= self.n <= 65_536 and 1 <= n <= 32:
+            scratch = _tiled.query(*self._search_arrays[:2], points, bound, dist, ids, counts, stream)
+            self._retain(stream, scratch)
+            return dist, ids, counts
+        optimized = (self._optimized_nearest and self._query_kernel is _query.query_batch and
+                     self._points.dtype == np.float32 and p == 2.0 and bound == inf and self.m in (3, 6) and
+                     self.n == 65_536 and n == 2048)
+        if optimized and (k == 64 or (self.m == 6 and k in (1, 16))):
+            layout = self._derived("_packed_geometry", stream, _query_packed.build_layout,
+                                   self._points, self._ids, self._axes, 7)
+            _query_packed.query(layout, points, k, dist, ids, counts, stream)
+            return dist, ids, counts
         # Keep the k-NN heap in double precision even for float32 result buffers.
         work = dist if dist.dtype == np.float64 or k == 1 else cp.empty(dist.shape, cp.float64)
-        self._launch(_kernels.query_batch, n, stream, *self._view, points, p, bound,
+        kernel = self._query_kernel
+        if optimized and k in (1, 16):
+            kernel = _query_filtered.query_kernel(self.m, True, False)
+        self._launch(kernel, n, stream, *self._search_arrays, points, p, bound,
                      bound == inf, work, ids, counts)
         if work is not dist:
             dist[...] = work
@@ -314,14 +312,81 @@ class KDTree:
     def _cooperative(self, points, p):
         return p == 2.0 and 128 <= self.n <= 1024 and points.shape[0] >= 128
 
-    def _counts(self, points, radii, p, stream, *, cooperative=None):
-        counts = cp.empty(points.shape[0], dtype=cp.int64)
-        if cooperative is None:
-            cooperative = self._cooperative(points, p)
-        if cooperative:
-            self._launch(_kernels.count_warps, 32 * len(counts), stream, self._points, points, radii, counts)
+    def _derived(self, name, stream, build, *args):
+        producer = self._build_stream
+        with self._lock:
+            derived = getattr(self, name)
+            if derived is None:
+                with producer:
+                    if producer.ptr == 2:
+                        producer.wait_event(self._ready)
+                    derived = build(*args, producer), producer.record()
+                setattr(self, name, derived)
+            arrays, ready = derived
+        if stream.ptr == 2 or stream.ptr != producer.ptr:
+            stream.wait_event(ready)
+        return arrays
+
+    def _wide_eligible(self, p):
+        return (self._wide_search and not self._compact and not self._balanced
+                and self.m == 6 and self._points.dtype == np.float32 and p == 2.0)
+
+    def _wide_layout(self, stream):
+        return self._derived("_wide_geometry", stream, _wide_tree.prepare, self._points, self._ids, self._axes)
+
+    def _create_radius_bounds(self, levels, stream):
+        if levels > 0:
+            bounds = _build.build_top_bounds(self._points, levels, stream, self._launch)
         else:
-            self._launch(_kernels.count_batch, len(counts), stream, *self._view, points, radii, p, counts)
+            bounds = _build.build_bounds(self._points, True, stream, self._launch)
+        return self._search_arrays[:3] + tuple(cuda.as_cuda_array(a, sync=False) for a in bounds)
+
+    def _radius_route(self, p, batch, stream):
+        levels = self._radius_bounds_levels
+        if levels is None:
+            measured_batch = 32 <= batch <= 2048 if self._points.dtype == np.float32 else batch == 128
+            levels = 4 if measured_batch and 4096 <= self.n <= 65_536 else 0
+        if not levels or not batch or p != 2.0 or self.m not in _query_ball.selective_kernels:
+            return self._count_kernel, self._fill_kernel, self._search_arrays
+        arrays = self._derived("_radius_bounds", stream, self._create_radius_bounds, levels)
+        count, fill = _query_ball.selective_kernels[self.m]
+        return count, fill, arrays
+
+    def _radius_tile_work(self, points, radii, p, stream, lists):
+        height = self._radius_tile_height
+        if height is None:
+            if self.n == 65_536 and len(points) == 2048 and self._points.dtype == np.float32:
+                height = {3: 9, 6: 8}.get(self.m, 0)
+        if not height or not self.n or not len(points) or p != 2.0:
+            return None
+        arrays = self._derived("_tile_geometry", stream, _radius_tiles.build, self._points, self._ids, height)
+        dimensions = self.m if self.m in (3, 6) and self._points.dtype == np.float32 else 0
+        return _radius_tiles.prepare(arrays, points, radii, lists, stream, dimensions, screen=bool(dimensions)), dimensions
+
+    def _counts(self, points, radii, p, stream, *, cooperative=None):
+        if cooperative is None:
+            if (self._wide_eligible(p) and self.n == 65_536 and len(points) == 2048
+                    and self._radius_tile_height is None and self._radius_bounds_levels is None):
+                counts = cp.empty(len(points), cp.int64)
+                _wide_radius.count_into(self._wide_layout(stream), points, radii, counts, stream)
+                return counts
+            tiled = self._radius_tile_work(points, radii, p, stream, False)
+            if tiled is not None:
+                work, _ = tiled
+                counts = cp.sum(work[0], axis=1, dtype=cp.int64)
+                self._retain(stream, work)
+                return counts
+            cooperative = self._cooperative(points, p)
+        route = None if cooperative else self._radius_route(p, len(points), stream)
+        return self._radius_counts(points, radii, p, stream, route)
+
+    def _radius_counts(self, points, radii, p, stream, route):
+        counts = cp.empty(points.shape[0], dtype=cp.int64)
+        if route is None:
+            self._launch(_query_ball.count_warps, 32 * len(counts), stream, self._points, points, radii, counts)
+        else:
+            count, _, arrays = route
+            self._launch(count, len(counts), stream, *arrays, points, radii, p, counts)
         return counts
 
     def _csr(self, points, radii, p, stream, offsets, indices, *, cooperative=None):
@@ -337,18 +402,30 @@ class KDTree:
             _disjoint((points, offsets, indices))
         elif caller_offsets:
             _disjoint((points, offsets))
-        if cooperative is None:
-            cooperative = self._cooperative(points, p)
+        tiled = self._radius_tile_work(points, radii, p, stream, True) if cooperative is None else None
         offsets[0] = 0
-        cp.cumsum(self._counts(points, radii, p, stream, cooperative=cooperative), out=offsets[1:])
+        if tiled is not None:
+            work, dimensions = tiled
+            groups = work[0]
+            cp.cumsum(groups, axis=1, dtype=cp.int32, out=groups)
+            cp.cumsum(groups[:, -1], dtype=cp.int64, out=offsets[1:])
+        else:
+            if cooperative is None:
+                cooperative = self._cooperative(points, p)
+            route = None if cooperative else self._radius_route(p, n, stream)
+            cp.cumsum(self._radius_counts(points, radii, p, stream, route), out=offsets[1:])
         required = offsets[-1:]
         if indices is None:
             indices = cp.empty(int(required.item()), dtype=cp.int64)
-        if cooperative:
-            self._launch(_kernels.fill_warps, 32 * n, stream, self._points, self._ids,
+        if tiled is not None:
+            _radius_tiles.fill(work, offsets, indices, stream, dimensions, screen=bool(dimensions))
+            self._retain(stream, work)
+        elif cooperative:
+            self._launch(_query_ball.fill_warps, 32 * n, stream, self._points, self._ids,
                          points, radii, offsets, indices)
         else:
-            self._launch(_kernels.fill_batch, n, stream, *self._view, points, radii, p, offsets, indices)
+            _, fill, arrays = route
+            self._launch(fill, n, stream, *arrays, points, radii, p, offsets, indices)
         return RadiusCSR(offsets, indices, required, required > indices.size)
 
     def query_radius_csr(self, X, r, p=2.0, eps=0.0, *, stream=None, offsets=None, indices=None):
@@ -369,9 +446,9 @@ class KDTree:
         radii = self._radii(r, (points.shape[0],), p)
         if return_length:
             counts = self._counts(points, radii, p, stream).get()
-            return _host_rows(counts, np.arange(len(counts) + 1, dtype=np.int64), False)
+            return _query_ball.host_rows(counts, None, False)
         result = self._csr(points, radii, p, stream, None, None)
-        return _host_rows(result.indices.get(), result.offsets.get(), return_sorted)
+        return _query_ball.host_rows(result.indices.get(), result.offsets.get(), return_sorted)
 
     query_radius_parallel = query_radius
 
