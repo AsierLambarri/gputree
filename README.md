@@ -56,7 +56,6 @@ threads, on uniform float32 data. The full tables are in
 | 65,536 × 6D, 8,192 queries, dense radius count | 12.0 ms | 263 ms |
 | 65,536 × 6D, 8,192 queries, dense radius lists | 22.1 ms | 294 ms |
 | 1,048,576 × 6D, 8,192 queries, k = 16, resident | 3.4 ms | 15.1 ms |
-| 500 × 6D, Khulud self-radius replay, build + query | 0.25 ms | 0.22 ms |
 
 Large batches run on the GPU. Small problems whose input and output live on
 the host run the same exact algorithm on the CPU, because a GPU round trip
@@ -222,7 +221,6 @@ Search routes:
 
 ```sh
 NUMBA_NUM_THREADS=24 python benchmarks/bench.py --cpu > results.csv
-NUMBA_NUM_THREADS=24 python benchmarks/replay.py --khulud-root ../khulud
 ```
 
 [benchmarks/RESULTS.md](benchmarks/RESULTS.md) records the current numbers.

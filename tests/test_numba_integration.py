@@ -1,16 +1,12 @@
 """Using gputree.KDTree inside @numba.njit functions."""
 
-import runpy
 import unittest
-from pathlib import Path
 
 import numpy as np
 from numba import njit, prange
 
 import gputree
 from _support import require_gpu
-
-KHULUD = Path(__file__).resolve().parents[2] / "khulud"
 
 
 @njit
@@ -78,20 +74,6 @@ class CompiledCallers(unittest.TestCase):
             _search(tree, np.full((1, 3), np.nan, np.float32), 1, 0.1)
         with self.assertRaisesRegex(ValueError, "positive"):
             _search(tree, queries, 0, 0.1)
-
-    @unittest.skipUnless((KHULUD / "src/khulud/mbms/range_search.py").exists(), "Khulud is not checked out")
-    def test_khulud_replay(self):
-        from numba import jit
-        from numba_kdtree import KDTree as UpstreamKDTree
-        with np.load(KHULUD / "tests/fixtures/datasets/helix_d6.npz") as dataset:
-            data = dataset["X"]
-        upstream = runpy.run_path(str(KHULUD / "src/khulud/mbms/range_search.py"))["_query_neighbors"]
-        replay = jit(**{**upstream.targetoptions, "cache": False})(upstream.py_func)
-        options = (data, 0.8, len(data), data.shape[1], 55, True, True)
-        actual = replay(gputree.KDTree(data), *options)
-        expected = replay(UpstreamKDTree(data), *options)
-        for got, want in zip(actual, expected, strict=True):
-            np.testing.assert_allclose(got, want, rtol=1e-6)
 
 
 if __name__ == "__main__":

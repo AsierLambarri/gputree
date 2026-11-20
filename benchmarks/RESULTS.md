@@ -8,7 +8,7 @@ Times are warmed wall-clock medians. Every GPU result was checked against SciPy 
 [DESIGN.md](../DESIGN.md). The CPU column is numba-kdtree with host input and output, from the same run as
 "Before". GPU columns use resident CuPy input and output (`gputree.cuda.query_device`,
 `query_radius_csr`, and `query_radius(..., return_length=True)` on device queries). Rerun with
-`benchmarks/bench.py --cpu` and `benchmarks/replay.py`.
+`benchmarks/bench.py --cpu`.
 
 ## Summary
 
@@ -22,7 +22,6 @@ Times are warmed wall-clock medians. Every GPU result was checked against SciPy 
 | Construction | Faster in 22 of 32 device-input cases, by up to 2.8×. 3D and 6D trees of 4,097 to 1,048,576 points are 5–20% slower (see below). Small host inputs build on the CPU, 9× faster than the GPU at 500 points. |
 | Cold start | 1.2 s per process with a warm kernel cache, against 3.2–3.6 s every time before. The first run takes 4.8 s. |
 | Sorted host radius lists (65,536 × 6D, 2,048 queries, dense) | Unsorted 21.6 ms (was 42.3 ms). Sorted 39.0 ms (was 559 ms). Rows are sorted on the GPU with one radix sort, downloaded through pinned memory and split in parallel. |
-| Khulud, 500 points × 6D | Build plus sorted radius: 0.25 ms, against 1.44 ms before and 0.22 ms for numba-kdtree. Compiled replay: 0.49 ms, against 4.08 ms before and 0.45 ms for numba-kdtree. |
 
 ## Remaining regressions
 
