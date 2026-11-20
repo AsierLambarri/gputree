@@ -1,0 +1,49 @@
+"""Stream ordering and buffer lifetimes of a tree engine.
+
+:class:`StreamOrderingMixin` is mixed into :class:`gputree._engine.Engine`.
+It relies on the engine's ``_device``, ``_lock``, ``_ready``, ``_pending``,
+``_derived_cache`` and ``device_id`` members.
+"""
+
+from ._cuda_utils import as_cupy_stream, check_device, wait_for
+
+
+class StreamOrderingMixin:
+    """Orders consumer streams after construction and keeps queued buffers alive."""
+
+    def use_stream(self, stream=None):
+        """Return ``stream`` as a CuPy stream ordered after construction.
+
+        Also checks that CuPy and Numba target the tree's device and forgets
+        buffers whose work has completed.
+        """
+        self._device()
+        check_device(self.device_id)
+        stream = as_cupy_stream(stream)
+        wait_for(stream, self._ready)
+        with self._lock:
+            self._pending = [(event, owners) for event, owners in self._pending if not event.done]
+        return stream
+
+    def retain(self, stream, *owners):
+        """Keep ``owners`` alive until the work queued on ``stream`` completes."""
+        event = stream.record()
+        with self._lock:
+            self._pending.append((event, owners))
+
+    def _derived(self, name, stream, build):
+        """Return data built once by ``build(stream)``, ordered on ``stream``.
+
+        The first caller builds on its own stream. Later callers on other
+        streams wait for an event instead of the producing stream.
+        """
+        with self._lock:
+            cached = self._derived_cache.get(name)
+            if cached is None:
+                with stream:
+                    result = build(stream)
+                self._derived_cache[name] = (result, stream.record())
+                return result
+        result, ready = cached
+        wait_for(stream, ready)
+        return result

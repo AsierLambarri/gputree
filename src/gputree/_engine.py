@@ -19,11 +19,12 @@ import numpy as np
 from . import _heap_search, _leaf_search
 from ._build import bounding_box, build_heap, build_heap_host, split_axes
 from ._config import get_config
-from ._cuda_utils import as_cupy_stream, as_numba, check_device, wait_for
+from ._cuda_utils import as_numba, check_device
 from ._leaf_index import build_leaf_index
 from ._radius_search import RadiusSearchMixin
 from ._results import RadiusCSR, reported_bounding_box
 from ._routing import nearest_route
+from ._streams import StreamOrderingMixin
 from ._traversal import DeviceView
 from ._validation import as_points, check_disjoint, check_output, check_positive_int, floating_dtype
 
@@ -33,7 +34,7 @@ HOST_BUILD_LIMIT = 2**13
 """Largest tree built on the CPU from host data while the host fallback is on."""
 
 
-class Engine(RadiusSearchMixin):
+class Engine(StreamOrderingMixin, RadiusSearchMixin):
     """A left-balanced k-d tree on the GPU and the searches that use it.
 
     Parameters
@@ -141,45 +142,6 @@ class Engine(RadiusSearchMixin):
         """DeviceView of the heap for CUDA kernels."""
         self._device()
         return self._view
-
-    # Streams and buffer lifetimes -------------------------------------------------
-
-    def use_stream(self, stream=None):
-        """Return ``stream`` as a CuPy stream ordered after construction.
-
-        Also checks that CuPy and Numba target the tree's device and forgets
-        buffers whose work has completed.
-        """
-        self._device()
-        check_device(self.device_id)
-        stream = as_cupy_stream(stream)
-        wait_for(stream, self._ready)
-        with self._lock:
-            self._pending = [(event, owners) for event, owners in self._pending if not event.done]
-        return stream
-
-    def retain(self, stream, *owners):
-        """Keep ``owners`` alive until the work queued on ``stream`` completes."""
-        event = stream.record()
-        with self._lock:
-            self._pending.append((event, owners))
-
-    def _derived(self, name, stream, build):
-        """Return data built once by ``build(stream)``, ordered on ``stream``.
-
-        The first caller builds on its own stream. Later callers on other
-        streams wait for an event instead of the producing stream.
-        """
-        with self._lock:
-            cached = self._derived_cache.get(name)
-            if cached is None:
-                with stream:
-                    result = build(stream)
-                self._derived_cache[name] = (result, stream.record())
-                return result
-        result, ready = cached
-        wait_for(stream, ready)
-        return result
 
     def leaf_index(self, stream):
         """Return the :class:`~gputree._leaf_index.LeafIndex`, building it on first use."""

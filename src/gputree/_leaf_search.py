@@ -223,6 +223,41 @@ def _scan(points, ids, start, stop, point, bound, inclusive, k, mode, dimensions
 
 
 @cuda.jit(device=True, inline=True)
+def _descend(node, level, depth, saved_base, saved_mask, outer, seed_first, seed_stop,
+             lower, upper, point, points, ranges, missing, lane, dimensions):
+    """Test the children of box ``node`` and move into the closest survivor.
+
+    Children that lie entirely inside the seed range are skipped. The lane
+    numbered ``level`` keeps the remaining survivors for backtracking.
+
+    Returns
+    -------
+    node, level, saved_base, saved_mask, gap, gap_level, descended
+        The new traversal state. ``descended`` is False when no child
+        survives; the caller then backtracks, and ``node`` is unchanged.
+    """
+    leaves = ranges.shape[0]
+    width, shift = _level_shape(depth, level)
+    base = node * int32(width)
+    child = base + lane
+    gap = missing
+    survive = False
+    if lane < width:
+        first_leaf = (child << shift) - leaves
+        if first_leaf < seed_first or first_leaf + (1 << shift) > seed_stop:
+            gap = _box_gap(lower, upper, child, point, points, dimensions)
+            survive = gap <= outer
+    mask = uint32(cuda.ballot_sync(FULL_MASK, survive))
+    if not mask:
+        return node, level, saved_base, saved_mask, gap, level, False
+    chosen = _choose(gap, survive, mask, lane, missing)
+    if lane == level:
+        saved_base = base
+        saved_mask = mask ^ (uint32(1) << uint32(chosen))
+    return base + int32(chosen), level + 1, saved_base, saved_mask, gap, level, True
+
+
+@cuda.jit(device=True, inline=True)
 def _backtrack(level, saved_base, saved_mask, gap, gap_level, outer, lower, upper, point, points,
                missing, lane, dimensions):
     """Climb to the deepest level that still has children to visit.
@@ -312,28 +347,15 @@ def _nearest_kernel(mode, dimensions):
         gap = missing
         gap_level = -1  # The level whose child gaps are held in ``gap``.
         while node:
+            descended = False
             if node < leaves:
-                width, shift = _level_shape(depth, level)
-                base = node * int32(width)
-                child = base + lane
-                gap = missing
-                survive = False
-                if lane < width:
-                    first_leaf = (child << shift) - leaves
-                    if first_leaf < seed_first or first_leaf + (1 << shift) > seed_stop:
-                        gap = _box_gap(lower, upper, child, point, points, dimensions)
-                        survive = gap <= outer
-                gap_level = level
-                mask = uint32(cuda.ballot_sync(FULL_MASK, survive))
-                if mask:
-                    chosen = _choose(gap, survive, mask, lane, missing)
-                    if lane == level:
-                        saved_base = base
-                        saved_mask = mask ^ (uint32(1) << uint32(chosen))
-                    node = base + int32(chosen)
-                    level += 1
-                    continue
-            else:
+                node, level, saved_base, saved_mask, gap, gap_level, descended = _descend(
+                    node, level, depth, saved_base, saved_mask, outer, seed_first, seed_stop,
+                    lower, upper, point, points, ranges, missing, lane, dimensions,
+                )
+            if descended:
+                continue
+            if node >= leaves:
                 start, stop = _leaf_span(ranges, node, 0)
                 ranking, limit, outer = _scan(points, ids, start, stop, point, bound, inclusive,
                                               k, mode, dimensions, lane, ranking, limit, outer)
@@ -346,6 +368,48 @@ def _nearest_kernel(mode, dimensions):
         _store_ranking(ranking, query, lane, k, mode, distances, indices, counts)
 
     return search
+
+
+@cuda.jit(device=True, inline=True)
+def _accept_boxes(ids, ranges, base, shift, inside, lane, slot, output):
+    """Accept every child box that lies entirely within the radius.
+
+    Returns ``slot`` advanced by the number of points in those boxes; their
+    ids are copied to ``output`` unless it is None.
+    """
+    inside_mask = uint32(cuda.ballot_sync(FULL_MASK, inside))
+    while inside_mask:
+        start, stop = _leaf_span(ranges, base + cuda.ffs(inside_mask) - 1, shift)
+        if output is not None:
+            for row in range(start + lane, stop, 32):
+                output[slot + row - start] = ids[row]
+        slot += stop - start
+        inside_mask &= inside_mask - uint32(1)
+    return slot
+
+
+@cuda.jit(device=True, inline=True)
+def _scan_leaf(points, ids, ranges, node, point, radius, inner, outer, lane, slot, output, dimensions):
+    """Test the points of one leaf against the radius, 32 at a time.
+
+    Returns ``slot`` advanced by the number of matches; their ids are written
+    to ``output`` unless it is None.
+    """
+    start, stop = _leaf_span(ranges, node, 0)
+    for chunk in range(start, stop, 32):
+        row = chunk + lane
+        match = False
+        if row < stop:
+            approximate = _point_gap(points, row, point, dimensions)
+            match = approximate < inner or (
+                approximate <= outer and distance(points, row, point, 2.0) <= radius
+            )
+        matches = uint32(cuda.ballot_sync(FULL_MASK, match))
+        if output is not None and match:
+            below = matches & ((uint32(1) << uint32(lane)) - uint32(1))
+            output[slot + cuda.popc(below)] = ids[row]
+        slot += cuda.popc(matches)
+    return slot
 
 
 @cuda.jit(device=True)
@@ -371,15 +435,7 @@ def _radius_walk(points, ids, ranges, lower, upper, depth, point, radius, lane, 
                 near, far = _box_gaps(lower, upper, base + lane, point, points, dimensions)
                 inside = far < inner
                 partial = not inside and near <= outer
-            inside_mask = uint32(cuda.ballot_sync(FULL_MASK, inside))
-            while inside_mask:
-                # Accept a box that lies entirely within the radius.
-                start, stop = _leaf_span(ranges, base + cuda.ffs(inside_mask) - 1, shift)
-                if output is not None:
-                    for row in range(start + lane, stop, 32):
-                        output[slot + row - start] = ids[row]
-                slot += stop - start
-                inside_mask &= inside_mask - uint32(1)
+            slot = _accept_boxes(ids, ranges, base, shift, inside, lane, slot, output)
             mask = uint32(cuda.ballot_sync(FULL_MASK, partial))
             if mask:
                 chosen = cuda.ffs(mask) - 1
@@ -390,20 +446,7 @@ def _radius_walk(points, ids, ranges, lower, upper, depth, point, radius, lane, 
                 level += 1
                 continue
         else:
-            start, stop = _leaf_span(ranges, node, 0)
-            for chunk in range(start, stop, 32):
-                row = chunk + lane
-                match = False
-                if row < stop:
-                    approximate = _point_gap(points, row, point, dimensions)
-                    match = approximate < inner or (
-                        approximate <= outer and distance(points, row, point, 2.0) <= radius
-                    )
-                matches = uint32(cuda.ballot_sync(FULL_MASK, match))
-                if output is not None and match:
-                    below = matches & ((uint32(1) << uint32(lane)) - uint32(1))
-                    output[slot + cuda.popc(below)] = ids[row]
-                slot += cuda.popc(matches)
+            slot = _scan_leaf(points, ids, ranges, node, point, radius, inner, outer, lane, slot, output, dimensions)
 
         node = 0
         while level:
