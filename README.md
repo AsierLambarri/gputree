@@ -221,4 +221,6 @@ NUMBA_NUM_THREADS=24 python benchmarks/bench.py --cpu > results.csv
 ```
 
 [benchmarks/RESULTS.md](benchmarks/RESULTS.md) records the current numbers.
+[CHANGELOG.md](CHANGELOG.md) lists the changes between versions, including
+breaking ones.
 [DESIGN.md](DESIGN.md) explains the implementation.

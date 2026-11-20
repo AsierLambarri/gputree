@@ -1,3 +1,6 @@
+> **Outdated.** This is a snapshot from before several later changes (for example, `gputree.scipy`
+> and `RadiusCSR` have since been removed). See [CHANGELOG.md](CHANGELOG.md) for the current list of changes.
+
 # Current state of gputree
 
 > This is the briefing as I gave it before the commits and the readability pass.
