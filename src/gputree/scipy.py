@@ -69,6 +69,7 @@ class KDTree(TreeAdapter):
     boxsize = None
 
     def __init__(self, data, leafsize=10, compact_nodes=True, copy_data=False, balanced_tree=True, boxsize=None):
+        """Build the tree; see the class docstring for the parameters."""
         if boxsize is not None:
             raise NotImplementedError("periodic boundaries are not supported")
         self._engine = Engine(data, dtype=np.float64, leafsize=leafsize, compact=compact_nodes,

@@ -189,6 +189,7 @@ class Engine(RadiusSearchMixin):
     def original_points(self, stream):
         """Return the coordinates in their original order on the device."""
         def build(stream):
+            """Copy the heap into original order on the device."""
             original = cp.empty_like(self.points)
             original[self.ids] = self.points
             return original

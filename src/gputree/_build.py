@@ -61,6 +61,7 @@ def pivot_index(node, base, span, last):
 
 @cuda.jit(device=True, inline=True)
 def _compare_exchange(points, tags, ids, size, axis, first, second, ascending, tie_break):
+    """Order two sort slots by ``(tag, coordinate[, index])``."""
     tag_first, tag_second = tags[first], tags[second]
     id_first, id_second = ids[first], ids[second]
     greater = tag_first > tag_second
@@ -205,6 +206,7 @@ def build_block_into(points, heap, indices, axes, scratch_tags, scratch_ids):
 
 @cuda.jit
 def _build_small_tree(points, heap, heap_ids, axes):
+    """Build a tree of up to ``SMALL_TREE`` points in one block."""
     tags = cuda.shared.array(SMALL_TREE, int32)
     ids = cuda.shared.array(SMALL_TREE, int32)
     size = points.shape[0]
@@ -241,6 +243,7 @@ def _finish_subtrees(points, sorted_ids, heap_ids, axes, base, span, last, level
 
 @cuda.jit
 def _retag(ids, tags, heap_ids, base, span, last):
+    """Place each subtree's pivot and tag the other ids with a child."""
     slot = cuda.grid(1)
     if slot >= ids.size:
         return

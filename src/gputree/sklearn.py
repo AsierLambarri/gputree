@@ -58,6 +58,7 @@ class KDTree(TreeAdapter):
     valid_metrics = ("euclidean", "l2", "minkowski", "p", "manhattan", "cityblock", "l1", "chebyshev", "infinity")
 
     def __init__(self, X, leaf_size=40, metric="minkowski", **kwargs):
+        """Build the tree; see the class docstring for the parameters."""
         p = kwargs.pop("p", 2)
         if kwargs:
             raise TypeError(f"unexpected keyword arguments: {sorted(kwargs)}")
@@ -71,6 +72,7 @@ class KDTree(TreeAdapter):
         return self._engine.data
 
     def _queries(self, X):
+        """Return validated 2-D query points."""
         queries, batch_shape = as_queries(X, self._engine.m, np.float64, flatten=False)
         if len(batch_shape) != 1:
             raise ValueError(f"X must be a 2-D array of shape (n_queries, {self._engine.m})")

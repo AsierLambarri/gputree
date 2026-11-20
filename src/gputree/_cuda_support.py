@@ -7,6 +7,7 @@ from ._adapter import TreeAdapter
 
 @typeof_impl.register(TreeAdapter)
 def _typeof_tree(tree, context):
+    """Type a tree argument as its :class:`DeviceView`."""
     return typeof_impl(tree._engine.view, context)
 
 

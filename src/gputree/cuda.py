@@ -64,6 +64,7 @@ def device_view(tree, stream=None):
 
 
 def _device_queries(engine, X, stream):
+    """Return validated queries as a device array."""
     queries, _ = as_queries(X, engine.m, engine.dtype, flatten=True)
     if not is_device_array(queries):
         with stream:

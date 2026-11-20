@@ -40,12 +40,14 @@ def prefers_host(n_points, n_queries, dimensions):
 
 
 def _forced(route, supported):
+    """Return the forced route, or raise if it cannot serve the call."""
     if route not in supported:
         raise ValueError(f"route {route!r} cannot serve this query; it supports {supported}")
     return route
 
 
 def _host_allowed(p, on_host):
+    """Return True when the CPU route supports this norm and residency."""
     return on_host and p in (1.0, 2.0, math.inf)
 
 

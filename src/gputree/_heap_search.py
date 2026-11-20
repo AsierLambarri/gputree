@@ -43,6 +43,7 @@ def _row_distances(points, point, start, stop, indices, p, distances):
 
 @cuda.jit(cache=True)
 def _nearest_kernel(points, ids, axes, queries, bound, p, distances, indices, counts):
+    """Thread-per-query k-NN kernel."""
     query = cuda.grid(1)
     if query < queries.shape[0]:
         view = DeviceView(points, ids, axes)
@@ -51,6 +52,7 @@ def _nearest_kernel(points, ids, axes, queries, bound, p, distances, indices, co
 
 @cuda.jit(cache=True)
 def _count_kernel(points, ids, axes, queries, radii, p, counts):
+    """Thread-per-query radius-count kernel."""
     query = cuda.grid(1)
     if query < queries.shape[0]:
         counts[query] = radius_count(DeviceView(points, ids, axes), queries[query], radii[query], p)
@@ -58,6 +60,7 @@ def _count_kernel(points, ids, axes, queries, radii, p, counts):
 
 @cuda.jit(cache=True)
 def _fill_kernel(points, ids, axes, queries, radii, p, offsets, output):
+    """Thread-per-query radius-list kernel."""
     query = cuda.grid(1)
     if query < queries.shape[0] and offsets[queries.shape[0]] <= output.shape[0]:
         _fill_row(DeviceView(points, ids, axes), queries[query], radii[query], p, offsets[query],
@@ -66,6 +69,7 @@ def _fill_kernel(points, ids, axes, queries, radii, p, offsets, output):
 
 @cuda.jit(cache=True)
 def _distances_kernel(points, queries, offsets, indices, p, distances):
+    """Thread-per-query kernel computing the distance of each CSR match."""
     query = cuda.grid(1)
     if query < queries.shape[0]:
         _row_distances(points, queries[query], offsets[query], offsets[query + 1], indices, p, distances)
@@ -188,6 +192,7 @@ def radius_rows_host(points, ids, axes, queries, radii, p, sort):
 
 @njit(cache=True)
 def _insertion_sort(values):
+    """Sort ``values`` in place; short rows use insertion sort."""
     if len(values) > 64:
         values.sort()
         return

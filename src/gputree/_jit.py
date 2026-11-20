@@ -26,6 +26,7 @@ def jitable(function):
 
     @overload(function, target="generic", strict=False)
     def _implementation(*args):
+        """Return ``function`` itself as its own overload."""
         return function
 
     return function

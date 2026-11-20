@@ -37,6 +37,7 @@ def reported_bounding_box(root_bbox, lower, upper):
 
 
 def check_root_bbox(root_bbox, lower, upper, dtype):
+    """Return ``root_bbox`` as an array after checking that it encloses the data."""
     bbox = np.asarray(cp.asnumpy(root_bbox) if hasattr(root_bbox, "__cuda_array_interface__") else root_bbox,
                       dtype=dtype)
     if bbox.shape != (2, len(lower)):

@@ -69,6 +69,7 @@ class KDTree(TreeAdapter):
     """
 
     def __init__(self, data, leafsize=10, compact=False, balanced=False, root_bbox=None):
+        """Build the tree; see the class docstring for the parameters."""
         self._engine = Engine(data, leafsize=leafsize, compact=compact, balanced=balanced, root_bbox=root_bbox)
 
     @property

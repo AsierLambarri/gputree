@@ -16,14 +16,17 @@ class TreeAdapter:
     _engine: Engine
 
     def __getstate__(self):
+        """Return the engine's pickle state."""
         return self._engine.__getstate__()
 
     def __setstate__(self, state):
+        """Restore the engine from pickle state."""
         engine = Engine.__new__(Engine)
         engine.__setstate__(state)
         self._engine = engine
 
     def __repr__(self):
+        """Return the class, size, dimension and dtype."""
         engine = self._engine
         return f"{type(self).__module__}.{type(self).__name__}(n={engine.n}, m={engine.m}, dtype={engine.dtype})"
 

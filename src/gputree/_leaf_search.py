@@ -223,6 +223,41 @@ def _scan(points, ids, start, stop, point, bound, inclusive, k, mode, dimensions
 
 
 @cuda.jit(device=True, inline=True)
+def _backtrack(level, saved_base, saved_mask, gap, gap_level, outer, lower, upper, point, points,
+               missing, lane, dimensions):
+    """Climb to the deepest level that still has children to visit.
+
+    Returns ``(node, level, saved_mask, gap, gap_level)``; ``node`` is 0 when
+    the search is finished. When the warp returns to the level whose gaps are
+    still in registers (``gap_level``), children the tightened cutoff now
+    excludes are dropped. Reloading older levels costs more than it prunes.
+    """
+    node = int32(0)
+    while level:
+        level -= 1
+        mask = uint32(cuda.shfl_sync(FULL_MASK, int32(saved_mask), level))
+        if not mask:
+            continue
+        base = cuda.shfl_sync(FULL_MASK, saved_base, level)
+        pending = (mask >> uint32(lane)) & uint32(1) != 0
+        if level == gap_level:
+            survive = pending and gap <= outer
+        else:
+            gap = missing
+            gap_level = -1
+            survive = pending
+        mask = uint32(cuda.ballot_sync(FULL_MASK, survive))
+        if mask:
+            chosen = _choose(gap, survive, mask, lane, missing)
+            if lane == level:
+                saved_mask = mask ^ (uint32(1) << uint32(chosen))
+            node = base + int32(chosen)
+            level += 1
+            break
+    return node, level, saved_mask, gap, gap_level
+
+
+@cuda.jit(device=True, inline=True)
 def _store_ranking(ranking, query, lane, k, mode, distances, indices, counts):
     """Write one query's ranked neighbors from the warp's registers to global memory.
 
@@ -250,6 +285,7 @@ def _nearest_kernel(mode, dimensions):
     @cuda.jit(cache=True)
     def search(points, ids, ranges, lower, upper, heap, axes, depth, queries, k, bound,
                distances, indices, counts):
+        """Warp-per-query k-NN search."""
         thread = cuda.grid(1)
         query = thread // 32
         lane = thread % 32
@@ -302,32 +338,10 @@ def _nearest_kernel(mode, dimensions):
                 ranking, limit, outer = _scan(points, ids, start, stop, point, bound, inclusive,
                                               k, mode, dimensions, lane, ranking, limit, outer)
 
-            # Backtrack to the deepest level with children left.
-            node = 0
-            while level:
-                level -= 1
-                mask = uint32(cuda.shfl_sync(FULL_MASK, int32(saved_mask), level))
-                if not mask:
-                    continue
-                base = cuda.shfl_sync(FULL_MASK, saved_base, level)
-                pending = (mask >> uint32(lane)) & uint32(1) != 0
-                if level == gap_level:
-                    # These gaps are still in registers: drop the children that
-                    # the cutoff has excluded since they were tested.
-                    survive = pending and gap <= outer
-                else:
-                    # Reloading older gaps costs more than it prunes.
-                    gap = missing
-                    gap_level = -1
-                    survive = pending
-                mask = uint32(cuda.ballot_sync(FULL_MASK, survive))
-                if mask:
-                    chosen = _choose(gap, survive, mask, lane, missing)
-                    if lane == level:
-                        saved_mask = mask ^ (uint32(1) << uint32(chosen))
-                    node = base + int32(chosen)
-                    level += 1
-                    break
+            node, level, saved_mask, gap, gap_level = _backtrack(
+                level, saved_base, saved_mask, gap, gap_level, outer, lower, upper, point, points,
+                missing, lane, dimensions,
+            )
 
         _store_ranking(ranking, query, lane, k, mode, distances, indices, counts)
 
@@ -411,6 +425,7 @@ def _count_kernel(dimensions):
 
     @cuda.jit(cache=True)
     def count(points, ids, ranges, lower, upper, depth, queries, radii, counts):
+        """Warp-per-query radius count."""
         thread = cuda.grid(1)
         query = thread // 32
         if query < queries.shape[0]:
@@ -431,6 +446,7 @@ def _fill_kernel(dimensions):
 
     @cuda.jit(cache=True)
     def fill(points, ids, ranges, lower, upper, depth, queries, radii, offsets, output):
+        """Warp-per-query radius listing into CSR slots."""
         thread = cuda.grid(1)
         query = thread // 32
         # Write nothing when the caller's buffer cannot hold every match.

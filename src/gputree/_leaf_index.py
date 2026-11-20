@@ -70,6 +70,7 @@ def _route_pivots(points, axes, masks):
 
 @cuda.jit
 def _leaf_lengths(masks, span, last, lengths):
+    """Compute the packed size of every leaf."""
     leaf = cuda.grid(1)
     if leaf < len(masks):
         subtree = span - 1 + min(span, max(0, last - leaf * span))
@@ -126,6 +127,7 @@ def block_extrema(low, high):
 
 @cuda.jit
 def _leaf_boxes(points, ranges, lower, upper):
+    """Compute the box of every leaf, one block per leaf and axis."""
     dimensions = points.shape[1]
     leaf = cuda.blockIdx.x // dimensions
     axis = cuda.blockIdx.x % dimensions

@@ -39,6 +39,7 @@ def warp_argmin(value, lane):
 
 @cuda.jit(device=True, inline=True)
 def _exchange(distance, index, stride, keep_smaller):
+    """Swap with the lane ``stride`` away if that keeps the wanted order."""
     other_distance = cuda.shfl_xor_sync(FULL_MASK, distance, stride)
     other_index = cuda.shfl_xor_sync(FULL_MASK, index, stride)
     if ((other_distance, other_index) < (distance, index)) == keep_smaller:

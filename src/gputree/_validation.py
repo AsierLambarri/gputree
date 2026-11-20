@@ -56,6 +56,7 @@ def floating_dtype(values):
 
 
 def _check_real(array):
+    """Raise unless the array holds real numbers."""
     if array.dtype.kind not in "biuf":
         raise TypeError(f"coordinates must be real numbers, got dtype {array.dtype}")
 

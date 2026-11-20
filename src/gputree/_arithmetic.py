@@ -41,9 +41,11 @@ def fused_multiply_add(a, b, c):
 
 @intrinsic
 def _llvm_fma(typing_context, a, b, c):
+    """Lower ``a * b + c`` to the LLVM fused multiply-add intrinsic."""
     signature = types.float64(types.float64, types.float64, types.float64)
 
     def codegen(context, builder, signature, arguments):
+        """Emit the ``llvm.fma`` call."""
         function = builder.module.declare_intrinsic("llvm.fma", [ir.DoubleType()] * 3)
         return builder.call(function, arguments)
 
@@ -52,15 +54,18 @@ def _llvm_fma(typing_context, a, b, c):
 
 @overload(fused_multiply_add, target="cpu")
 def _fused_multiply_add_cpu(a, b, c):
+    """Fused multiply-add on the CPU."""
     return lambda a, b, c: _llvm_fma(float64(a), float64(b), float64(c))
 
 
 @overload(fused_multiply_add, target="cuda")
 def _fused_multiply_add_cuda(a, b, c):
+    """Fused multiply-add on the GPU."""
     return lambda a, b, c: libdevice.fma(float64(a), float64(b), float64(c))
 
 
 def _single_precision(points, point):
+    """Return True when both arrays are float32."""
     return points.dtype == types.float32 and point.dtype == types.float32
 
 
@@ -86,6 +91,7 @@ def smallest_subnormal(points, point):
 
 @overload(narrow, target="generic")
 def _narrow(points, point, value):
+    """Pick the conversion to the screening precision."""
     if _single_precision(points, point):
         return lambda points, point, value: float32(value)
     return lambda points, point, value: float64(value)
@@ -93,12 +99,14 @@ def _narrow(points, point, value):
 
 @overload(roundoff, target="generic")
 def _roundoff(points, point):
+    """Pick the unit roundoff of the screening precision."""
     unit = FLOAT32_ROUNDOFF if _single_precision(points, point) else FLOAT64_ROUNDOFF
     return lambda points, point: unit
 
 
 @overload(smallest_subnormal, target="generic")
 def _smallest_subnormal(points, point):
+    """Pick the smallest subnormal of the screening precision."""
     step = FLOAT32_SUBNORMAL if _single_precision(points, point) else FLOAT64_SUBNORMAL
     return lambda points, point: step
 
