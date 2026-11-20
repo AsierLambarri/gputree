@@ -1,52 +1,192 @@
-"""The numba-kdtree compatible public constructor and tree proxy."""
-from functools import cached_property
+"""The numba-kdtree compatible tree, usable from Python and ``@njit`` code."""
+
 from math import inf
 
-from numba_kdtree import KDTree as _ReferenceTree
+import cupy as cp
+import numpy as np
 
-from ._adapter import Adapter
+from ._adapter import TreeAdapter
+from ._config import get_config
+from ._engine import Engine
+from ._heap_search import counts_to_list
+from ._routing import HOST_TREE_LIMIT
+from ._validation import (
+    as_queries,
+    as_radii,
+    check_eps,
+    check_p,
+    check_positive_int,
+    check_upper_bound,
+    is_device_array,
+)
 
+class KDTree(TreeAdapter):
+    """Exact k-d tree on an NVIDIA GPU with the interface of ``numba_kdtree.KDTree``.
 
-class KDTreeType(Adapter):
-    @cached_property
-    def _metadata(self):
-        engine = self._engine
-        return _ReferenceTree(self.data, self.leafsize, engine._compact,
-                              engine._balanced, self.root_bbox)
+    Instances can be passed to, created in and returned from ``@numba.njit``
+    functions, and passed to ``@numba.cuda.jit`` kernels (see
+    :mod:`gputree.cuda`).
+
+    Parameters
+    ----------
+    data : array_like or CUDA array, shape (n, m)
+        Points to index. float32 coordinates stay float32; anything else is
+        converted to float64. Coordinates must be finite.
+    leafsize : int, default=10
+        Accepted for compatibility. The GPU layout uses fixed leaves of 32 to
+        63 points regardless of this value.
+    compact : bool, default=False
+        Cycle split axes in order of decreasing extent. numba-kdtree instead
+        shrinks cell boxes; gputree's search boxes are always tight.
+    balanced : bool, default=False
+        Break equal coordinates by original index during construction. The
+        heap is always median-split; this only fixes the layout of ties.
+    root_bbox : array_like, shape (2, m), optional
+        A box that must enclose the data, reported by :attr:`root_bbox`.
+
+    See Also
+    --------
+    gputree.scipy.KDTree : The same tree with SciPy's interface.
+    gputree.sklearn.KDTree : The same tree with scikit-learn's interface.
+
+    Notes
+    -----
+    Results are exact: distances are evaluated in float64 and equal distances
+    are ordered by original index. numba-kdtree evaluates float32 trees in
+    float32, so the two can disagree for points within rounding error of a
+    radius or of a tie.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from gputree import KDTree
+    >>> points = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+    >>> tree = KDTree(points)
+    >>> distances, indices, counts = tree.query(points[:1], k=2)
+    >>> indices
+    array([[0, 1]])
+    """
+
+    def __init__(self, data, leafsize=10, compact=False, balanced=False, root_bbox=None):
+        self._engine = Engine(data, leafsize=leafsize, compact=compact, balanced=balanced, root_bbox=root_bbox)
+
+    @property
+    def data(self):
+        """ndarray, shape (n, m): the indexed points in their original order."""
+        return self._engine.data
 
     @property
     def idx(self):
-        return self._metadata.idx
+        """ndarray of int64, shape (n,): the original index of every heap node."""
+        return self._engine.host_arrays()[1].copy()
 
     @property
     def size(self):
-        return self._metadata.size
+        """int: the number of tree nodes, which equals the number of points."""
+        return self._engine.n
+
+    @property
+    def leafsize(self):
+        """int: the ``leafsize`` given at construction."""
+        return self._engine.leafsize
 
     @property
     def root_bbox(self):
-        return self._engine.root_bbox
-
-    @cached_property
-    def _native_queries(self):
-        from .native import compile_queries
-        return compile_queries(self, stream=self._engine._build_stream)
-
-    @property
-    def _native(self):
-        return self._native_queries.tree
+        """ndarray, shape (2, m): the bounding box given at construction or of the data."""
+        return self._engine.bbox.copy()
 
     def query(self, X, k=1, p=2.0, eps=0.0, distance_upper_bound=inf):
-        return self._engine.query(X, k, p, eps, distance_upper_bound)
+        """Find the ``k`` nearest neighbors of every query point.
 
-    query_parallel = query
+        Parameters
+        ----------
+        X : array_like or CUDA array
+            Query points. Any array whose size is a multiple of ``m`` is read
+            as rows of ``m`` coordinates.
+        k : int, default=1
+            Number of neighbors.
+        p : float, default=2.0
+            Minkowski norm, ``1 <= p <= inf``.
+        eps : float, default=0.0
+            Accepted for compatibility; the search is always exact.
+        distance_upper_bound : float, default=inf
+            Return only neighbors strictly closer than this.
+
+        Returns
+        -------
+        distances : ndarray, shape (queries, k)
+            Sorted distances in the tree's dtype; ``inf`` for missing neighbors.
+        indices : ndarray of int64, shape (queries, k)
+            Original indices; ``-1`` for missing neighbors. Equal distances are
+            ordered by index.
+        counts : ndarray of int64, shape (queries,)
+            Number of neighbors found.
+        """
+        k = check_positive_int(k, "k")
+        p = check_p(p)
+        check_eps(eps)
+        bound = check_upper_bound(distance_upper_bound, p)
+        queries, _ = as_queries(X, self._engine.m, self._engine.dtype, flatten=True)
+        return self._host_result(*self._engine.nearest(queries, k, p, bound))
+
+    def query_parallel(self, X, k=1, p=2.0, eps=0.0, distance_upper_bound=inf):
+        """Same as :meth:`query`; every query runs in parallel."""
+        return self.query(X, k, p, eps, distance_upper_bound)
 
     def query_radius(self, X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False):
-        return self._engine.query_radius(X, r, p, eps, return_sorted, return_length)
+        """Find every point within distance ``r`` of each query point.
 
-    query_radius_parallel = query_radius
+        Parameters
+        ----------
+        X : array_like or CUDA array
+            Query points, read as in :meth:`query`.
+        r : float or array_like
+            Radius, or one radius per query. The magnitude is used for
+            ``p == 2``.
+        p : float, default=2.0
+            Minkowski norm, ``1 <= p <= inf``.
+        eps : float, default=0.0
+            Accepted for compatibility; the search is always exact.
+        return_sorted : bool, default=False
+            Sort every row by original index.
+        return_length : bool, default=False
+            Return only the number of matches.
+
+        Returns
+        -------
+        numba.typed.List of ndarray of int64
+            The original indices within the radius of every query, or a
+            one-element array with their number if ``return_length``.
+        """
+        p = check_p(p)
+        check_eps(eps)
+        queries, batch_shape = as_queries(X, self._engine.m, self._engine.dtype, flatten=True)
+        radii = as_radii(r, batch_shape, p, device=is_device_array(queries))
+        if return_length:
+            counts = cp.asnumpy(self._engine.radius_counts(queries, radii, p))
+            return counts_to_list(counts)
+        return self._engine.radius_rows(queries, radii, p, sort=return_sorted)
+
+    def query_radius_parallel(self, X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False):
+        """Same as :meth:`query_radius`; every query runs in parallel."""
+        return self.query_radius(X, r, p, eps, return_sorted, return_length)
+
+    def _njit_arrays(self):
+        """Return what ``@njit`` code needs to search on the CPU without the GIL.
+
+        The heap arrays are only included for small trees while the host
+        fallback is enabled; otherwise they are empty and compiled callers
+        always use the GPU.
+        """
+        engine = self._engine
+        config = get_config()
+        if engine.n and engine.n <= HOST_TREE_LIMIT and config["host_fallback"] and config["route"] in ("auto", "host"):
+            points, ids, axes = engine.host_arrays()
+        else:
+            points = np.empty((0, engine.m), dtype=engine.dtype)
+            ids = axes = np.empty(0, dtype=np.int64)
+        return engine.n, engine.m, points, ids, axes
 
 
-def KDTree(data, leafsize=10, compact=False, balanced=False, root_bbox=None):
-    tree = KDTreeType()
-    tree._engine = tree._engine_type(data, leafsize, compact, balanced, root_bbox)
-    return tree
+KDTreeType = KDTree
+"""Alias kept for numba-kdtree compatibility and version 1 pickles."""

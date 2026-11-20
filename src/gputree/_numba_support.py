@@ -1,67 +1,104 @@
-"""Keep the Python tree alive while nopython queries use its native handle."""
+"""Use :class:`gputree.KDTree` inside ``@numba.njit`` functions.
+
+A compiled tree value holds
+
+* a reference to the Python tree, so the tree can be returned to Python and
+  its GPU memory stays alive, and
+* host copies of the heap for small trees, so small searches run natively on
+  the CPU without the GIL.
+
+Searches that do not qualify for the CPU call back into the Python tree in
+object mode, which uses exactly the same routes as a Python call. Building a
+tree and reading ``data``, ``idx`` and ``root_bbox`` also use object mode,
+because the tree owns CuPy arrays, which are Python objects.
+"""
+
 from functools import lru_cache
-from pathlib import Path
 
 import numpy as np
-from numba import objmode, types
+from numba import njit, objmode, types
 from numba.core import cgutils
 from numba.extending import (
-    NativeValue, box, make_attribute_wrapper, models, overload, overload_attribute,
-    overload_method, register_model, typeof_impl, unbox,
+    NativeValue,
+    box,
+    make_attribute_wrapper,
+    models,
+    overload,
+    overload_attribute,
+    overload_method,
+    register_model,
+    typeof_impl,
+    unbox,
 )
 
-from .kd_tree import KDTree, KDTreeType
-from .native import _native_tree
+from ._heap_search import count_host, counts_to_list, nearest_host, radius_rows_host
+from ._routing import prefers_host
+from .kd_tree import KDTree
 
 
-class TreeType(types.Type):
-    def __init__(self, dtype, handle):
+class KDTreeNumbaType(types.Type):
+    """Numba type of :class:`gputree.KDTree` with float32 or float64 coordinates."""
+
+    def __init__(self, dtype):
         self.dtype = dtype
-        self.handle = handle
-        super().__init__(name=f"gputree.KDTreeType({dtype})")
-
+        super().__init__(name=f"gputree.KDTree({dtype})")
 
     def __reduce__(self):
-        return _type, (self.dtype,)
+        return tree_type, (self.dtype,)
 
 
-@lru_cache(maxsize=2)
-def _type(dtype):
-    scalar = np.float32 if dtype == types.float32 else np.float64
-    handle = _native_tree(scalar, str(Path(".cache/native").resolve())).class_type.instance_type
-    return TreeType(dtype, handle)
+@lru_cache(maxsize=None)
+def tree_type(dtype):
+    """Return the Numba type for trees with coordinates of Numba type ``dtype``."""
+    return KDTreeNumbaType(dtype)
 
 
-@typeof_impl.register(KDTreeType)
-def _typeof(tree, context):
-    return _type(types.float32 if tree._engine._points.dtype == np.float32 else types.float64)
+@typeof_impl.register(KDTree)
+def _typeof_tree(tree, context):
+    return tree_type(types.float32 if tree._engine.dtype == np.float32 else types.float64)
 
 
-@register_model(TreeType)
-class TreeModel(models.StructModel):
-    def __init__(self, manager, typ):
-        super().__init__(manager, typ, [
-            ("owner", types.MemInfoPointer(types.voidptr)), ("handle", typ.handle),
-        ])
+@register_model(KDTreeNumbaType)
+class _TreeModel(models.StructModel):
+    def __init__(self, manager, fe_type):
+        members = [
+            ("owner", types.MemInfoPointer(types.voidptr)),
+            ("size", types.int64),
+            ("dimensions", types.int64),
+            ("points", types.Array(fe_type.dtype, 2, "C")),
+            ("ids", types.Array(types.int64, 1, "C")),
+            ("axes", types.Array(types.int64, 1, "C")),
+        ]
+        super().__init__(manager, fe_type, members)
 
 
-make_attribute_wrapper(TreeType, "handle", "_handle")
+for _member in ("size", "dimensions", "points", "ids", "axes"):
+    make_attribute_wrapper(KDTreeNumbaType, _member, f"_{_member}")
 
 
-@unbox(TreeType)
-def _unbox(typ, obj, c):
+@unbox(KDTreeNumbaType)
+def _unbox_tree(typ, obj, c):
     tree = cgutils.create_struct_proxy(typ)(c.context, c.builder)
-    native = c.pyapi.object_getattr_string(obj, "_native")
-    failed = cgutils.is_null(c.builder, native)
-    with c.builder.if_then(c.builder.not_(failed)):
-        tree.handle = c.unbox(typ.handle, native).value
-        c.pyapi.decref(native)
+    member_types = (types.int64, types.int64, types.Array(typ.dtype, 2, "C"),
+                    types.Array(types.int64, 1, "C"), types.Array(types.int64, 1, "C"))
+    arrays = c.pyapi.call_method(obj, "_njit_arrays", ())
+    failed = cgutils.alloca_once_value(c.builder, cgutils.is_null(c.builder, arrays))
+    with c.builder.if_then(c.builder.not_(c.builder.load(failed))):
+        values = []
+        for position, member_type in enumerate(member_types):
+            item = c.pyapi.tuple_getitem(arrays, position)
+            native = c.unbox(member_type, item)
+            values.append(native.value)
+            with c.builder.if_then(native.is_error):
+                c.builder.store(cgutils.true_bit, failed)
+        tree.size, tree.dimensions, tree.points, tree.ids, tree.axes = values
         tree.owner = c.pyapi.nrt_meminfo_new_from_pyobject(obj, obj)
-    return NativeValue(tree._getvalue(), is_error=failed)
+        c.pyapi.decref(arrays)
+    return NativeValue(tree._getvalue(), is_error=c.builder.load(failed))
 
 
-@box(TreeType)
-def _box(typ, value, c):
+@box(KDTreeNumbaType)
+def _box_tree(typ, value, c):
     tree = cgutils.create_struct_proxy(typ)(c.context, c.builder, value=value)
     obj = c.context.nrt.meminfo_data(c.builder, tree.owner)
     c.pyapi.incref(obj)
@@ -71,47 +108,113 @@ def _box(typ, value, c):
 
 @overload(KDTree)
 def _construct(data, leafsize=10, compact=False, balanced=False, root_bbox=None):
-    result_type = _type(types.float32 if data.dtype == types.float32 else types.float64)
+    result_type = tree_type(types.float32 if getattr(data, "dtype", None) == types.float32 else types.float64)
 
-    def impl(data, leafsize=10, compact=False, balanced=False, root_bbox=None):
-        with objmode(result=result_type):
-            result = KDTree(data, leafsize, compact, balanced, root_bbox)
-        return result
-    return impl
+    def implementation(data, leafsize=10, compact=False, balanced=False, root_bbox=None):
+        with objmode(tree=result_type):
+            tree = KDTree(data, leafsize, compact, balanced, root_bbox)
+        return tree
+
+    return implementation
 
 
-@overload_method(TreeType, "query")
-@overload_method(TreeType, "query_parallel")
+@njit
+def _host_queries(X, dimensions, dtype):
+    queries = np.ascontiguousarray(np.asarray(X, dtype=dtype))
+    if queries.size % dimensions:
+        raise ValueError("query size is not a multiple of the tree dimension")
+    queries = queries.reshape(-1, dimensions)
+    if not np.isfinite(queries).all():
+        raise ValueError("queries must contain only finite coordinates")
+    return queries
+
+
+@njit
+def _check_options(p, eps):
+    if not p >= 1.0:
+        raise ValueError("p must be in [1, inf]")
+    if not eps >= 0.0:
+        raise ValueError("eps must be nonnegative")
+
+
+@njit
+def _on_host(tree, n_queries, p):
+    """Whether this call qualifies for the native CPU search."""
+    if tree._points.shape[0] != tree._size or not tree._size:
+        return False
+    if p != 1.0 and p != 2.0 and p != np.inf:
+        return False
+    return prefers_host(tree._size, n_queries, tree._dimensions)
+
+
+@overload_method(KDTreeNumbaType, "query")
+@overload_method(KDTreeNumbaType, "query_parallel")
 def _query(tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=np.inf):
-    def impl(tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=np.inf):
-        return tree._handle.query(X, k, p, eps, distance_upper_bound)
-    return impl
+    dtype = np.float32 if tree.dtype == types.float32 else np.float64
+    distance_type = types.Array(tree.dtype, 2, "C")
+    index_type = types.Array(types.int64, 2, "C")
+    count_type = types.Array(types.int64, 1, "C")
+
+    def implementation(tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=np.inf):
+        queries = _host_queries(X, tree._dimensions, dtype)
+        _check_options(p, eps)
+        if k < 1:
+            raise ValueError("k must be positive")
+        if np.isnan(distance_upper_bound):
+            raise ValueError("distance_upper_bound must not be NaN")
+        if _on_host(tree, queries.shape[0], p):
+            bound = abs(distance_upper_bound) if p == 2.0 else distance_upper_bound
+            distances, indices, counts = nearest_host(tree._points, tree._ids, tree._axes, queries, k, bound, p)
+            return distances.astype(dtype), indices, counts
+        with objmode(distances=distance_type, indices=index_type, counts=count_type):
+            distances, indices, counts = tree.query(queries, k, p, eps, distance_upper_bound)
+        return distances, indices, counts
+
+    return implementation
 
 
-@overload_method(TreeType, "query_radius")
-@overload_method(TreeType, "query_radius_parallel")
-def _radius(tree, X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False):
-    def impl(tree, X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False):
-        return tree._handle.query_radius(X, r, p, eps, return_sorted, return_length)
-    return impl
+@overload_method(KDTreeNumbaType, "query_radius")
+@overload_method(KDTreeNumbaType, "query_radius_parallel")
+def _query_radius(tree, X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False):
+    dtype = np.float32 if tree.dtype == types.float32 else np.float64
+    rows_type = types.ListType(types.Array(types.int64, 1, "C"))
+
+    def implementation(tree, X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False):
+        queries = _host_queries(X, tree._dimensions, dtype)
+        _check_options(p, eps)
+        radii = np.broadcast_to(np.asarray(r, dtype=np.float64), (queries.shape[0],)).copy()
+        if p == 2.0:
+            radii = np.abs(radii)
+        if _on_host(tree, queries.shape[0], p):
+            if return_length:
+                return counts_to_list(count_host(tree._points, tree._ids, tree._axes, queries, radii, p))
+            return radius_rows_host(tree._points, tree._ids, tree._axes, queries, radii, p, return_sorted)
+        with objmode(rows=rows_type):
+            rows = tree.query_radius(queries, radii, p, eps, return_sorted, return_length)
+        return rows
+
+    return implementation
 
 
-def _register_attribute(name):
-    @overload_attribute(TreeType, name)
+@overload_attribute(KDTreeNumbaType, "size")
+def _size(tree):
+    return lambda tree: tree._size
+
+
+def _object_mode_attribute(name, result_type):
+    @overload_attribute(KDTreeNumbaType, name)
     def getter(tree):
-        if name in ("size", "leafsize"):
-            result_type = types.int64
-        elif name == "idx":
-            result_type = types.int64[::1]
-        else:
-            result_type = types.Array(tree.dtype, 2, "C")
+        typ = result_type(tree)
 
-        def impl(tree):
-            with objmode(result=result_type):
-                result = getattr(tree, name)
-            return result
-        return impl
+        def implementation(tree):
+            with objmode(value=typ):
+                value = getattr(tree, name)
+            return value
+
+        return implementation
 
 
-for _name in ("data", "idx", "size", "leafsize", "root_bbox"):
-    _register_attribute(_name)
+_object_mode_attribute("data", lambda tree: types.Array(tree.dtype, 2, "C"))
+_object_mode_attribute("root_bbox", lambda tree: types.Array(tree.dtype, 2, "C"))
+_object_mode_attribute("idx", lambda tree: types.Array(types.int64, 1, "C"))
+_object_mode_attribute("leafsize", lambda tree: types.int64)

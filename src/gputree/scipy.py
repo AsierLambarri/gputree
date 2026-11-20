@@ -1,118 +1,174 @@
-"""SciPy-compatible nearest-neighbor and nonperiodic point-radius queries."""
+"""A GPU tree with the interface of :class:`scipy.spatial.KDTree`."""
 
 from math import inf
 from operator import index
 
+import cupy as cp
 import numpy as np
 
-from ._adapter import Adapter
-from ._engine import KDTree as _GPUKDTree
-from ._engine import _array, _metric, _positive_int
+from ._adapter import TreeAdapter
+from ._engine import Engine
+from ._validation import as_queries, as_radii, check_eps, check_p, check_positive_int, check_upper_bound
 
 
-def _workers(workers):
+def _check_workers(workers):
+    """Validate SciPy's ``workers``; the GPU schedules the work itself."""
     if workers is not None and index(workers) != -1:
-        _positive_int(workers, "workers")
+        check_positive_int(workers, "workers")
 
 
-class _ScipyEngine(_GPUKDTree):
-    """GPU implementation of SciPy's nearest and point-radius APIs."""
+def _check_ranks(k):
+    """Return ``(ranks, largest)`` for an integer ``k`` or a sequence of ranks."""
+    try:
+        return None, check_positive_int(index(k), "k")
+    except TypeError:
+        ranks = np.asarray(k)
+        if ranks.ndim != 1 or ranks.size == 0 or ranks.dtype.kind not in "iu" or np.any(ranks < 1):
+            raise ValueError("k must be a positive integer or a sequence of positive ranks") from None
+        return ranks, int(ranks.max())
 
-    def __init__(self, data, leafsize=10, compact_nodes=True, copy_data=False,
-                 balanced_tree=True, boxsize=None):
+
+class KDTree(TreeAdapter):
+    """Exact k-d tree on an NVIDIA GPU with the interface of :class:`scipy.spatial.KDTree`.
+
+    Nearest-neighbor and point-radius queries are supported; tree-to-tree
+    queries (``count_neighbors``, ``query_ball_tree``, ``query_pairs`` and
+    ``sparse_distance_matrix``) and periodic boxes are not.
+
+    Parameters
+    ----------
+    data : array_like or CUDA array, shape (n, m)
+        Points to index, converted to float64. Coordinates must be finite.
+    leafsize : int, default=10
+        Accepted for compatibility; the GPU layout does not depend on it.
+    compact_nodes : bool, default=True
+        Cycle split axes in order of decreasing extent.
+    copy_data : bool, default=False
+        Accepted for compatibility; the tree always holds its own GPU copy.
+    balanced_tree : bool, default=True
+        Break equal coordinates by original index during construction.
+    boxsize : None
+        Periodic boundaries are not supported.
+
+    Attributes
+    ----------
+    data : ndarray, shape (n, m)
+        The indexed points.
+    leafsize : int
+        The ``leafsize`` given at construction.
+    m, n : int
+        Dimension and number of points.
+    maxes, mins : ndarray, shape (m,)
+        Bounding box of the points.
+    size : int
+        Number of tree nodes, equal to ``n``.
+    indices : ndarray of int64, shape (n,)
+        Original index of every heap node.
+    """
+
+    boxsize = None
+
+    def __init__(self, data, leafsize=10, compact_nodes=True, copy_data=False, balanced_tree=True, boxsize=None):
         if boxsize is not None:
-            raise NotImplementedError("periodic KDTree construction is unsupported")
-        self._build(data, np.float64, leafsize, compact_nodes, balanced_tree, None, validate=True)
+            raise NotImplementedError("periodic boundaries are not supported")
+        self._engine = Engine(data, dtype=np.float64, leafsize=leafsize, compact=compact_nodes,
+                              balanced=balanced_tree)
 
-    boxsize = None
-
-    @property
-    def mins(self):
-        return self.root_bbox[0]
-
-    @property
-    def maxes(self):
-        return self.root_bbox[1]
-
-    @property
-    def indices(self):
-        return self.idx
-
-    def _scipy_queries(self, x):
-        array = _array(x, np.float64, validate=True)
-        if array.ndim == 0 or array.shape[-1] != self.m:
-            raise ValueError(f"x must have a final dimension of length {self.m}")
-        return array.reshape(-1, self.m), array.shape[:-1]
-
-    def query(self, x, k=1, eps=0, p=2, distance_upper_bound=inf, workers=1):
-        _workers(workers)
-        stream = self._use_stream(None)
-        points, shape = self._scipy_queries(x)
-        try:
-            k = index(k)
-        except TypeError:
-            ranks = np.asarray(k)
-            if ranks.ndim != 1 or ranks.size == 0 or ranks.dtype.kind not in "iu" or np.any(ranks < 1):
-                raise ValueError("k must be a positive integer or a sequence of positive ranks") from None
-            max_rank = int(ranks.max())
-        else:
-            max_rank = _positive_int(k, "k")
-            ranks = None
-
-        # Materialize requested ranks only, including when the rank exceeds n.
-        search_k = max(1, min(max_rank, self.n))
-        dist, ids, _ = self._query_arrays(points, search_k, p, eps, distance_upper_bound, stream, None)
-        dist, ids = dist.get(), ids.get()
-        if ranks is None and max_rank == 1:
-            dist, ids = dist[:, 0].reshape(shape), ids[:, 0].reshape(shape)
-        else:
-            ranks = np.arange(1, max_rank + 1) if ranks is None else ranks
-            valid = ranks <= search_k
-            target = shape + (len(ranks),)
-            cols = np.where(valid, ranks - 1, 0).astype(np.intp)
-            dist = np.where(valid, dist[:, cols], inf).reshape(target)
-            ids = np.where(valid, ids[:, cols], -1).reshape(target)
-        ids = np.where(ids < 0, self.n, ids)
-        return (dist[()], ids[()]) if not dist.ndim else (dist, ids)
-
-    def query_ball_point(self, x, r, p=2.0, eps=0.0, workers=1,
-                         return_sorted=None, return_length=False):
-        _workers(workers)
-        stream = self._use_stream(None)
-        p = _metric(p, eps)
-        points, shape = self._scipy_queries(x)
-        radii = self._radii(r, shape, p)
-        if return_length:
-            return self._counts(points, radii, p, stream).get().reshape(shape)[()]
-        result = self._csr(points, radii, p, stream, None, None)
-        ids, offsets = result.indices.get(), result.offsets.get()
-        output = np.empty(points.shape[0], dtype=object)
-        sort = bool(shape) if return_sorted is None else return_sorted
-        for row, (first, last) in enumerate(zip(offsets[:-1], offsets[1:])):
-            items = ids[first:last].tolist()
-            if sort:
-                items.sort()
-            output[row] = items
-        return output.reshape(shape)[()]
-
-
-class KDTree(Adapter):
-    _engine_type = _ScipyEngine
-    boxsize = None
-
-    def __init__(self, data, leafsize=10, compact_nodes=True, copy_data=False,
-                 balanced_tree=True, boxsize=None):
-        self._engine = _ScipyEngine(data, leafsize, compact_nodes, copy_data, balanced_tree, boxsize)
-
-    n = property(lambda self: self._engine.n)
+    data = property(lambda self: self._engine.data)
+    leafsize = property(lambda self: self._engine.leafsize)
     m = property(lambda self: self._engine.m)
-    size = property(lambda self: self._engine.size)
-    indices = property(lambda self: self._engine.indices)
-    mins = property(lambda self: self._engine.mins)
-    maxes = property(lambda self: self._engine.maxes)
+    n = property(lambda self: self._engine.n)
+    size = property(lambda self: self._engine.n)
+    mins = property(lambda self: self._engine.bbox[0].copy())
+    maxes = property(lambda self: self._engine.bbox[1].copy())
+    indices = property(lambda self: self._engine.host_arrays()[1].copy())
 
     def query(self, x, k=1, eps=0, p=2, distance_upper_bound=inf, workers=1):
-        return self._engine.query(x, k, eps, p, distance_upper_bound, workers)
+        """Query the tree for nearest neighbors.
 
-    def query_ball_point(self, x, r, p=2., eps=0., workers=1, return_sorted=None, return_length=False):
-        return self._engine.query_ball_point(x, r, p, eps, workers, return_sorted, return_length)
+        Parameters
+        ----------
+        x : array_like, last dimension m
+            Query points.
+        k : int or sequence of ints, default=1
+            Number of neighbors, or the 1-based ranks to return.
+        eps : float, default=0
+            Accepted for compatibility; the search is always exact.
+        p : float, default=2
+            Minkowski norm, ``1 <= p <= inf``.
+        distance_upper_bound : float, default=inf
+            Return only neighbors strictly closer than this.
+        workers : int, default=1
+            Accepted for compatibility; must be a valid SciPy value.
+
+        Returns
+        -------
+        d : float or ndarray
+            Distances, shaped like SciPy's. Missing neighbors are ``inf``.
+        i : int or ndarray
+            Indices; missing neighbors are ``n``.
+        """
+        _check_workers(workers)
+        p = check_p(p)
+        check_eps(eps)
+        bound = check_upper_bound(distance_upper_bound, p)
+        ranks, largest = _check_ranks(k)
+        queries, batch_shape = as_queries(x, self.m, np.float64, flatten=False)
+        # Search only as deep as the tree, but report every requested rank.
+        depth = max(1, min(largest, self.n))
+        distances, indices, _ = self._host_result(*self._engine.nearest(queries, depth, p, bound))
+        if ranks is None and largest == 1:
+            distances = distances[:, 0].reshape(batch_shape)
+            indices = indices[:, 0].reshape(batch_shape)
+        else:
+            if ranks is None:
+                ranks = np.arange(1, largest + 1)
+            valid = ranks <= depth
+            columns = np.where(valid, ranks - 1, 0)
+            shape = batch_shape + (len(ranks),)
+            distances = np.where(valid, distances[:, columns], inf).reshape(shape)
+            indices = np.where(valid, indices[:, columns], -1).reshape(shape)
+        indices = np.where(indices < 0, self.n, indices)
+        return distances[()], indices[()]
+
+    def query_ball_point(self, x, r, p=2.0, eps=0, workers=1, return_sorted=None, return_length=False):
+        """Find all points within distance ``r`` of each query point.
+
+        Parameters
+        ----------
+        x : array_like, last dimension m
+            Query points.
+        r : float or array_like
+            Radius, broadcast against the query batch shape.
+        p : float, default=2.0
+            Minkowski norm, ``1 <= p <= inf``.
+        eps : float, default=0
+            Accepted for compatibility; the search is always exact.
+        workers : int, default=1
+            Accepted for compatibility.
+        return_sorted : bool, optional
+            Sort each list of indices. By default, multi-point queries are
+            sorted and single-point queries are not, like SciPy.
+        return_length : bool, default=False
+            Return the number of matches instead of the matches.
+
+        Returns
+        -------
+        list or ndarray
+            For a single point, a list of indices (or a count). Otherwise an
+            object array of lists (or an array of counts) with the batch shape.
+        """
+        _check_workers(workers)
+        p = check_p(p)
+        check_eps(eps)
+        queries, batch_shape = as_queries(x, self.m, np.float64, flatten=False)
+        radii = as_radii(r, batch_shape, p, device=isinstance(queries, cp.ndarray))
+        if return_length:
+            counts = cp.asnumpy(self._engine.radius_counts(queries, radii, p))
+            return counts.reshape(batch_shape)[()]
+        sort = bool(batch_shape) if return_sorted is None else bool(return_sorted)
+        offsets, matches = self._engine.radius_lists(queries, radii, p, sort=sort)
+        rows = np.empty(len(queries), dtype=object)
+        for row, (start, stop) in enumerate(zip(offsets[:-1], offsets[1:])):
+            rows[row] = matches[start:stop].tolist()
+        return rows.reshape(batch_shape)[()]

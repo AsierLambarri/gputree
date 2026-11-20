@@ -1,20 +1,32 @@
-from ._engine import KDTree as Engine
+"""Behavior shared by the public tree classes."""
+
+import cupy as cp
+
+from ._engine import Engine
 
 
-class Adapter:
-    _engine_type = Engine
+class TreeAdapter:
+    """Base class of the public trees.
+
+    Subclasses translate one library's interface into :class:`Engine` calls.
+    This class provides pickling and the CUDA kernel argument support in
+    :mod:`gputree.cuda`.
+    """
+
+    _engine: Engine
 
     def __getstate__(self):
         return self._engine.__getstate__()
 
     def __setstate__(self, state):
-        self._engine = self._engine_type.__new__(self._engine_type)
-        self._engine.__setstate__(state)
+        engine = Engine.__new__(Engine)
+        engine.__setstate__(state)
+        self._engine = engine
 
-    @property
-    def data(self):
-        return self._engine.data
+    def __repr__(self):
+        engine = self._engine
+        return f"{type(self).__module__}.{type(self).__name__}(n={engine.n}, m={engine.m}, dtype={engine.dtype})"
 
-    @property
-    def leafsize(self):
-        return self._engine.leafsize
+    def _host_result(self, *arrays):
+        """Copy CuPy results to the host; NumPy results pass through."""
+        return tuple(cp.asnumpy(array) for array in arrays)
