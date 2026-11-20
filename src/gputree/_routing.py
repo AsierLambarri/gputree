@@ -1,0 +1,89 @@
+"""Choose the search strategy for a call.
+
+Every route returns identical results, so the choice only affects speed:
+
+``host``
+    CPU traversal of the heap (:mod:`gputree._heap_search`). Used for small
+    problems whose input and output live on the host, where a GPU round trip
+    would cost more than the search.
+``leaf``
+    Warp-per-query search of the leaf index (:mod:`gputree._leaf_search`).
+    Used for the Euclidean norm with ``k <= 64``.
+``heap``
+    Thread-per-query traversal of the GPU heap. Used for everything else.
+"""
+
+import math
+
+from ._config import get_config
+from ._jit import jitable
+from ._leaf_search import MAX_K
+
+HOST_WORK_LIMIT = 2**17
+"""Largest ``queries * log2(points) * dimensions`` answered on the host."""
+
+HOST_TREE_LIMIT = 2**20
+"""Largest tree copied to the host for the CPU route."""
+
+
+@jitable
+def prefers_host(n_points, n_queries, dimensions):
+    """Return True when the CPU answers a host-to-host query faster than the GPU.
+
+    A query visits about ``log2(n_points)`` nodes at a cost proportional to
+    the dimension, while a GPU round trip costs a fixed 0.3 to 0.6 ms. The
+    limit was measured on an RTX 4060 with 24 CPU threads; see
+    ``benchmarks/RESULTS.md``.
+    """
+    work = n_queries * math.log2(n_points + 2) * dimensions
+    return n_points <= HOST_TREE_LIMIT and work <= HOST_WORK_LIMIT
+
+
+def _forced(route, supported):
+    if route not in supported:
+        raise ValueError(f"route {route!r} cannot serve this query; it supports {supported}")
+    return route
+
+
+def _host_allowed(p, on_host):
+    return on_host and p in (1.0, 2.0, math.inf)
+
+
+def nearest_route(n_points, n_queries, dimensions, k, p, *, on_host):
+    """Return the route for a k-NN query.
+
+    Parameters
+    ----------
+    n_points, n_queries, dimensions, k : int
+        Tree size, batch size, dimension and number of neighbors.
+    p : float
+        Minkowski norm.
+    on_host : bool
+        Whether the queries and results live on the host.
+    """
+    config = get_config()
+    supported = ["heap"]
+    if _host_allowed(p, on_host):
+        supported.append("host")
+    if p == 2.0 and k <= MAX_K and n_points:
+        supported.append("leaf")
+    if config["route"] != "auto":
+        return _forced(config["route"], supported)
+    if "host" in supported and config["host_fallback"] and prefers_host(n_points, n_queries, dimensions):
+        return "host"
+    return "leaf" if "leaf" in supported else "heap"
+
+
+def radius_route(n_points, n_queries, dimensions, p, *, on_host):
+    """Return the route for a radius query, see :func:`nearest_route`."""
+    config = get_config()
+    supported = ["heap"]
+    if _host_allowed(p, on_host):
+        supported.append("host")
+    if p == 2.0 and n_points:
+        supported.append("leaf")
+    if config["route"] != "auto":
+        return _forced(config["route"], supported)
+    if "host" in supported and config["host_fallback"] and prefers_host(n_points, n_queries, dimensions):
+        return "host"
+    return "leaf" if "leaf" in supported else "heap"
