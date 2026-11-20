@@ -31,7 +31,6 @@ from ._validation import (
     check_disjoint,
     check_output,
     check_positive_int,
-    floating_dtype,
 )
 
 PICKLE_VERSION = 1
@@ -46,10 +45,8 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
     Parameters
     ----------
     data : array_like or CUDA array, shape (n, m)
-        Points to index. Coordinates must be finite.
-    dtype : {numpy.float32, numpy.float64}, optional
-        Coordinate type. By default float32 input stays float32 and anything
-        else becomes float64.
+        Points to index: finite float32 or float64 coordinates. The tree keeps
+        this dtype; queries and ``root_bbox`` must have the same one.
     leafsize : int, optional
         Accepted for compatibility. The GPU layout does not depend on it.
     compact : bool, optional
@@ -57,14 +54,14 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
     balanced : bool, optional
         Break equal coordinates by original index during construction.
     root_bbox : array_like, shape (2, m), optional
-        A box that must enclose the data. Kept for compatibility.
+        A box with the data's dtype that must enclose the data. Kept for
+        compatibility.
     """
 
     def __init__(
         self,
         data,
         *,
-        dtype=None,
         leafsize=10,
         compact=False,
         balanced=False,
@@ -74,8 +71,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         self.leafsize = check_positive_int(leafsize, "leafsize")
         self.compact = bool(compact)
         self.balanced = bool(balanced)
-        dtype = floating_dtype(data) if dtype is None else np.dtype(dtype)
-        source = as_points(data, dtype)
+        source = as_points(data)
         if isinstance(source, np.ndarray) and builds_on_host(len(source)):
             self._build_on_host(source, root_bbox)
         else:

@@ -89,8 +89,9 @@ def device_query(
     tree : gputree tree
         The tree.
     X : array_like or CUDA array
-        Query points, read as rows of ``m`` coordinates. Device coordinates
-        must be finite; they are not checked to avoid a synchronization.
+        Query points with the tree's dtype, read as rows of ``m`` coordinates.
+        Device coordinates must be finite; they are not checked to avoid a
+        synchronization.
     k, p, eps, distance_upper_bound
         As in :meth:`gputree.KDTree.query`.
     stream : optional
@@ -124,8 +125,8 @@ def device_query_radius(
     tree : gputree tree
         The tree.
     X : array_like or CUDA array
-        Query points, read as rows of ``m`` coordinates.
-    r : float or array_like
+        Query points with the tree's dtype, read as rows of ``m`` coordinates.
+    r : float or floating array_like
         Radius, or one radius per query; the magnitude is used for ``p == 2``.
     p, eps
         As in :meth:`gputree.KDTree.query_radius`.

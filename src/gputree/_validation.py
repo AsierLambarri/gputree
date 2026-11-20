@@ -49,37 +49,43 @@ def check_upper_bound(distance_upper_bound, p):
     return abs(bound) if p == 2.0 else bound
 
 
-def floating_dtype(values):
-    """Return float32 for float32 input and float64 for anything else."""
-    dtype = getattr(values, "dtype", None)
-    if dtype is None:
-        dtype = np.asarray(values).dtype
-    return np.dtype(np.float32) if dtype == np.float32 else np.dtype(np.float64)
+COORDINATE_DTYPES = (np.dtype(np.float32), np.dtype(np.float64))
+"""The coordinate types a tree supports; its dtype is kept everywhere."""
 
 
-def _check_real(array):
-    """Raise unless the array holds real numbers."""
-    if array.dtype.kind not in "biuf":
-        raise TypeError(f"coordinates must be real numbers, got dtype {array.dtype}")
+def check_coordinate_dtype(dtype, name):
+    """Return ``dtype`` if it is float32 or float64, else raise ``TypeError``."""
+    dtype = np.dtype(dtype)
+    if dtype not in COORDINATE_DTYPES:
+        raise TypeError(f"{name} must be float32 or float64, got {dtype}")
+    return dtype
 
 
-def as_points(data, dtype):
-    """Return source coordinates as a C-contiguous array of ``dtype``.
+def _as_array(values):
+    """Return ``values`` as a NumPy or CuPy array without changing its dtype."""
+    if is_device_array(values):
+        return cp, cp.asarray(values)
+    return np, np.asarray(values)
+
+
+def as_points(data):
+    """Return source coordinates as a C-contiguous array of their own dtype.
 
     NumPy input gives a NumPy array and CUDA input a CuPy array. Finiteness
     is checked during construction, together with the bounding box.
 
     Raises
     ------
+    TypeError
+        If the coordinates are not float32 or float64.
     ValueError
         If the array is not two-dimensional with at least one column.
     """
-    xp = cp if is_device_array(data) else np
-    array = xp.asarray(data)
-    _check_real(array)
+    xp, array = _as_array(data)
+    check_coordinate_dtype(array.dtype, "data")
     if array.ndim != 2 or array.shape[1] == 0:
         raise ValueError(f"data must have shape (n, m) with m > 0, got {array.shape}")
-    return xp.ascontiguousarray(array, dtype=dtype)
+    return xp.ascontiguousarray(array)
 
 
 def as_queries(X, dimensions, dtype, *, flatten):
@@ -92,7 +98,8 @@ def as_queries(X, dimensions, dtype, *, flatten):
     dimensions : int
         Number of coordinates per point.
     dtype : numpy.dtype
-        Coordinate type of the tree.
+        Coordinate type of the tree. The queries must have exactly this
+        dtype; they are never converted.
     flatten : bool
         If True, reshape any array whose size is a multiple of
         ``dimensions`` into rows, as numba-kdtree does. Otherwise the last
@@ -107,10 +114,12 @@ def as_queries(X, dimensions, dtype, *, flatten):
     batch_shape : tuple
         Shape of the input without its last axis.
     """
-    device = is_device_array(X)
-    xp = cp if device else np
-    array = cp.asarray(X) if device else np.asarray(X)
-    _check_real(array)
+    xp, array = _as_array(X)
+    device = xp is cp
+    if array.dtype != dtype:
+        raise TypeError(
+            f"queries must have the tree's dtype {dtype}, got {array.dtype}"
+        )
     if flatten:
         if array.size % dimensions:
             raise ValueError(
@@ -125,7 +134,7 @@ def as_queries(X, dimensions, dtype, *, flatten):
                 f"got shape {array.shape}"
             )
         batch_shape = array.shape[:-1]
-    queries = xp.ascontiguousarray(array, dtype=dtype).reshape(-1, dimensions)
+    queries = xp.ascontiguousarray(array).reshape(-1, dimensions)
     if not device and not np.isfinite(queries).all():
         raise ValueError("queries must contain only finite coordinates")
     return queries, batch_shape
@@ -134,10 +143,18 @@ def as_queries(X, dimensions, dtype, *, flatten):
 def as_radii(r, batch_shape, p, *, device, keep_sign=False):
     """Broadcast radii to the query batch as float64 values on the host or device.
 
-    The magnitude is used for the Euclidean norm, like numba-kdtree. With
-    ``keep_sign``, negative radii match nothing instead, like scikit-learn;
-    they become NaN, which every search route treats as empty.
+    Radii may be Python numbers or floating arrays of any precision; float32
+    values convert to float64 exactly. Integer, boolean and complex arrays
+    are rejected. The magnitude is used for the Euclidean norm, like
+    numba-kdtree. With ``keep_sign``, negative radii match nothing instead,
+    like scikit-learn; they become NaN, which every search route treats as
+    empty.
     """
+    dtype = getattr(r, "dtype", None)
+    if isinstance(r, bool) or (dtype is not None and np.dtype(dtype).kind != "f"):
+        raise TypeError(
+            f"r must be a float or a floating array, got {dtype or type(r)}"
+        )
     xp = cp if device else np
     if is_device_array(r) and not device:
         r = cp.asnumpy(r)

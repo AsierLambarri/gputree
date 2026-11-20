@@ -12,13 +12,19 @@ def reported_bounding_box(root_bbox, lower, upper):
 
 
 def check_root_bbox(root_bbox, lower, upper, dtype):
-    """Return ``root_bbox`` as an array after checking that it encloses the data."""
-    bbox = np.asarray(
+    """Return ``root_bbox`` as a host array after checking it.
+
+    It must have the tree's ``dtype`` and enclose the data.
+    """
+    bbox = (
         cp.asnumpy(root_bbox)
         if hasattr(root_bbox, "__cuda_array_interface__")
-        else root_bbox,
-        dtype=dtype,
+        else np.asarray(root_bbox)
     )
+    if bbox.dtype != dtype:
+        raise TypeError(
+            f"root_bbox must have the tree's dtype {dtype}, got {bbox.dtype}"
+        )
     if bbox.shape != (2, len(lower)):
         raise ValueError(
             f"root_bbox must have shape (2, {len(lower)}), got {bbox.shape}"

@@ -31,8 +31,8 @@ class KDTree(TreeAdapter):
     Parameters
     ----------
     data : array_like or CUDA array, shape (n, m)
-        Points to index. float32 coordinates stay float32; anything else is
-        converted to float64. Coordinates must be finite.
+        Points to index: finite float32 or float64 coordinates. The tree keeps
+        this dtype everywhere; other dtypes raise ``TypeError``.
     leafsize : int, default=10
         Accepted for compatibility. The GPU layout uses fixed leaves of 32 to
         63 points regardless of this value.
@@ -110,8 +110,8 @@ class KDTree(TreeAdapter):
         Parameters
         ----------
         X : array_like or CUDA array
-            Query points. Any array whose size is a multiple of ``m`` is read
-            as rows of ``m`` coordinates.
+            Query points with the tree's dtype. Any array whose size is a
+            multiple of ``m`` is read as rows of ``m`` coordinates.
         k : int, default=1
             Number of neighbors.
         p : float, default=2.0
@@ -150,7 +150,7 @@ class KDTree(TreeAdapter):
         Parameters
         ----------
         X : array_like or CUDA array
-            Query points, read as in :meth:`query`.
+            Query points with the tree's dtype, read as in :meth:`query`.
         r : float or array_like
             Radius, or one radius per query. The magnitude is used for
             ``p == 2``.

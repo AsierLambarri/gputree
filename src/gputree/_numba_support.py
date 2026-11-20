@@ -16,8 +16,9 @@ because the tree owns CuPy arrays, which are Python objects.
 from functools import cache
 
 import numpy as np
-from numba import njit, objmode, types
+from numba import from_dtype, njit, objmode, types
 from numba.core import cgutils
+from numba.core.errors import TypingError
 from numba.extending import (
     NativeValue,
     box,
@@ -58,9 +59,7 @@ def tree_type(dtype):
 @typeof_impl.register(KDTree)
 def _typeof_tree(tree, context):
     """Give :class:`gputree.KDTree` instances their Numba type."""
-    return tree_type(
-        types.float32 if tree._engine.dtype == np.float32 else types.float64
-    )
+    return tree_type(from_dtype(tree._engine.dtype))
 
 
 @register_model(KDTreeNumbaType)
@@ -119,14 +118,32 @@ def _box_tree(typ, value, c):
     return obj
 
 
+def _require_coordinates(value, name, dtype=None):
+    """Raise ``TypingError`` unless ``value`` is an array of float32 or float64.
+
+    With ``dtype``, the array must have exactly that dtype.
+    """
+    allowed = (types.float32, types.float64) if dtype is None else (dtype,)
+    if not isinstance(value, types.Array) or value.dtype not in allowed:
+        expected = " or ".join(str(item) for item in allowed)
+        raise TypingError(f"{name} must be an array of {expected}, got {value}")
+
+
+def _require_radii(r):
+    """Raise ``TypingError`` unless ``r`` is a number or a floating array."""
+    if isinstance(r, types.Array):
+        valid = isinstance(r.dtype, types.Float)
+    else:
+        valid = isinstance(r, types.Number) and not isinstance(r, types.Boolean)
+    if not valid:
+        raise TypingError(f"r must be a float or a floating array, got {r}")
+
+
 @overload(KDTree)
 def _construct(data, leafsize=10, compact=False, balanced=False, root_bbox=None):
     """Compile ``KDTree(...)`` inside ``@njit`` code as an object-mode call."""
-    result_type = tree_type(
-        types.float32
-        if getattr(data, "dtype", None) == types.float32
-        else types.float64
-    )
+    _require_coordinates(data, "data")
+    result_type = tree_type(data.dtype)
 
     def implementation(
         data, leafsize=10, compact=False, balanced=False, root_bbox=None
@@ -140,9 +157,12 @@ def _construct(data, leafsize=10, compact=False, balanced=False, root_bbox=None)
 
 
 @njit
-def _host_queries(X, dimensions, dtype):
-    """Convert and check query points for the native CPU search."""
-    queries = np.ascontiguousarray(np.asarray(X, dtype=dtype))
+def _host_queries(X, dimensions):
+    """Reshape and check query points for the native CPU search.
+
+    The dtype was already checked when the caller was compiled.
+    """
+    queries = np.ascontiguousarray(X)
     if queries.size % dimensions:
         raise ValueError("query size is not a multiple of the tree dimension")
     queries = queries.reshape(-1, dimensions)
@@ -174,6 +194,7 @@ def _on_host(tree, n_queries, p):
 @overload_method(KDTreeNumbaType, "query_parallel")
 def _query(tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=np.inf):
     """Compile ``tree.query`` for ``@njit`` callers."""
+    _require_coordinates(X, "queries", tree.dtype)
     dtype = np.float32 if tree.dtype == types.float32 else np.float64
     distance_type = types.Array(tree.dtype, 2, "C")
     index_type = types.Array(types.int64, 2, "C")
@@ -181,7 +202,7 @@ def _query(tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=np.inf):
 
     def implementation(tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=np.inf):
         """Search on the CPU when the routing rule allows, else call the Python tree."""
-        queries = _host_queries(X, tree._dimensions, dtype)
+        queries = _host_queries(X, tree._dimensions)
         _check_options(p, eps)
         if k < 1:
             raise ValueError("k must be positive")
@@ -206,14 +227,15 @@ def _query(tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=np.inf):
 @overload_method(KDTreeNumbaType, "query_radius_parallel")
 def _query_radius(tree, X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False):
     """Compile ``tree.query_radius`` for ``@njit`` callers."""
-    dtype = np.float32 if tree.dtype == types.float32 else np.float64
+    _require_coordinates(X, "queries", tree.dtype)
+    _require_radii(r)
     rows_type = types.ListType(types.Array(types.int64, 1, "C"))
 
     def implementation(
         tree, X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False
     ):
         """Search on the CPU when the routing rule allows, else call the Python tree."""
-        queries = _host_queries(X, tree._dimensions, dtype)
+        queries = _host_queries(X, tree._dimensions)
         _check_options(p, eps)
         radii = np.broadcast_to(
             np.asarray(r, dtype=np.float64), (queries.shape[0],)

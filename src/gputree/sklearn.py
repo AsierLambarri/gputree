@@ -47,7 +47,8 @@ class KDTree(TreeAdapter):
     Parameters
     ----------
     X : array_like or CUDA array, shape (n_samples, n_features)
-        Points to index, converted to float64. Coordinates must be finite.
+        Points to index: finite float32 or float64 coordinates. The tree keeps
+        this dtype, and queries must have the same one.
     leaf_size : int, default=40
         Accepted for compatibility; the GPU layout does not depend on it.
     metric : str, default="minkowski"
@@ -82,7 +83,7 @@ class KDTree(TreeAdapter):
             raise TypeError(f"unexpected keyword arguments: {sorted(kwargs)}")
         self.metric = metric
         self.p = _metric_norm(metric, p)
-        self._engine = Engine(X, dtype=np.float64, leafsize=leaf_size)
+        self._engine = Engine(X, leafsize=leaf_size)
 
     @property
     def data(self):
@@ -91,7 +92,9 @@ class KDTree(TreeAdapter):
 
     def _queries(self, X):
         """Return validated 2-D query points."""
-        queries, batch_shape = as_queries(X, self._engine.m, np.float64, flatten=False)
+        queries, batch_shape = as_queries(
+            X, self._engine.m, self._engine.dtype, flatten=False
+        )
         if len(batch_shape) != 1:
             raise ValueError(
                 f"X must be a 2-D array of shape (n_queries, {self._engine.m})"
@@ -124,7 +127,7 @@ class KDTree(TreeAdapter):
 
         Returns
         -------
-        distances : ndarray of float64, shape (n_queries, k)
+        distances : ndarray of the tree's dtype, shape (n_queries, k)
             Returned when ``return_distance`` is True.
         indices : ndarray of intp, shape (n_queries, k)
             Equal distances are ordered by index.

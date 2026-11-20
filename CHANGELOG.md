@@ -19,6 +19,8 @@ under "Breaking changes".
 | `KDTree.idx` and `KDTree.size` reported numba-kdtree's layout | They describe gputree's own tree | `idx` is the original index of every heap node, and `size` equals the number of points. Only code that interpreted numba-kdtree's internal layout is affected. |
 | `leafsize` chose the CUDA block size | `leafsize` has no effect | Nothing; it is still accepted, stored and pickled for compatibility. |
 | Unsorted radius rows came in a fixed order | The order within a row is unspecified | Pass `return_sorted=True` (or `sort=True` on the device call) when the order matters. Rows hold the same points either way, but the unsorted order can change with the batch size. |
+| Integer and other non-float coordinates were converted to float64 | Coordinates must be float32 or float64; anything else raises `TypeError` | Convert data explicitly, e.g. `data.astype(np.float64)`. In `@njit` code, the error is a compile-time `TypingError`. |
+| Queries and `root_bbox` were converted to the tree's dtype | They must already have the tree's dtype | Convert queries to the tree's dtype yourself, so precision is never lost silently. Radii may still be Python numbers or floating arrays. |
 | `numba-kdtree` was a runtime dependency | It is only needed for the tests | Projects that import `numba_kdtree` themselves must list it in their own dependencies. |
 
 ### New

@@ -65,6 +65,18 @@ The first call in a fresh environment compiles CUDA kernels, which takes a
 few seconds. Compiled kernels are cached on disk (in `NUMBA_CACHE_DIR` or
 next to the package), so later processes start in about a second.
 
+## Coordinate types
+
+Coordinates must be float32 or float64. Anything else (integers, booleans,
+complex numbers, float16) raises `TypeError`; nothing is converted silently.
+The tree keeps the dtype of its data everywhere:
+
+- queries and `root_bbox` must have the tree's dtype;
+- returned distances, `data` and `root_bbox` have the tree's dtype;
+- radii may be Python numbers or floating arrays of any precision.
+
+In `@njit` code, a wrong dtype is a compile-time `TypingError`.
+
 ## Exact results
 
 Every query is exact:
@@ -128,7 +140,7 @@ from gputree.sklearn import KDTree as SklearnKDTree
 counts = SklearnKDTree(points, metric="manhattan").query_radius(points[:5], 0.05, count_only=True)
 ```
 
-It converts coordinates to float64 and supports `query` and `query_radius` for Minkowski metrics,
+It keeps the coordinates' dtype and supports `query` and `query_radius` for Minkowski metrics,
 but not kernel density or two-point correlation.
 
 ## Device-resident batches

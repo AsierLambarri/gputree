@@ -91,7 +91,8 @@ class NearestNeighbors(unittest.TestCase):
         np.testing.assert_array_equal(distances, np.inf)
         np.testing.assert_array_equal(counts, 0)
         self.assertEqual(
-            [len(row) for row in tree.query_radius(np.zeros((2, 3)), 1.0)], [0, 0]
+            [len(row) for row in tree.query_radius(np.zeros((2, 3), np.float32), 1.0)],
+            [0, 0],
         )
 
 

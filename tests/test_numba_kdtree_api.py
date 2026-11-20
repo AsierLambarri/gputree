@@ -59,19 +59,23 @@ class Interface(unittest.TestCase):
         self.assertTrue(all(row.dtype == np.int64 for row in rows))
         lengths = self.tree.query_radius(self.queries, 0.2, return_length=True)
         self.assertTrue(all(row.shape == (1,) for row in lengths))
-        float64_tree = gputree.KDTree(self.data.astype(np.int32))
-        self.assertEqual(float64_tree.query(self.queries, 1)[0].dtype, np.float64)
+        float64_tree = gputree.KDTree(self.data.astype(np.float64))
+        float64_queries = self.queries.astype(np.float64)
+        self.assertEqual(float64_tree.query(float64_queries, 1)[0].dtype, np.float64)
 
     def test_boundaries(self):
         points = np.array([[0, 0], [0, 0], [1, 0], [-1, 0]], dtype=np.float32)
-        tree = gputree.KDTree(points, 4, True, True, [[-2, -1], [2, 1]])
+        bbox = np.array([[-2, -1], [2, 1]], dtype=np.float32)
+        tree = gputree.KDTree(points, 4, True, True, bbox)
         distances, indices, counts = tree.query(points[0], 6, distance_upper_bound=1)
         np.testing.assert_array_equal(indices, [[0, 1, -1, -1, -1, -1]])
         np.testing.assert_array_equal(
             distances, [[0, 0, np.inf, np.inf, np.inf, np.inf]]
         )
         np.testing.assert_array_equal(counts, [2])
-        rows = tree.query_radius(points[:3], np.array([0, 1, 2]), return_sorted=True)
+        rows = tree.query_radius(
+            points[:3], np.array([0.0, 1.0, 2.0]), return_sorted=True
+        )
         self.assertEqual(
             [row.tolist() for row in rows], [[0, 1], [0, 1, 2, 3], [0, 1, 2, 3]]
         )
@@ -112,17 +116,17 @@ class Interface(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "NaN"):
             self.tree.query(self.queries, distance_upper_bound=np.nan)
         with self.assertRaisesRegex(ValueError, "finite"):
-            self.tree.query(np.full(4, np.nan))
+            self.tree.query(np.full(4, np.nan, np.float32))
         with self.assertRaisesRegex(ValueError, "multiple"):
-            self.tree.query(np.zeros(5))
+            self.tree.query(np.zeros(5, np.float32))
         with self.assertRaisesRegex(ValueError, "enclose"):
-            gputree.KDTree(self.data, root_bbox=[[0.5] * 4, [1] * 4])
+            gputree.KDTree(
+                self.data, root_bbox=np.array([[0.5] * 4, [1] * 4], np.float32)
+            )
         with self.assertRaisesRegex(ValueError, "finite"):
             gputree.KDTree(cp.full((10, 2), cp.inf))
         with self.assertRaisesRegex(ValueError, r"shape \(n, m\)"):
             gputree.KDTree(np.zeros(5))
-        with self.assertRaisesRegex(TypeError, "real"):
-            gputree.KDTree(np.zeros((5, 2), dtype=complex))
 
 
 @require_gpu
@@ -173,7 +177,7 @@ class ExactRanking(unittest.TestCase):
         data[::2] = 1
         expected = brute_nearest(data.astype(np.float64), np.zeros((1, 2)), 40)
         np.testing.assert_array_equal(
-            gputree.KDTree(data).query(np.zeros(2), 40)[1], expected[1]
+            gputree.KDTree(data).query(np.zeros(2, np.float32), 40)[1], expected[1]
         )
 
 

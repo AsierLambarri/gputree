@@ -154,12 +154,19 @@ class RadiusSearchMixin:
             )
 
     def radius_distances(self, queries, offsets, indices, p):
-        """Return the exact distance of every CSR match to its query, on the host."""
+        """Return the distance of every CSR match to its query, on the host.
+
+        Distances are computed exactly in float64 and returned in the tree's
+        dtype.
+        """
         if (
             isinstance(queries, np.ndarray)
             and radius_route(self.n, len(queries), self.m, p, on_host=True) == "host"
         ):
-            return _heap_search.distances_host(self.data, queries, offsets, indices, p)
+            distances = _heap_search.distances_host(
+                self.data, queries, offsets, indices, p
+            )
+            return distances.astype(self.dtype, copy=False)
         stream = self.use_stream()
         with stream:
             device_offsets, device_indices = cp.asarray(offsets), cp.asarray(indices)
@@ -173,7 +180,8 @@ class RadiusSearchMixin:
                 distances,
                 stream,
             )
-            return cp.asnumpy(distances, stream=stream, blocking=True)
+            distances = cp.asnumpy(distances, stream=stream, blocking=True)
+        return distances.astype(self.dtype, copy=False)
 
 
 def _csr_outputs(n_queries, queries, offsets, indices):
