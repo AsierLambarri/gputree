@@ -21,10 +21,13 @@ under "Breaking changes".
 | Unsorted radius rows came in a fixed order | The order within a row is unspecified | Pass `return_sorted=True` (or `sort=True` on the device call) when the order matters. Rows hold the same points either way, but the unsorted order can change with the batch size. |
 | Integer and other non-float coordinates were converted to float64 | Coordinates must be float32 or float64; anything else raises `TypeError` | Convert data explicitly, e.g. `data.astype(np.float64)`. In `@njit` code, the error is a compile-time `TypingError`. |
 | Queries and `root_bbox` were converted to the tree's dtype | They must already have the tree's dtype | Convert queries to the tree's dtype yourself, so precision is never lost silently. Radii may still be Python numbers or floating arrays. |
+| `gputree.cuda` returned CuPy arrays | `gputree.cuda` returns Numba device arrays instead of CuPy arrays | `cupy.asarray(result)` converts without copying. Any CUDA-array-interface input (CuPy, PyTorch, Numba) is still accepted. |
+| CuPy was a runtime dependency | `cuda-cccl` and `cuda-core` replace CuPy | CuPy is only needed for the tests. The CCCL radix sort compiles once per process (about 2 s) on the first GPU build (more than 1,024 points from the device or 8,192 from the host) or sorted GPU radius query; cold start grew from 4.6 s to 7.2 s and warm start from 1.2 s to 3.2 s. The default stream is the legacy default stream rather than CuPy's current stream. |
 | `numba-kdtree` was a runtime dependency | It is only needed for the tests | Projects that import `numba_kdtree` themselves must list it in their own dependencies. |
 
 ### New
 
+- GPU builds from device input are 1.3-4.3x faster than the previous release: 65,536 × 6D float32 in 1.54 ms (was 2.86 ms), 1,048,576 × 6D in 19.8 ms (26.2 ms), float64 in 28.1 ms (70.9 ms) and `balanced=True` in 25.1 ms (107.0 ms).
 - `gputree.sklearn.KDTree`, with the interface of `sklearn.neighbors.KDTree`.
 - `gputree.set_config`, `gputree.get_config` and `gputree.config_context`, to
   turn the CPU fallback off or force a search route.
@@ -53,3 +56,7 @@ under "Breaking changes".
   13.8× faster than 0.1; see `benchmarks/RESULTS.md`, including the few cases
   that got slower. Compiled kernels are cached on disk, so a new process
   starts in about a second.
+  Compared with the previous release on a quiet RTX 4060, single small GPU
+  calls are 1.2-2x faster, resident queries with 2,048-query batches are up to
+  1.5x faster, and large-batch k-NN is within ±6%. Cold start regressed (4.6 s
+  to 7.2 s, 1.2 s to 3.2 s warm) because of the CCCL radix-sort JIT.

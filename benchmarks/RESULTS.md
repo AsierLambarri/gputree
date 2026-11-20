@@ -1,5 +1,72 @@
 # Benchmark results
 
+## CuPy to CCCL migration (Phases 0-5 and four tuning iterations)
+
+Previous = commit `6f8a7ff` (CuPy); current = this work. RTX 4060, quiet GPU, interleaved runs, median of two
+runs of warmed medians (ms, from `suite.py`). Resident queries use uniform float32 data. Build metrics build from
+device input. `small_*` are single small calls: `host_gpu` is `KDTree.query` with NumPy input forced to the GPU,
+`radius_gpu` is `query_radius` forced to the GPU, `device` is `gputree.cuda.device_query`, `host_auto` is the
+automatic CPU fallback. Ratio is previous / current (above 1 is faster).
+
+| metric | previous (ms) | current (ms) | ratio |
+| --- | ---: | ---: | ---: |
+| build_dev_65536_3_float32 | 2.87 | 1.54 | 1.86× |
+| build_dev_65536_6_float32 | 2.86 | 1.54 | 1.86× |
+| build_dev_1048576_3_float32 | 24.0 | 17.8 | 1.35× |
+| build_dev_1048576_6_float32 | 26.2 | 19.8 | 1.33× |
+| build_dev_1048576_6_float64 | 70.9 | 28.1 | 2.52× |
+| build_dev_4194304_3_float32 | 140.6 | 104.8 | 1.34× |
+| build_balanced_1M_6 | 107.0 | 25.1 | 4.27× |
+| knn_65536_6_2048_k1 | 0.43 | 0.35 | 1.22× |
+| knn_65536_6_2048_k16 | 0.76 | 0.71 | 1.06× |
+| knn_65536_6_2048_k64 | 1.87 | 1.90 | 0.98× |
+| radius_65536_6_2048 | 0.64 | 0.44 | 1.47× |
+| knn_65536_6_16384_k1 | 1.78 | 1.81 | 0.99× |
+| knn_65536_6_16384_k16 | 4.29 | 4.49 | 0.95× |
+| knn_65536_6_16384_k64 | 12.6 | 13.4 | 0.94× |
+| radius_65536_6_16384 | 1.82 | 1.71 | 1.06× |
+| knn_1048576_6_2048_k1 | 0.50 | 0.42 | 1.18× |
+| knn_1048576_6_2048_k16 | 1.00 | 0.96 | 1.04× |
+| knn_1048576_6_2048_k64 | 2.25 | 2.17 | 1.04× |
+| radius_1048576_6_2048 | 1.45 | 1.23 | 1.18× |
+| knn_1048576_6_16384_k1 | 2.33 | 2.23 | 1.04× |
+| knn_1048576_6_16384_k16 | 5.68 | 5.60 | 1.01× |
+| knn_1048576_6_16384_k64 | 15.0 | 14.9 | 1.00× |
+| radius_1048576_6_16384 | 7.29 | 6.59 | 1.11× |
+| knn_65536_3_2048_k1 | 0.25 | 0.17 | 1.49× |
+| knn_65536_3_2048_k16 | 0.37 | 0.29 | 1.25× |
+| knn_65536_3_2048_k64 | 0.81 | 0.76 | 1.06× |
+| radius_65536_3_2048 | 0.43 | 0.30 | 1.43× |
+| knn_65536_3_16384_k1 | 0.63 | 0.57 | 1.11× |
+| knn_65536_3_16384_k16 | 1.50 | 1.49 | 1.01× |
+| knn_65536_3_16384_k64 | 4.76 | 4.99 | 0.95× |
+| radius_65536_3_16384 | 0.66 | 0.48 | 1.36× |
+| small_host_gpu_q1 | 0.26 | 0.16 | 1.65× |
+| small_radius_gpu_q1 | 0.61 | 0.31 | 1.98× |
+| small_host_auto_q1 | 0.03 | 0.03 | 1.00× |
+| small_device_q1 | 0.22 | 0.13 | 1.76× |
+| small_host_gpu_q32 | 0.29 | 0.18 | 1.59× |
+| small_radius_gpu_q32 | 0.58 | 0.44 | 1.34× |
+| small_host_auto_q32 | 0.07 | 0.07 | 1.11× |
+| small_device_q32 | 0.24 | 0.20 | 1.19× |
+| small_host_gpu_q512 | 0.37 | 0.28 | 1.35× |
+| small_radius_gpu_q512 | 0.65 | 0.39 | 1.67× |
+| small_host_auto_q512 | 0.32 | 0.32 | 1.01× |
+| small_device_q512 | 0.31 | 0.24 | 1.32× |
+| host_sorted_lists_8192 | 2.98 | 2.82 | 1.06× |
+
+Cold start (fresh process: import, build 65,536 × 6D from device, k-NN, count, sorted radius): previous 4.62 s
+first run and 1.24 s with a warm Numba cache; current 7.20 s and 3.17 s. The difference is the CCCL radix-sort
+JIT (about 2 s), which is not cached across processes.
+
+- Phase 1: CuPy replaced by Numba device arrays, cuda.core pool and streams, and the CCCL radix sort.
+- Phase 2: per-level bit ranges and reused sort buffers.
+- Phase 4: single-block builds up to 1,024 points.
+- Iteration 1: pooled allocation and direct driver copies.
+- Iteration 2: direct cuda.core kernel launches.
+- Iteration 3: leaf size, fanout and query order sweeps; nothing kept.
+- Iteration 4: spatial query order for leaf radius searches on trees of at least 2^18 points with large batches.
+
 All measurements below come from one RTX 4060 (driver 580.178.04, CUDA 12.9, 8 GiB) with a 24-thread
 CPU, numba 0.65.1, numba-cuda 0.30.4, CuPy 13.6.0 and numba-kdtree 0.6.0.
 Times are warmed wall-clock medians. Every GPU result was checked against SciPy before it was timed.

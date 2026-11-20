@@ -71,9 +71,12 @@ def knn_case(tree, reference, queries, k, repeat):
     distances, indices, _ = gpu.device_query(tree, device_queries, k=k)
     expected_distances, expected_indices = reference.query(queries, k=k)
     expected_distances = expected_distances.reshape(len(queries), k)
-    np.testing.assert_allclose(distances.get(), expected_distances, rtol=1e-5)
+    np.testing.assert_allclose(
+        cp.asnumpy(cp.asarray(distances)), expected_distances, rtol=1e-5
+    )
     valid = np.mean(
-        indices.get() == np.asarray(expected_indices).reshape(len(queries), k)
+        cp.asnumpy(cp.asarray(indices))
+        == np.asarray(expected_indices).reshape(len(queries), k)
     )
     elapsed = median_ms(lambda: gpu.device_query(tree, device_queries, k=k), repeat)
     return elapsed, f"ids={valid:.4f}"
@@ -94,9 +97,9 @@ def count_case(tree, reference, queries, radius, repeat):
 
 def list_case(tree, reference, queries, radius, repeat):
     device_queries = cp.asarray(queries)
-    offsets = gpu.device_query_radius(tree, device_queries, radius)[0].get()
+    offsets = gpu.device_query_radius(tree, device_queries, radius)[0]
     expected = reference.query_ball_point(queries, radius, return_length=True)
-    np.testing.assert_array_equal(np.diff(offsets), expected)
+    np.testing.assert_array_equal(np.diff(cp.asnumpy(cp.asarray(offsets))), expected)
     elapsed = median_ms(
         lambda: gpu.device_query_radius(tree, device_queries, radius), repeat
     )

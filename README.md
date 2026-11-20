@@ -27,6 +27,8 @@ for your own kernels.
 ## Install
 
 You need an NVIDIA GPU with a CUDA 12 driver, and Python 3.12 or later.
+gputree depends on NumPy, Numba, `numba-cuda`, `cuda-cccl` and `cuda-core`;
+it does not need CuPy, which is only used by the tests and benchmarks.
 
 ```sh
 python -m pip install .
@@ -45,25 +47,35 @@ The tests need a physical CUDA device.
 
 ## When is it fast?
 
-These are warmed medians from an RTX 4060 against numba-kdtree with 24 CPU
-threads, on uniform float32 data. The full tables are in
-[benchmarks/RESULTS.md](benchmarks/RESULTS.md).
+These are warmed medians from an RTX 4060 on uniform float32 data, measured
+with `benchmarks/bench.py`. Comparisons with numba-kdtree running on 24 CPU
+threads are in [benchmarks/RESULTS.md](benchmarks/RESULTS.md).
 
-| Workload | gputree | numba-kdtree |
-| --- | ---: | ---: |
-| 65,536 × 6D, 8,192 queries, k = 16, resident | 2.6 ms | 6.5 ms |
-| 65,536 × 6D, 8,192 queries, dense radius count | 12.0 ms | 263 ms |
-| 65,536 × 6D, 8,192 queries, dense radius lists | 22.1 ms | 294 ms |
-| 1,048,576 × 6D, 8,192 queries, k = 16, resident | 3.4 ms | 15.1 ms |
+| Workload (resident, float32) | gputree |
+| --- | ---: |
+| 65,536 × 6D, 2,048 queries, k = 16 | 0.71 ms |
+| 65,536 × 6D, 2,048 queries, radius | 0.44 ms |
+| 65,536 × 6D, 16,384 queries, k = 16 | 4.49 ms |
+| 1,048,576 × 6D, 2,048 queries, k = 16 | 0.96 ms |
+| 1,048,576 × 6D, 16,384 queries, k = 16 | 5.60 ms |
+| 1,048,576 × 6D, 16,384 queries, radius | 6.59 ms |
+
+Building from device input takes 1.54 ms for 65,536 × 6D float32 points
+(2.86 ms before 0.2), 19.8 ms for 1,048,576 × 6D (26.2 ms), 28.1 ms for the same
+points in float64 (70.9 ms) and 25.1 ms with  (107.0 ms).
 
 Large batches run on the GPU. Small problems whose input and output live on
 the host run the same exact algorithm on the CPU, because a GPU round trip
-alone costs about 0.3 ms (see "Search routes" below). The CPU path brings
-the smallest workloads close to numba-kdtree rather than ahead of it.
+alone costs about 0.15 ms (see "Search routes" below).
 
 The first call in a fresh environment compiles CUDA kernels, which takes a
 few seconds. Compiled kernels are cached on disk (in `NUMBA_CACHE_DIR` or
-next to the package), so later processes start in about a second.
+next to the package). The CCCL radix sort that the GPU build and sorted radius
+queries use is compiled once per process, about 2 s, on the first GPU build
+(more than 1,024 points from the device or 8,192 from the host) or the first
+sorted GPU radius query. In our measurement, importing and running a first
+build and queries took 4.6 s cold and 1.2 s warm before 0.2, and 7.2 s cold
+and 3.2 s warm now.
 
 ## Coordinate types
 
@@ -146,10 +158,10 @@ but not kernel density or two-point correlation.
 ## Device-resident batches
 
 ```python
-import cupy as cp
+from numba import cuda
 from gputree import cuda as gpu
 
-device_points = cp.asarray(points)
+device_points = cuda.to_device(points)
 tree = KDTree(device_points)
 
 distances, indices, counts = gpu.device_query(tree, device_points[:1000], k=4)
@@ -157,8 +169,11 @@ offsets, matches = gpu.device_query_radius(tree, device_points[:1000], 0.01, sor
 first_row = matches[offsets[0]:offsets[1]]
 ```
 
-Inputs and outputs can be any objects that implement the CUDA Array
-Interface. Device coordinates are not checked for NaN, to avoid a
+Inputs can be any objects that implement the CUDA Array Interface (Numba,
+CuPy, PyTorch, ...). Results are Numba device arrays; `cupy.asarray(result)`
+converts one without copying. Without a `stream`, work runs on the legacy default
+stream. Sorting radius results and the first GPU build compile a CCCL radix sort,
+which takes about two seconds once per process. Device coordinates are not checked for NaN, to avoid a
 synchronization. Pass `out=(distances, indices, counts)` to reuse buffers.
 Radius results are CSR arrays: int64 `offsets` with one entry per query plus a
 terminal entry holding the total, and the matching `indices`. If you supply an

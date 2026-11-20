@@ -25,7 +25,7 @@ route returns bit-identical results.
 | `_leaf_index.py`, `_leaf_search.py` | The leaf index and its warp-per-query kernels. |
 | `_warp.py` | Warp reductions and sorted register runs. |
 | `_numba_support.py`, `_cuda_support.py` | Numba typing for `@njit` callers and the kernel-argument extension. |
-| `_jit.py`, `_cuda_utils.py` | Helpers for dual-target compilation, streams and launches. |
+| `_jit.py`, `_device.py` | Dual-target compilation helpers; `cuda.core` streams, the memory pool, device arrays, CCCL sorts and scans. |
 | `_adapter.py`, `_tree.py` | Shared base class and the import path used by version 1 pickles. |
 
 Code that should run on both the CPU and the GPU is written once as a plain
@@ -54,7 +54,7 @@ Construction (`_build.py`):
   subtree becomes its node, and the others are retagged with a child. Once a
   subtree fits in 512 threads, one launch finishes all subtrees in shared
   memory with a bitonic sort.
-- **Small trees.** Trees of up to 512 points are built by one block.
+- **Small trees.** Trees of up to 1024 points are built by one block.
 - **CPU build.** Small host inputs (up to `HOST_BUILD_LIMIT = 8192` points)
   are built on the CPU instead. A quickselect on `(coordinate, index)` picks
   the same pivots in O(n log n) time, giving the same heap as a GPU build with
@@ -151,6 +151,11 @@ binary levels at a time:
    levels are not reloaded, because measurement showed that reloading costs
    more than it prunes.
 
+Radius batches of at least 8192 queries (32768 below five dimensions) on trees of
+2^18 points or more are processed in home-leaf order through an index
+indirection in the kernels, which keeps neighboring warps on the same boxes
+while counts and CSR rows stay in the caller's query order.
+
 The k-NN search proceeds as follows:
 
 - **Seed.** The search first scans a contiguous range around the query's home
@@ -174,9 +179,16 @@ rows use an insertion sort.
   has already completed. Each derived structure is built once, under a lock,
   on the first consumer's stream, with its own event. The construction stream
   is never used again, so it may be destroyed.
+- **Memory and streams.** Device arrays are Numba views of buffers from the
+  `cuda.core` stream-ordered memory pool (see `gputree._device`). Streams are
+  `cuda.core` streams internally; callers may pass Numba, CuPy, PyTorch or
+  `cuda.core` streams, objects with `__cuda_stream__`, or raw handles. The
+  default is the legacy default stream. Radix sorts use CCCL (`cuda.compute`)
+  with `uint64` keys and `int64` values so they compile once per process;
+  prefix sums are a small Numba block-scan kernel.
 - **Lifetimes.** `retain` keeps inputs, outputs and scratch buffers alive until
   the work recorded on their stream completes.
-- **Devices.** The engine checks that both CuPy and Numba target the tree's
+- **Devices.** The engine checks that both `cuda.core` and Numba target the tree's
   device.
 - **Pickling.** Version 1 pickle state is `(1, (leafsize, compact, balanced),
   (points, ids, axes, bbox))` with host arrays. Restoring keeps the arrays on
@@ -196,7 +208,7 @@ Compiled `query` and `query_radius` run the CPU search natively, without the
 GIL, when the routing rule allows. Otherwise they call the Python method in
 object mode, which uses exactly the same routes. Construction and the
 `data`, `idx`, `root_bbox` and `leafsize` attributes always use object mode,
-because the tree owns CuPy arrays, which are Python objects.
+because the tree owns Numba device arrays, which are Python objects.
 
 ## Extending gputree
 
