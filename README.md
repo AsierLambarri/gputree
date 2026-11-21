@@ -27,8 +27,8 @@ for your own kernels.
 ## Install
 
 You need an NVIDIA GPU with a CUDA 12 driver, and Python 3.12 or later.
-gputree depends on NumPy, Numba, `numba-cuda`, `cuda-cccl` and `cuda-core`;
-it does not need CuPy, which is only used by the tests and benchmarks.
+gputree depends on NumPy, Numba, `numba-cuda` and `cuda-core`; it does not
+need CuPy, which is only used by the tests and benchmarks.
 
 ```sh
 python -m pip install .
@@ -60,22 +60,18 @@ threads are in [benchmarks/RESULTS.md](benchmarks/RESULTS.md).
 | 1,048,576 × 6D, 16,384 queries, k = 16 | 5.60 ms |
 | 1,048,576 × 6D, 16,384 queries, radius | 6.59 ms |
 
-Building from device input takes 1.54 ms for 65,536 × 6D float32 points
-(2.86 ms before 0.2), 19.8 ms for 1,048,576 × 6D (26.2 ms), 28.1 ms for the same
-points in float64 (70.9 ms) and 25.1 ms with  (107.0 ms).
+Trees are built on the GPU without a global sort. Small trees from host data
+are built on the CPU instead.
 
 Large batches run on the GPU. Small problems whose input and output live on
 the host run the same exact algorithm on the CPU, because a GPU round trip
 alone costs about 0.15 ms (see "Search routes" below).
 
 The first call in a fresh environment compiles CUDA kernels, which takes a
-few seconds. Compiled kernels are cached on disk (in `NUMBA_CACHE_DIR` or
-next to the package). The CCCL radix sort that the GPU build and sorted radius
-queries use is compiled once per process, about 2 s, on the first GPU build
-(more than 1,024 points from the device or 8,192 from the host) or the first
-sorted GPU radius query. In our measurement, importing and running a first
-build and queries took 4.6 s cold and 1.2 s warm before 0.2, and 7.2 s cold
-and 3.2 s warm now.
+few seconds. Every kernel, including those of the GPU build and of sorted
+radius queries, is compiled by Numba and cached on disk (in
+`NUMBA_CACHE_DIR` or next to the package), so later processes start
+quickly.
 
 ## Coordinate types
 
@@ -96,8 +92,9 @@ Every query is exact:
 - Distances are evaluated in float64 with fused multiply-adds on both the CPU
   and the GPU, so every route returns bit-identical results.
 - Equal distances are ordered by original index.
-- Cheaper float32 screens only skip points and subtrees that are provably out
-  of range.
+- Cheaper screens in the coordinates' precision only skip points and
+  subtrees that are provably out of range, or accept points that are
+  provably within a radius.
 
 numba-kdtree evaluates float32 trees in float32. The two libraries can
 therefore disagree about points within rounding error of a radius or of a
@@ -134,14 +131,14 @@ Larger ones call back into Python in object mode and run on the GPU.
 
 Differences from numba-kdtree:
 
-- `leafsize` is accepted but does not change the GPU layout, which always uses
-  leaves of 32 to 63 points.
-- `compact` orders the split axes by extent, and `balanced` breaks equal
-  coordinates by index during construction. In numba-kdtree they shrink cells
-  and switch from midpoint to median splits. gputree's search boxes are always
-  tight and its splits are always medians.
-- `idx` is the original index of every heap node, and `size` equals the
-  number of points.
+- `leafsize` is accepted but does not change the layout, which always uses
+  leaves of 32 to 63 points split into buckets of 4 to 7.
+- `compact` and `balanced` are accepted but change nothing. In numba-kdtree
+  they shrink cells and switch from midpoint to median splits. gputree's
+  boxes are always tight, every node splits its widest axis at the median,
+  and equal coordinates are always broken by original index.
+- `idx` is the original index of every stored point, in the tree's bucket
+  order, and `size` is the number of points.
 - `eps` is validated but the search stays exact.
 
 ## The scikit-learn interface
@@ -172,8 +169,7 @@ first_row = matches[offsets[0]:offsets[1]]
 Inputs can be any objects that implement the CUDA Array Interface (Numba,
 CuPy, PyTorch, ...). Results are Numba device arrays; `cupy.asarray(result)`
 converts one without copying. Without a `stream`, work runs on the legacy default
-stream. Sorting radius results and the first GPU build compile a CCCL radix sort,
-which takes about two seconds once per process. Device coordinates are not checked for NaN, to avoid a
+stream. Device coordinates are not checked for NaN, to avoid a
 synchronization. Pass `out=(distances, indices, counts)` to reuse buffers.
 Radius results are CSR arrays: int64 `offsets` with one entry per query plus a
 terminal entry holding the total, and the matching `indices`. If you supply an
@@ -181,7 +177,7 @@ terminal entry holding the total, and the matching `indices`. If you supply an
 valid and `offsets[-1] > len(indices)` signals the overflow.
 
 `gpu.explain(tree, "nearest", n_queries, k=...)` reports which search route a
-call would use.
+call would use: `"host"`, `"warp"` or `"thread"`.
 
 ## Inside CUDA kernels
 
@@ -210,19 +206,55 @@ Device functions:
 - `nearest_k(view, point, distances, indices, distance_upper_bound=inf, p=2.0)`
   fills caller-provided arrays and returns the count.
 - `radius_count(view, point, r, p=2.0)` counts the points within `r`.
-- `radius_next(view, point, r, node, previous, depth, p=2.0)` enumerates
-  matches one at a time. Start with state `(0, -1, 0)` and stop at index `-1`.
+- `radius_next(view, point, r, node=0, previous=-1, row=0, p=2.0)` enumerates
+  matches one at a time and returns `(index, node, previous, row)`. Start
+  with state `(0, -1, 0)` and stop at index `-1`.
 
 The same functions also compile inside `@njit` code on host arrays.
 
-`gpu.build_block(points, heap, indices, axes)` builds a tree of up to 1,024
-points with all threads of one block, using shared memory, and returns a
-`DeviceView`. `gpu.build_block_into(..., scratch_tags, scratch_ids)` builds a
-tree of any size in caller-provided global scratch memory. Its cost grows as
-O(n log³ n) per block, so `KDTree` is faster for large trees.
-
 Without the launch extension, pass `gpu.device_view(tree, stream)`. Keep the
-tree alive until kernels that use it finish.
+tree alive until kernels that use it finish. A `DeviceView` is a named tuple
+of the tree's arrays: `points, indices, lower, upper, split_axes,
+split_values`.
+
+`gpu.build_block(points, view)` builds a tree of up to 1,024 points with all
+threads of one block, using shared memory. It fills a `DeviceView` of arrays
+you allocate, sized with `gpu.leaf_count(n)` and `gpu.bucket_count(n)`, and
+returns it. The block needs a multiple of 32 threads, and `view.points` must
+not overlap `points`.
+
+```python
+import numpy as np
+from numba import cuda
+from gputree import cuda as gpu
+
+n, m = 1000, 3
+leaves, buckets = gpu.leaf_count(n), gpu.bucket_count(n)
+view = gpu.DeviceView(
+    points=cuda.device_array((n, m), np.float32),
+    indices=cuda.device_array(n, np.int64),
+    lower=cuda.device_array((m, 2 * leaves), np.float32),
+    upper=cuda.device_array((m, 2 * leaves), np.float32),
+    split_axes=cuda.device_array(buckets, np.int32),
+    split_values=cuda.device_array(buckets, np.float32),
+)
+
+@cuda.jit
+def build_and_search(source, view, found):
+    tree = gpu.build_block(source, view)
+    for row in range(cuda.threadIdx.x, source.shape[0], cuda.blockDim.x):
+        _, found[row] = gpu.nearest(tree, source[row])
+
+source = cuda.to_device(np.random.default_rng(1).random((n, m), dtype=np.float32))
+found = cuda.device_array(n, np.int64)
+build_and_search[1, 256](source, view, found)
+```
+
+`gpu.build_block_into(points, view, positions, work, state)` builds a tree of
+any size in caller-provided global scratch memory: int32 `positions` of
+shape `(2, n)`, int32 `work` of length `n` and int64 `state` of length
+`n // 4 + 16`. One block does all the work, so `KDTree` is faster for large
+trees.
 
 ## Configuration
 
@@ -230,16 +262,20 @@ tree alive until kernels that use it finish.
 import gputree
 
 gputree.set_config(host_fallback=False)       # always use the GPU
-with gputree.config_context(route="heap"):    # force one route, for testing
+with gputree.config_context(route="thread"):  # force one route, for testing
     ...
 ```
 
-Search routes:
+Search routes (`"auto"`, the default, picks one per call):
 
-- `host` runs small host-to-host problems on the CPU.
-- `leaf` runs the warp-per-query search over 32-point leaves. It serves the
-  Euclidean norm with `k <= 64`.
-- `heap` runs the thread-per-query heap traversal and serves everything else.
+- `host` runs small host-to-host problems on the CPU, with the per-thread
+  search compiled by `numba.njit`.
+- `warp` runs one warp per query and serves the Euclidean norm with
+  `k <= 64`. Dense radius batches in at most four dimensions, such as every
+  point of the tree, are answered 32 queries per warp.
+- `thread` runs one GPU thread per query and serves everything else.
+
+Every route walks the same tree and returns the same results.
 
 ## Benchmarks
 

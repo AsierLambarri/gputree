@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.3.0
+
+One tree instead of two. The left-balanced heap (one point per node) and the
+leaf index derived from it are replaced by a single box tree: every node
+splits its widest axis at the median, keeps a tight box down to leaves of 32
+to 63 points, and split planes continue below each leaf to buckets of 4 to 7
+points. It is built on the GPU without a global or per-level sort, so the
+CCCL radix sort and its compile time are gone. Results stay exact, and
+version 1 pickles still load (the tree is rebuilt from their points).
+
+### Breaking changes
+
+| 0.2 | 0.3 | What to do |
+| --- | --- | --- |
+| Routes `"host"`, `"leaf"`, `"heap"` | Routes `"host"`, `"warp"`, `"thread"` | Rename forced routes in `set_config(route=...)` and `config_context(route=...)`; `gputree.cuda.explain` returns the new names. All routes walk the same tree. |
+| `gputree.cuda.DeviceView(points, indices, axes)` | `DeviceView(points, indices, lower, upper, split_axes, split_values)` | Kernels that only pass a view from `device_view` or `tree_argument` need no change. Code that builds views itself sizes the arrays with the new `gputree.cuda.leaf_count(n)` (boxes need `2 * leaf_count(n)` columns) and `gputree.cuda.bucket_count(n)` (split arrays). |
+| `build_block(points, heap, indices, axes)` | `build_block(points, view)` | Allocate a `DeviceView` for `n` points and pass it; the function returns it ready for the search functions. The block must have a multiple of 32 threads. |
+| `build_block_into(points, heap, indices, axes, tags, ids)` | `build_block_into(points, view, positions, work, state)` | Scratch: `positions` (int32, shape `(2, >= n)`), `work` (int32, `>= n`), `state` (int64, `>= n // 4 + 16`). |
+| `radius_next(view, point, r, node, previous, depth, p)` | `radius_next(view, point, r, node, previous, row, p)` | Nothing for loops that pass the state back unchanged: the start state is still `(0, -1, 0)`. The third value is now a row, not a depth. |
+| `compact` chose the axis order and `balanced` the tie order | Both are accepted and change nothing | Every node splits its widest axis, and equal coordinates are always broken by original index. |
+| `KDTree.idx` listed the heap order | It lists the stored order (by bucket, then index) | Only code that interpreted the internal layout is affected. `size` is still the number of points. |
+| Version 1 pickles | Version 2 pickles | Old pickles still load; new ones do not load in 0.2. |
+| `cuda-cccl` was a runtime dependency | Removed | Nothing; every kernel is now compiled by Numba and cached on disk. |
+
+### Changed
+
+- **Construction.** Each level finds every node's median with a few rounds
+  of 8-bit digit histograms over integer keys and splits stably with one
+  scan; subtrees of up to 4,096 points are finished by one thread block, and
+  one warp splits each leaf into buckets. The CPU builder for small host
+  inputs produces bit-identical arrays.
+- **Searches.** k-NN ranking compares distances through their integer bit
+  patterns, which order the same way but avoid slow float64 instructions.
+  Dense radius batches in up to four dimensions (such as every point of the
+  tree) are answered 32 queries per warp. Single-thread walks prune with
+  boxes down to the leaves and with planes below, and screen every norm in
+  the coordinate precision before the exact float64 distance.
+- **Sorting radius rows** uses small Numba kernels (one warp or one block per
+  row) instead of a global radix sort.
+
 ## 0.2.0
 
 A rewrite of the implementation. Results stay exact, and version 1 pickles
