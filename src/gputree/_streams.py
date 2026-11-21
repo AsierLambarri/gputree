@@ -1,7 +1,7 @@
 """Stream ordering and buffer lifetimes of a tree engine.
 
 :class:`StreamOrderingMixin` is mixed into :class:`gputree._engine.Engine`.
-It relies on the engine's ``_device``, ``_lock``, ``_ready``, ``_pending``,
+It relies on the engine's ``box_tree``, ``_lock``, ``_ready``, ``_pending``,
 ``_derived_cache`` and ``device_id`` members.
 """
 
@@ -18,7 +18,7 @@ class StreamOrderingMixin:
         current CUDA device is the tree's and forgets buffers whose work has
         completed.
         """
-        self._device()
+        self.box_tree()
         check_device(self.device_id)
         stream = as_stream(stream)
         wait_for(stream, self._ready)

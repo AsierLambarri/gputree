@@ -2,7 +2,7 @@
 
 from contextlib import contextmanager
 
-ROUTES = ("auto", "host", "leaf", "heap")
+ROUTES = ("auto", "host", "warp", "thread")
 
 _config = {"host_fallback": True, "route": "auto"}
 
@@ -27,14 +27,15 @@ def set_config(host_fallback=None, route=None):
         Answer small queries that start and end on the host with the CPU
         implementation of the same exact search. Enabled by default, because
         a GPU round trip costs more than the whole search on small trees.
-    route : {"auto", "host", "leaf", "heap"}, optional
-        Search strategy. ``"auto"`` (the default) picks one per call. The
-        others force a strategy for testing and benchmarking:
+    route : {"auto", "host", "warp", "thread"}, optional
+        Where a search runs. Every route walks the same tree and returns the
+        same results. ``"auto"`` (the default) picks one per call. The
+        others force one for testing and benchmarking:
 
-        - ``"host"``: CPU traversal of the heap, for host input and output;
-        - ``"leaf"``: warp-per-query search of the GPU leaf index, for the
-          Euclidean norm and ``k <= 64``;
-        - ``"heap"``: thread-per-query traversal of the GPU heap.
+        - ``"host"``: one CPU thread per query, for host input and output;
+        - ``"warp"``: one GPU warp per query, for the Euclidean norm and
+          ``k <= 64``;
+        - ``"thread"``: one GPU thread per query.
 
         A forced route that cannot serve a call raises ``ValueError``.
     """
@@ -53,7 +54,7 @@ def config_context(**options):
     Examples
     --------
     >>> import gputree
-    >>> with gputree.config_context(route="heap"):
+    >>> with gputree.config_context(route="thread"):
     ...     pass
     """
     previous = get_config()

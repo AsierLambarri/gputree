@@ -25,6 +25,7 @@ from llvmlite import ir
 from numba import float32, float64, types
 from numba.core.extending import intrinsic, overload
 from numba.cuda import libdevice
+from numba.cuda.libdevice import double_as_longlong
 
 from ._jit import jitable
 
@@ -62,6 +63,39 @@ def _fused_multiply_add_cpu(a, b, c):
 def _fused_multiply_add_cuda(a, b, c):
     """Fused multiply-add on the GPU."""
     return lambda a, b, c: libdevice.fma(float64(a), float64(b), float64(c))
+
+
+def order_key(distance):
+    """Return an int64 that orders like the nonnegative float64 ``distance``.
+
+    Comparing these keys uses integer instructions, which run at full rate on
+    GPUs whose float64 units are slow, and gives exactly the same order.
+    """
+    return distance
+
+
+@intrinsic
+def _bits(typing_context, value):
+    """Reinterpret a float64 as an int64."""
+    signature = types.int64(types.float64)
+
+    def codegen(context, builder, signature, arguments):
+        """Emit the bit cast."""
+        return builder.bitcast(arguments[0], ir.IntType(64))
+
+    return signature, codegen
+
+
+@overload(order_key, target="cpu")
+def _order_key_cpu(distance):
+    """Bit cast on the CPU."""
+    return lambda distance: _bits(float64(distance))
+
+
+@overload(order_key, target="cuda")
+def _order_key_cuda(distance):
+    """Bit cast on the GPU."""
+    return lambda distance: double_as_longlong(float64(distance))
 
 
 def _single_precision(points, point):
@@ -188,6 +222,42 @@ def plane_threshold(points, point, limit):
         points, point
     )
     return narrow(points, point, bound)
+
+
+@jitable
+def screened_norm(points, row, point, p):
+    """Return a screened lower bound of the ``p`` distance, for ``p != 2``.
+
+    The sum of absolute differences for ``p = 1``, their maximum otherwise
+    (no Minkowski distance is smaller than the largest difference).
+    """
+    total = narrow(points, point, 0.0)
+    for axis in range(points.shape[1]):
+        delta = abs(screened_offset(points, row, point, axis))
+        if p == 1.0:
+            total += delta
+        else:
+            total = max(total, delta)
+    return total
+
+
+@jitable
+def norm_thresholds(points, point, limit, p):
+    """Return the outer and inner thresholds of :func:`screened_norm` for ``limit``.
+
+    A point whose screened norm exceeds the outer threshold is farther than
+    ``limit``; one below the inner threshold is within it. The inner one only
+    exists for ``p = 1`` and ``p = inf`` (for which it is ``-1`` otherwise).
+    """
+    dimensions = points.shape[1]
+    unit = roundoff(points, point)
+    tiny = smallest_subnormal(points, point)
+    terms = dimensions + 2 if p == 1.0 else 2
+    outer = float64(limit) * (1.0 + 2.0 * terms * unit) + terms * tiny
+    inner = float64(limit) * (1.0 - 2.0 * terms * unit) - terms * tiny
+    if p != 1.0 and p != math.inf:
+        inner = -1.0
+    return narrow(points, point, outer), narrow(points, point, inner)
 
 
 @jitable

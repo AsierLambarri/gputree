@@ -3,14 +3,16 @@
 Every route returns identical results, so the choice only affects speed:
 
 ``host``
-    CPU traversal of the heap (:mod:`gputree._heap_search`). Used for small
+    One CPU thread per query (:mod:`gputree._thread_search`). Used for small
     problems whose input and output live on the host, where a GPU round trip
     would cost more than the search.
-``leaf``
-    Warp-per-query search of the leaf index (:mod:`gputree._leaf_search`).
-    Used for the Euclidean norm with ``k <= 64``.
-``heap``
-    Thread-per-query traversal of the GPU heap. Used for everything else.
+``warp``
+    One GPU warp per query (:mod:`gputree._leaf_search`). Used for the
+    Euclidean norm with ``k <= 64``.
+``thread``
+    One GPU thread per query. Used for everything else.
+
+All routes walk the same box tree.
 """
 
 import math
@@ -66,11 +68,11 @@ def nearest_route(n_points, n_queries, dimensions, k, p, *, on_host):
         Whether the queries and results live on the host.
     """
     config = get_config()
-    supported = ["heap"]
+    supported = ["thread"]
     if _host_allowed(p, on_host):
         supported.append("host")
     if p == 2.0 and k <= MAX_K and n_points:
-        supported.append("leaf")
+        supported.append("warp")
     if config["route"] != "auto":
         return _forced(config["route"], supported)
     if (
@@ -79,17 +81,17 @@ def nearest_route(n_points, n_queries, dimensions, k, p, *, on_host):
         and prefers_host(n_points, n_queries, dimensions)
     ):
         return "host"
-    return "leaf" if "leaf" in supported else "heap"
+    return "warp" if "warp" in supported else "thread"
 
 
 def radius_route(n_points, n_queries, dimensions, p, *, on_host):
     """Return the route for a radius query, see :func:`nearest_route`."""
     config = get_config()
-    supported = ["heap"]
+    supported = ["thread"]
     if _host_allowed(p, on_host):
         supported.append("host")
     if p == 2.0 and n_points:
-        supported.append("leaf")
+        supported.append("warp")
     if config["route"] != "auto":
         return _forced(config["route"], supported)
     if (
@@ -98,4 +100,4 @@ def radius_route(n_points, n_queries, dimensions, p, *, on_host):
         and prefers_host(n_points, n_queries, dimensions)
     ):
         return "host"
-    return "leaf" if "leaf" in supported else "heap"
+    return "warp" if "warp" in supported else "thread"

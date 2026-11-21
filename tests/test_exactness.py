@@ -20,7 +20,7 @@ SIZES = (1, 5, 63, 64, 65, 1000, 4097)
 
 def _serves(route, p, k):
     """Whether a forced route accepts the query (see gputree.set_config)."""
-    if route == "leaf":
+    if route == "warp":
         return p == 2.0 and k <= 64
     if route == "host":
         # pow() may differ in the last bit between the CPU and the GPU.
@@ -158,7 +158,7 @@ class RadiusSearches(unittest.TestCase):
             data.astype(np.float64), queries.astype(np.float64), 0.3
         )
         tree = gputree.KDTree(data)
-        for route in ("leaf", "heap"):
+        for route in ("warp", "thread"):
             with self.subTest(route=route), gputree.config_context(route=route):
                 offsets, indices = gpu.device_query_radius(
                     tree, cp.asarray(queries), 0.3, sort=True

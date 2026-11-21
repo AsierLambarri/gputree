@@ -1,10 +1,11 @@
-"""Batched heap searches: one CUDA thread or one CPU iteration per query.
+"""Batched searches with one CUDA thread or one CPU iteration per query.
 
-These kernels serve every request the leaf index does not: Minkowski norms
+These kernels serve every request the warp kernels do not: Minkowski norms
 other than the Euclidean one and more than :data:`~gputree._leaf_search.MAX_K`
 neighbors. The CPU versions are the host fallback for small problems. Both
 call the same traversal functions in :mod:`gputree._traversal`, so they
-return identical results.
+return identical results. ``arrays`` are the six arrays of a
+:class:`~gputree._box_tree.DeviceView`, in its field order.
 """
 
 import numpy as np
@@ -12,9 +13,10 @@ from numba import cuda, njit, prange, types
 from numba.typed import List
 
 from ._arithmetic import distance
+from ._box_tree import DeviceView
 from ._device import as_numba, launch_kernel
 from ._jit import jitable
-from ._traversal import DeviceView, nearest, nearest_k, radius_count, radius_next
+from ._traversal import nearest, nearest_k, radius_count, radius_next
 
 
 @jitable
@@ -29,10 +31,10 @@ def _nearest_row(view, point, bound, p, distances, indices):
 @jitable
 def _fill_row(view, point, radius, p, start, stop, output):
     """Write the radius matches of one query to ``output[start:stop]``."""
-    node, previous, depth = 0, -1, 0
+    node, previous, row = 0, -1, 0
     for slot in range(start, stop):
-        output[slot], node, previous, depth = radius_next(
-            view, point, radius, node, previous, depth, p
+        output[slot], node, previous, row = radius_next(
+            view, point, radius, node, previous, row, p
         )
 
 
@@ -44,33 +46,63 @@ def _row_distances(points, point, start, stop, indices, p, distances):
 
 
 @cuda.jit(cache=True)
-def _nearest_kernel(points, ids, axes, queries, bound, p, distances, indices, counts):
+def _nearest_kernel(
+    points,
+    ids,
+    lower,
+    upper,
+    split_axes,
+    split_values,
+    queries,
+    bound,
+    p,
+    distances,
+    indices,
+    counts,
+):
     """Thread-per-query k-NN kernel."""
     query = cuda.grid(1)
     if query < queries.shape[0]:
-        view = DeviceView(points, ids, axes)
+        view = DeviceView(points, ids, lower, upper, split_axes, split_values)
         counts[query] = _nearest_row(
             view, queries[query], bound, p, distances[query], indices[query]
         )
 
 
 @cuda.jit(cache=True)
-def _count_kernel(points, ids, axes, queries, radii, p, counts):
+def _count_kernel(
+    points, ids, lower, upper, split_axes, split_values, queries, radii, p, counts
+):
     """Thread-per-query radius-count kernel."""
     query = cuda.grid(1)
     if query < queries.shape[0]:
         counts[query] = radius_count(
-            DeviceView(points, ids, axes), queries[query], radii[query], p
+            DeviceView(points, ids, lower, upper, split_axes, split_values),
+            queries[query],
+            radii[query],
+            p,
         )
 
 
 @cuda.jit(cache=True)
-def _fill_kernel(points, ids, axes, queries, radii, p, offsets, output):
+def _fill_kernel(
+    points,
+    ids,
+    lower,
+    upper,
+    split_axes,
+    split_values,
+    queries,
+    radii,
+    p,
+    offsets,
+    output,
+):
     """Thread-per-query radius-list kernel."""
     query = cuda.grid(1)
     if query < queries.shape[0] and offsets[queries.shape[0]] <= output.shape[0]:
         _fill_row(
-            DeviceView(points, ids, axes),
+            DeviceView(points, ids, lower, upper, split_axes, split_values),
             queries[query],
             radii[query],
             p,
@@ -165,12 +197,14 @@ def distances_device(points, queries, offsets, indices, p, distances, stream):
 
 
 @njit(parallel=True, cache=True)
-def nearest_host(points, ids, axes, queries, k, bound, p):
+def nearest_host(
+    points, ids, lower, upper, split_axes, split_values, queries, k, bound, p
+):
     """Run k-NN on the CPU and return ``(distances, indices, counts)``.
 
     Distances are float64; callers convert them after ranking.
     """
-    view = DeviceView(points, ids, axes)
+    view = DeviceView(points, ids, lower, upper, split_axes, split_values)
     distances = np.empty((queries.shape[0], k), dtype=np.float64)
     indices = np.empty((queries.shape[0], k), dtype=np.int64)
     counts = np.empty(queries.shape[0], dtype=np.int64)
@@ -182,9 +216,9 @@ def nearest_host(points, ids, axes, queries, k, bound, p):
 
 
 @njit(parallel=True, cache=True)
-def count_host(points, ids, axes, queries, radii, p):
+def count_host(points, ids, lower, upper, split_axes, split_values, queries, radii, p):
     """Count radius matches on the CPU."""
-    view = DeviceView(points, ids, axes)
+    view = DeviceView(points, ids, lower, upper, split_axes, split_values)
     counts = np.empty(queries.shape[0], dtype=np.int64)
     for query in prange(queries.shape[0]):
         counts[query] = radius_count(view, queries[query], radii[query], p)
@@ -192,9 +226,11 @@ def count_host(points, ids, axes, queries, radii, p):
 
 
 @njit(parallel=True, cache=True)
-def fill_host(points, ids, axes, queries, radii, p, offsets):
+def fill_host(
+    points, ids, lower, upper, split_axes, split_values, queries, radii, p, offsets
+):
     """List radius matches on the CPU into one flat array indexed by ``offsets``."""
-    view = DeviceView(points, ids, axes)
+    view = DeviceView(points, ids, lower, upper, split_axes, split_values)
     output = np.empty(offsets[-1], dtype=np.int64)
     for query in prange(queries.shape[0]):
         _fill_row(
@@ -231,10 +267,10 @@ def _row_matches(view, point, radius, p):
     """Collect the radius matches of one query in a single traversal."""
     matches = np.empty(16, dtype=np.int64)
     count = 0
-    node, previous, depth = 0, -1, 0
+    node, previous, row = 0, -1, 0
     while True:
-        index, node, previous, depth = radius_next(
-            view, point, radius, node, previous, depth, p
+        index, node, previous, row = radius_next(
+            view, point, radius, node, previous, row, p
         )
         if index < 0:
             return matches[:count].copy()
@@ -247,9 +283,11 @@ def _row_matches(view, point, radius, p):
 
 
 @njit(parallel=True, cache=True)
-def radius_rows_host(points, ids, axes, queries, radii, p, sort):
+def radius_rows_host(
+    points, ids, lower, upper, split_axes, split_values, queries, radii, p, sort
+):
     """List radius matches on the CPU as a typed list of int64 arrays, in one pass."""
-    view = DeviceView(points, ids, axes)
+    view = DeviceView(points, ids, lower, upper, split_axes, split_values)
     rows = List.empty_list(types.int64[::1], allocated=queries.shape[0])
     empty = np.empty(0, dtype=np.int64)
     for _ in range(queries.shape[0]):

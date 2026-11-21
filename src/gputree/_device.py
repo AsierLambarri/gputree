@@ -8,11 +8,9 @@
   accepts ``None``, Numba, CuPy, PyTorch or ``cuda.core`` streams, objects
   with ``__cuda_stream__`` and raw handles. ``None`` selects the legacy
   default stream (handle 0), which synchronizes with every blocking stream.
-* Radix sorts come from CCCL (``cuda.compute``). Every call uses ``uint64``
-  keys and ``int64`` values, so the sort is compiled once per process.
 * Everything else (fill, gather, scatter, prefix sum, ...) is a small Numba
-  kernel, so no other GPU library is needed. Any object that implements the
-  CUDA Array Interface is accepted as input.
+  kernel, cached on disk, so no other GPU library is needed. Any object that
+  implements the CUDA Array Interface is accepted as input.
 """
 
 import contextlib
@@ -256,10 +254,16 @@ def pointer(array):
 
 
 def to_device(host, stream=None):
-    """Copy a host array to a new pooled device array on ``stream``."""
+    """Copy a host array to a new pooled device array on ``stream``.
+
+    Fortran-ordered arrays stay in Fortran order; others become C-contiguous.
+    """
     stream = as_stream(stream)
-    host = np.ascontiguousarray(host)
-    result = empty(host.shape, host.dtype, stream=stream)
+    host = np.asarray(host)
+    order = "F" if host.flags.f_contiguous and not host.flags.c_contiguous else "C"
+    if order == "C":
+        host = np.ascontiguousarray(host)
+    result = empty(host.shape, host.dtype, order, stream=stream)
     if host.size:
         _check(
             driver.cuMemcpyHtoDAsync(
@@ -310,10 +314,14 @@ def to_host(array, stream=None, out=None, *, sync=True):
     """
     stream = as_stream(stream)
     array = as_device_array(array)
+    fortran = array.is_f_contiguous() and not array.is_c_contiguous()
     if out is None:
-        out = np.empty(array.shape, array.dtype)
+        out = np.empty(array.shape, array.dtype, order="F" if fortran else "C")
     if array.size:
-        if array.is_c_contiguous() and out.flags.c_contiguous:
+        same_layout = (array.is_c_contiguous() and out.flags.c_contiguous) or (
+            fortran and out.flags.f_contiguous
+        )
+        if same_layout:
             _check(
                 driver.cuMemcpyDtoHAsync(
                     out.ctypes.data, pointer(array), out.nbytes, int(stream.handle)
@@ -655,80 +663,3 @@ def exclusive_offsets(counts, offsets, stream=None):
         )
         return
     inclusive_scan(counts, offsets, stream, shift=1)
-
-
-# Radix sort ------------------------------------------------------------------------
-
-
-def radix_sort_pairs(keys, values, out_keys, out_values, stream=None, *, end_bit=64):
-    """Stably sort ``uint64`` ``keys`` with their ``int64`` ``values`` ascending.
-
-    Only the lowest ``end_bit`` bits of the keys are compared. The CCCL sort
-    compiles on its first call in a process, which takes about two seconds.
-    """
-    if not keys.size:
-        return
-    import cuda.compute as cc  # noqa: PLC0415 - imported on first use
-
-    cc.radix_sort(
-        d_in_keys=keys,
-        d_out_keys=out_keys,
-        d_in_values=values,
-        d_out_values=out_values,
-        num_items=keys.size,
-        order=cc.SortOrder.ASCENDING,
-        begin_bit=0,
-        end_bit=end_bit,
-        stream=as_stream(stream),
-    )
-
-
-class RadixSorter:
-    """Reusable stable radix sort of ``uint64`` keys with ``int64`` values.
-
-    The CCCL sorter and its temporary storage are created once for arrays of
-    ``keys.size`` items, so repeated sorts of that size allocate nothing.
-
-    Parameters
-    ----------
-    keys, values : device arrays
-        Prototype ``uint64`` keys and ``int64`` values; only size and dtype matter.
-    stream : cuda.core.Stream, optional
-        Stream that allocates the temporary storage.
-    """
-
-    def __init__(self, keys, values, stream=None):
-        """Compile the sorter and allocate its temporary storage."""
-        import cuda.compute as cc  # noqa: PLC0415 - imported on first use
-
-        self.size = keys.size
-        self._sorter = cc.make_radix_sort(
-            d_in_keys=keys,
-            d_out_keys=keys,
-            d_in_values=values,
-            d_out_values=values,
-            order=cc.SortOrder.ASCENDING,
-        )
-        nbytes = self._sorter(
-            temp_storage=None,
-            d_in_keys=keys,
-            d_out_keys=keys,
-            d_in_values=values,
-            d_out_values=values,
-            num_items=self.size,
-        )
-        self._temp = empty(max(int(nbytes), 1), np.uint8, stream=as_stream(stream))
-
-    def sort(self, keys, values, out_keys, out_values, stream=None, *, end_bit=64):
-        """Sort into ``out_keys`` and ``out_values`` by the lowest ``end_bit`` bits."""
-        self._sorter(
-            temp_storage=self._temp,
-            d_in_keys=keys,
-            d_out_keys=out_keys,
-            d_in_values=values,
-            d_out_values=out_values,
-            num_items=self.size,
-            begin_bit=0,
-            end_bit=end_bit,
-            stream=as_stream(stream),
-        )

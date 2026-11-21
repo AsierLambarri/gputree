@@ -141,7 +141,7 @@ class Pickling(unittest.TestCase):
             restored.query(data[:5], 3)[1], tree.query(data[:5], 3)[1]
         )
         version, options, arrays = tree.__getstate__()
-        self.assertEqual((version, options, len(arrays)), (1, (7, True, False), 4))
+        self.assertEqual((version, options, len(arrays)), (2, (7, True, False), 7))
 
     def test_legacy_import_paths_and_fresh_process(self):
         from gputree import _tree

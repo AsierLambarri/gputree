@@ -4,7 +4,7 @@ A compiled tree value holds
 
 * a reference to the Python tree, so the tree can be returned to Python and
   its GPU memory stays alive, and
-* host copies of the heap for small trees, so small searches run natively on
+* host copies of the tree for small trees, so small searches run natively on
   the CPU without the GIL.
 
 Searches that do not qualify for the CPU call back into the Python tree in
@@ -32,8 +32,8 @@ from numba.extending import (
     unbox,
 )
 
-from ._heap_search import count_host, counts_to_list, nearest_host, radius_rows_host
 from ._routing import prefers_host
+from ._thread_search import count_host, counts_to_list, nearest_host, radius_rows_host
 from .kd_tree import KDTree
 
 
@@ -72,25 +72,33 @@ class _TreeModel(models.StructModel):
             ("dimensions", types.int64),
             ("points", types.Array(fe_type.dtype, 2, "C")),
             ("ids", types.Array(types.int64, 1, "C")),
-            ("axes", types.Array(types.int64, 1, "C")),
+            ("lower", types.Array(fe_type.dtype, 2, "C")),
+            ("upper", types.Array(fe_type.dtype, 2, "C")),
+            ("split_axes", types.Array(types.int32, 1, "C")),
+            ("split_values", types.Array(fe_type.dtype, 1, "C")),
         ]
         super().__init__(manager, fe_type, members)
 
 
-for _member in ("size", "dimensions", "points", "ids", "axes"):
+_TREE_ARRAYS = ("points", "ids", "lower", "upper", "split_axes", "split_values")
+
+for _member in ("size", "dimensions", *_TREE_ARRAYS):
     make_attribute_wrapper(KDTreeNumbaType, _member, f"_{_member}")
 
 
 @unbox(KDTreeNumbaType)
 def _unbox_tree(typ, obj, c):
-    """Unbox a Python tree into its owner reference and host heap arrays."""
+    """Unbox a Python tree into its owner reference and host tree arrays."""
     tree = cgutils.create_struct_proxy(typ)(c.context, c.builder)
     member_types = (
         types.int64,
         types.int64,
         types.Array(typ.dtype, 2, "C"),
         types.Array(types.int64, 1, "C"),
-        types.Array(types.int64, 1, "C"),
+        types.Array(typ.dtype, 2, "C"),
+        types.Array(typ.dtype, 2, "C"),
+        types.Array(types.int32, 1, "C"),
+        types.Array(typ.dtype, 1, "C"),
     )
     arrays = c.pyapi.call_method(obj, "_njit_arrays", ())
     failed = cgutils.alloca_once_value(c.builder, cgutils.is_null(c.builder, arrays))
@@ -102,7 +110,16 @@ def _unbox_tree(typ, obj, c):
             values.append(native.value)
             with c.builder.if_then(native.is_error):
                 c.builder.store(cgutils.true_bit, failed)
-        tree.size, tree.dimensions, tree.points, tree.ids, tree.axes = values
+        (
+            tree.size,
+            tree.dimensions,
+            tree.points,
+            tree.ids,
+            tree.lower,
+            tree.upper,
+            tree.split_axes,
+            tree.split_values,
+        ) = values
         tree.owner = c.pyapi.nrt_meminfo_new_from_pyobject(obj, obj)
         c.pyapi.decref(arrays)
     return NativeValue(tree._getvalue(), is_error=c.builder.load(failed))
@@ -211,7 +228,16 @@ def _query(tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=np.inf):
         if _on_host(tree, queries.shape[0], p):
             bound = abs(distance_upper_bound) if p == 2.0 else distance_upper_bound
             distances, indices, counts = nearest_host(
-                tree._points, tree._ids, tree._axes, queries, k, bound, p
+                tree._points,
+                tree._ids,
+                tree._lower,
+                tree._upper,
+                tree._split_axes,
+                tree._split_values,
+                queries,
+                k,
+                bound,
+                p,
             )
             return distances.astype(dtype), indices, counts
         with objmode(distances=distance_type, indices=index_type, counts=count_type):
@@ -245,10 +271,29 @@ def _query_radius(tree, X, r, p=2.0, eps=0.0, return_sorted=False, return_length
         if _on_host(tree, queries.shape[0], p):
             if return_length:
                 return counts_to_list(
-                    count_host(tree._points, tree._ids, tree._axes, queries, radii, p)
+                    count_host(
+                        tree._points,
+                        tree._ids,
+                        tree._lower,
+                        tree._upper,
+                        tree._split_axes,
+                        tree._split_values,
+                        queries,
+                        radii,
+                        p,
+                    )
                 )
             return radius_rows_host(
-                tree._points, tree._ids, tree._axes, queries, radii, p, return_sorted
+                tree._points,
+                tree._ids,
+                tree._lower,
+                tree._upper,
+                tree._split_axes,
+                tree._split_values,
+                queries,
+                radii,
+                p,
+                return_sorted,
             )
         with objmode(rows=rows_type):
             rows = tree.query_radius(

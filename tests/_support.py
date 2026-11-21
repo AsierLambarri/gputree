@@ -14,7 +14,7 @@ from numba.core.errors import NumbaPerformanceWarning
 
 from gputree._arithmetic import distance
 
-ROUTES = ("host", "leaf", "heap")
+ROUTES = ("host", "warp", "thread")
 
 
 def require_gpu(test_case):

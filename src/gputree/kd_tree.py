@@ -8,8 +8,8 @@ from ._adapter import TreeAdapter
 from ._config import get_config
 from ._device import as_host
 from ._engine import Engine
-from ._heap_search import counts_to_list
 from ._routing import HOST_TREE_LIMIT
+from ._thread_search import counts_to_list
 from ._validation import (
     as_queries,
     as_radii,
@@ -36,12 +36,10 @@ class KDTree(TreeAdapter):
     leafsize : int, default=10
         Accepted for compatibility. The GPU layout uses fixed leaves of 32 to
         63 points regardless of this value.
-    compact : bool, default=False
-        Cycle split axes in order of decreasing extent. numba-kdtree instead
-        shrinks cell boxes; gputree's search boxes are always tight.
-    balanced : bool, default=False
-        Break equal coordinates by original index during construction. The
-        heap is always median-split; this only fixes the layout of ties.
+    compact, balanced : bool, default=False
+        Accepted for compatibility; they change nothing. Every node splits
+        its widest axis at the median, equal coordinates are broken by
+        original index, and search boxes are always tight.
     root_bbox : array_like, shape (2, m), optional
         A box that must enclose the data, reported by :attr:`root_bbox`.
 
@@ -86,12 +84,12 @@ class KDTree(TreeAdapter):
 
     @property
     def idx(self):
-        """ndarray of int64, shape (n,): the original index of every heap node."""
+        """ndarray of int64, shape (n,): the original index of every stored point."""
         return self._engine.host_arrays()[1].copy()
 
     @property
     def size(self):
-        """int: the number of tree nodes, which equals the number of points."""
+        """int: the number of indexed points."""
         return self._engine.n
 
     @property
@@ -191,7 +189,7 @@ class KDTree(TreeAdapter):
     def _njit_arrays(self):
         """Return what ``@njit`` code needs to search on the CPU without the GIL.
 
-        The heap arrays are only included for small trees while the host
+        The tree arrays are only included for small trees while the host
         fallback is enabled; otherwise they are empty and compiled callers
         always use the GPU.
         """
@@ -203,11 +201,23 @@ class KDTree(TreeAdapter):
             and config["host_fallback"]
             and config["route"] in ("auto", "host")
         ):
-            points, ids, axes = engine.host_arrays()
+            points, ids, lower, upper, split_axes, split_values = engine.host_arrays()
         else:
             points = np.empty((0, engine.m), dtype=engine.dtype)
-            ids = axes = np.empty(0, dtype=np.int64)
-        return engine.n, engine.m, points, ids, axes
+            ids = np.empty(0, dtype=np.int64)
+            lower = upper = np.empty((engine.m, 0), dtype=engine.dtype)
+            split_axes = np.empty(0, dtype=np.int32)
+            split_values = np.empty(0, dtype=engine.dtype)
+        return (
+            engine.n,
+            engine.m,
+            np.ascontiguousarray(points),
+            ids,
+            np.ascontiguousarray(lower),
+            np.ascontiguousarray(upper),
+            split_axes,
+            split_values,
+        )
 
 
 KDTreeType = KDTree

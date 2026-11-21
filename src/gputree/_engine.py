@@ -4,10 +4,10 @@ The public classes in :mod:`gputree.kd_tree` and :mod:`gputree.sklearn`
 validate arguments and format results. They delegate everything else to one
 :class:`Engine`, which owns
 
-* the canonical heap (``points``, ``ids``, ``axes``), built on the GPU, or on
-  the CPU for small host inputs and uploaded on first GPU use,
+* the box tree (:mod:`gputree._box_tree`), built on the GPU, or on the CPU
+  for small host inputs and uploaded on first GPU use,
 * stream ordering and the lifetime of buffers used by queued work,
-* lazily derived data: the leaf index, host copies and the original order,
+* lazily derived data: host copies and the original order,
 * the choice of search route for every call (:mod:`gputree._routing`).
 """
 
@@ -15,12 +15,12 @@ import threading
 
 import numpy as np
 
-from . import _heap_search, _leaf_search
-from ._build import bounding_box, build_heap, build_heap_host, split_axes
+from . import _leaf_search, _thread_search
+from ._box_tree import build_tree_host, leaf_depth, leaf_ranges
+from ._build import bounding_box, build_tree, device_view, make_box_tree
 from ._config import get_config
 from ._device import (
     as_host,
-    as_numba,
     check_device,
     copy,
     current_device,
@@ -33,12 +33,10 @@ from ._device import (
     to_device,
     to_host,
 )
-from ._leaf_index import build_leaf_index
 from ._radius_search import RadiusSearchMixin
 from ._results import reported_bounding_box
 from ._routing import nearest_route
 from ._streams import StreamOrderingMixin
-from ._traversal import DeviceView
 from ._validation import (
     as_points,
     check_disjoint,
@@ -46,26 +44,24 @@ from ._validation import (
     check_positive_int,
 )
 
-PICKLE_VERSION = 1
+PICKLE_VERSION = 2
 
 HOST_BUILD_LIMIT = 2**13
 """Largest tree built on the CPU from host data while the host fallback is on."""
 
 
 class Engine(StreamOrderingMixin, RadiusSearchMixin):
-    """A left-balanced k-d tree on the GPU and the searches that use it.
+    """A box tree on the GPU and the searches that use it.
 
     Parameters
     ----------
     data : array_like or CUDA array, shape (n, m)
         Points to index: finite float32 or float64 coordinates. The tree keeps
         this dtype; queries and ``root_bbox`` must have the same one.
-    leafsize : int, optional
-        Accepted for compatibility. The GPU layout does not depend on it.
-    compact : bool, optional
-        Cycle split axes in order of decreasing extent.
-    balanced : bool, optional
-        Break equal coordinates by original index during construction.
+    leafsize, compact, balanced : optional
+        Accepted for compatibility with numba-kdtree; the tree does not
+        depend on them. Every node splits its widest axis and equal
+        coordinates are always broken by original index.
     root_bbox : array_like, shape (2, m), optional
         A box with the data's dtype that must enclose the data. Kept for
         compatibility.
@@ -80,7 +76,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         balanced=False,
         root_bbox=None,
     ):
-        """Validate the input and build the heap on the CPU or the GPU."""
+        """Validate the input and build the tree on the CPU or the GPU."""
         self.leafsize = check_positive_int(leafsize, "leafsize")
         self.compact = bool(compact)
         self.balanced = bool(balanced)
@@ -100,38 +96,31 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         n, m = source.shape
         lower = source.min(axis=0) if n else np.zeros(m, source.dtype)
         upper = source.max(axis=0) if n else np.zeros(m, source.dtype)
-        axes = split_axes(lower, upper, n.bit_length(), self.compact)
-        ids = build_heap_host(source, axes)
-        self._install(
-            reported_bounding_box(root_bbox, lower, upper),
-            host=(source[ids], ids, axes),
-        )
+        arrays = build_tree_host(np.ascontiguousarray(source))
+        self._install(reported_bounding_box(root_bbox, lower, upper), host=arrays)
 
     def _build_on_device(self, source, root_bbox):
-        """Build the heap on the GPU and keep it there."""
+        """Build the tree on the GPU and keep it there."""
         check_device(current_device().device_id)
         stream = default_stream()
         lower, upper, finite = bounding_box(source, stream)
         if not finite:
             raise ValueError("data must contain only finite coordinates")
-        arrays = build_heap(
-            source,
-            lower,
-            upper,
-            compact=self.compact,
-            balanced=self.balanced,
-            stream=stream,
-        )
+        tree = build_tree(source, lower, upper, stream)
         self._install(
             reported_bounding_box(root_bbox, lower, upper),
-            device=arrays,
+            device=tree,
             stream=stream,
             owners=(source,),
         )
 
     def _install(self, bbox, *, host=None, device=None, stream=None, owners=()):
-        """Adopt heap arrays held on the host, on the device, or both."""
-        reference = host[0] if host is not None else device[0]
+        """Adopt tree arrays held on the host or the device.
+
+        ``host`` holds the six :class:`~gputree._box_tree.DeviceView` arrays,
+        ``device`` a :class:`~gputree._box_tree.BoxTree`.
+        """
+        reference = host[0] if host is not None else device.points
         self.n, self.m = reference.shape
         self.dtype = np.dtype(reference.dtype)
         self.bbox = bbox
@@ -139,66 +128,55 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         self._pending = []
         self._derived_cache = {}
         self._host_arrays = host
-        self._device_arrays = None
+        self._tree = None
         self._data = None
         if device is not None:
             self._adopt_device(device, stream, owners)
 
-    def _adopt_device(self, arrays, stream, owners=()):
-        """Record the device arrays, their readiness event and a kernel view."""
+    def _adopt_device(self, tree, stream, owners=()):
+        """Record the device tree, its readiness event and a kernel view."""
         self.device_id = current_device().device_id
-        self._view = DeviceView(*as_numba(*arrays))
+        self._view = device_view(tree)
         self._ready = record(stream)
         self._pending.append((self._ready, owners))
-        self._device_arrays = arrays
+        self._tree = tree
 
-    def _device(self):
-        """Return the device heap arrays, uploading host-built ones on first use."""
-        if self._device_arrays is None:
+    def box_tree(self):
+        """Return the device :class:`~gputree._box_tree.BoxTree`.
+
+        A tree built on the host is uploaded on first use.
+        """
+        if self._tree is None:
             with self._lock:
-                if self._device_arrays is None:
+                if self._tree is None:
                     check_device(current_device().device_id)
                     stream = default_stream()
-                    arrays = tuple(
-                        to_device(array, stream) for array in self._host_arrays
-                    )
-                    self._adopt_device(arrays, stream)
-        return self._device_arrays
+                    arrays = [to_device(array, stream) for array in self._host_arrays]
+                    ranges = to_device(leaf_ranges(self.n, leaf_depth(self.n)), stream)
+                    self._adopt_device(make_box_tree(*arrays, ranges), stream)
+        return self._tree
 
     @property
     def points(self):
-        """Numba device array, shape (n, m): coordinates in heap order."""
-        return self._device()[0]
+        """Numba device array, shape (n, m): coordinates in leaf order."""
+        return self.box_tree().points
 
     @property
     def ids(self):
-        """Numba device array of int64: the original index of every heap node."""
-        return self._device()[1]
-
-    @property
-    def axes(self):
-        """Numba device array of int64: the split axis of every heap level."""
-        return self._device()[2]
+        """Numba device array of int64: the original index of every stored point."""
+        return self.box_tree().ids
 
     @property
     def view(self):
-        """DeviceView of the heap for CUDA kernels."""
-        self._device()
+        """:class:`~gputree._box_tree.DeviceView` of the tree for CUDA kernels."""
+        self.box_tree()
         return self._view
-
-    def leaf_index(self, stream):
-        """Return the :class:`~gputree._leaf_index.LeafIndex`, built on first use."""
-        return self._derived(
-            "leaf_index",
-            stream,
-            lambda stream: build_leaf_index(self.points, self.ids, self.axes, stream),
-        )
 
     def original_points(self, stream):
         """Return the coordinates in their original order on the device."""
 
         def build(stream):
-            """Copy the heap into original order on the device."""
+            """Copy the stored points into original order on the device."""
             original = empty_like(self.points, stream=stream)
             scatter_rows(self.points, self.ids, original, stream)
             return original
@@ -206,15 +184,12 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         return self._derived("original_points", stream, build)
 
     def host_arrays(self):
-        """Return host copies of ``(points, ids, axes)`` for the CPU route."""
+        """Return host copies of the six view arrays for the CPU route."""
         with self._lock:
             arrays = self._host_arrays
         if arrays is None:
             stream = self.use_stream()
-            arrays = tuple(
-                to_host(array, stream, sync=False)
-                for array in (self.points, self.ids, self.axes)
-            )
+            arrays = tuple(to_host(array, stream, sync=False) for array in self.view)
             stream.sync()
             with self._lock:
                 self._host_arrays = arrays
@@ -225,8 +200,8 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         """Host coordinates in their original order."""
         if self._data is None:
             if self._host_arrays is not None:
-                points, ids, _ = self._host_arrays
-                data = np.empty_like(points)
+                points, ids = self._host_arrays[:2]
+                data = np.empty(points.shape, points.dtype)
                 data[ids] = points
             else:
                 stream = self.use_stream()
@@ -265,7 +240,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         on_host = isinstance(queries, np.ndarray)
         route = nearest_route(self.n, len(queries), self.m, k, p, on_host=on_host)
         if route == "host":
-            distances, indices, counts = _heap_search.nearest_host(
+            distances, indices, counts = _thread_search.nearest_host(
                 *self.host_arrays(), queries, k, bound, p
             )
             return distances.astype(self.dtype, copy=False), indices, counts
@@ -289,9 +264,9 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         self, route, queries, k, p, bound, distances, indices, counts, stream
     ):
         """Run a k-NN batch on the device with the given route."""
-        if route == "leaf":
+        if route == "warp":
             _leaf_search.nearest(
-                self.leaf_index(stream),
+                self.box_tree(),
                 queries,
                 k,
                 bound,
@@ -305,7 +280,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         work = distances
         if distances.dtype != np.float64:
             work = empty(distances.shape, np.float64, stream=stream)
-        _heap_search.nearest_device(
+        _thread_search.nearest_device(
             self.view, queries, k, bound, p, work, indices, counts, stream
         )
         if work is not distances:
@@ -332,7 +307,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
     # Pickling ----------------------------------------------------------------------
 
     def __getstate__(self):
-        """Return the version 1 pickle state with host arrays."""
+        """Return the version 2 pickle state: options and the host tree arrays."""
         options = (self.leafsize, self.compact, self.balanced)
         return PICKLE_VERSION, options, (*self.host_arrays(), self.bbox)
 
@@ -342,11 +317,18 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         The arrays stay on the host until a GPU route needs them.
         """
         version, options, arrays = state
-        if version != PICKLE_VERSION:
+        if version not in (1, PICKLE_VERSION):
             raise ValueError(f"unsupported gputree pickle version {version}")
         self.leafsize, self.compact, self.balanced = options
-        points, ids, axes, bbox = (as_host(array) for array in arrays)
-        self._install(bbox, host=(points, ids, axes))
+        arrays = [as_host(array) for array in arrays]
+        bbox = arrays.pop()
+        if version == 1:
+            # gputree 0.2 stored a heap: rebuild the box tree from its points.
+            points, ids = arrays[:2]
+            data = np.empty(points.shape, points.dtype)
+            data[ids] = points
+            arrays = build_tree_host(data)
+        self._install(bbox, host=tuple(arrays))
 
 
 def builds_on_host(n_points):

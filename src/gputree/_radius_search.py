@@ -1,13 +1,13 @@
 """Radius searches of the engine: counts, lists and CSR results.
 
 :class:`RadiusSearchMixin` is mixed into :class:`gputree._engine.Engine` and
-relies on its ``n``, ``m``, ``use_stream``, ``retain``, ``leaf_index``,
+relies on its ``n``, ``m``, ``use_stream``, ``retain``, ``box_tree``,
 ``view``, ``host_arrays`` and ``original_points`` members.
 """
 
 import numpy as np
 
-from . import _heap_search, _leaf_search
+from . import _leaf_search, _thread_search
 from ._device import (
     as_stream,
     empty,
@@ -35,7 +35,7 @@ class RadiusSearchMixin:
             self.n, len(queries), self.m, p, on_host=isinstance(queries, np.ndarray)
         )
         if route == "host":
-            return _heap_search.count_host(*self.host_arrays(), queries, radii, p)
+            return _thread_search.count_host(*self.host_arrays(), queries, radii, p)
         stream = self.use_stream(stream)
         device_queries = ensure_device(queries, stream)
         device_radii = ensure_device(radii, stream)
@@ -45,15 +45,15 @@ class RadiusSearchMixin:
             return to_host(counts, stream)
         return counts
 
-    def _count_device(self, route, queries, radii, p, stream, order=None):
+    def _count_device(self, route, queries, radii, p, stream, schedule=None):
         """Count radius matches on the device with the given route."""
         counts = empty(len(queries), np.int64, stream=stream)
-        if route == "leaf":
+        if route == "warp":
             _leaf_search.count(
-                self.leaf_index(stream), queries, radii, counts, stream, order
+                self.box_tree(), queries, radii, counts, stream, schedule
             )
         else:
-            _heap_search.count_device(self.view, queries, radii, p, counts, stream)
+            _thread_search.count_device(self.view, queries, radii, p, counts, stream)
         return counts
 
     def radius_lists(self, queries, radii, p, *, sort=False):
@@ -65,15 +65,13 @@ class RadiusSearchMixin:
             self.n, len(queries), self.m, p, on_host=isinstance(queries, np.ndarray)
         )
         if route == "host":
-            points, ids, axes = self.host_arrays()
-            counts = _heap_search.count_host(points, ids, axes, queries, radii, p)
+            arrays = self.host_arrays()
+            counts = _thread_search.count_host(*arrays, queries, radii, p)
             offsets = np.zeros(len(queries) + 1, dtype=np.int64)
             np.cumsum(counts, out=offsets[1:])
-            indices = _heap_search.fill_host(
-                points, ids, axes, queries, radii, p, offsets
-            )
+            indices = _thread_search.fill_host(*arrays, queries, radii, p, offsets)
             if sort:
-                _heap_search.sort_rows_host(offsets, indices)
+                _thread_search.sort_rows_host(offsets, indices)
             return offsets, indices
         offsets, indices = self.radius_csr(queries, radii, p, sort=sort, route=route)
         stream = as_stream()
@@ -85,7 +83,7 @@ class RadiusSearchMixin:
             self.n, len(queries), self.m, p, on_host=isinstance(queries, np.ndarray)
         )
         if route == "host":
-            return _heap_search.radius_rows_host(
+            return _thread_search.radius_rows_host(
                 *self.host_arrays(), queries, radii, p, sort
             )
         device_offsets, device_indices = self.radius_csr(
@@ -96,7 +94,7 @@ class RadiusSearchMixin:
         # Rows are copied out below, so one pinned buffer is reused by every call.
         indices = pinned_staging(np.int64, device_indices.size)
         to_host(device_indices, stream, out=indices)
-        return _heap_search.rows_to_list(indices, offsets, False)
+        return _thread_search.rows_to_list(indices, offsets, False)
 
     def radius_csr(
         self,
@@ -126,19 +124,17 @@ class RadiusSearchMixin:
         offsets, indices = _csr_outputs(
             n_queries, device_queries, offsets, indices, stream
         )
-        order = None
-        if route == "leaf" and n_queries:
-            order = _leaf_search._reorder(
-                self.leaf_index(stream), device_queries, stream
-            )
+        schedule = None
+        if route == "warp" and n_queries:
+            schedule = _leaf_search.plan(self.box_tree(), device_queries, stream)
         counts = self._count_device(
-            route, device_queries, device_radii, p, stream, order
+            route, device_queries, device_radii, p, stream, schedule
         )
         exclusive_offsets(counts, offsets, stream)
         if indices is None:
             indices = empty(_total(offsets, stream), np.int64, stream=stream)
         self._fill_device(
-            route, device_queries, device_radii, p, offsets, indices, stream, order
+            route, device_queries, device_radii, p, offsets, indices, stream, schedule
         )
         if sort:
             required = _total(offsets, stream)
@@ -151,28 +147,28 @@ class RadiusSearchMixin:
             device_queries,
             device_radii,
             counts,
-            order,
+            schedule,
             offsets,
             indices,
         )
         return offsets, indices
 
     def _fill_device(
-        self, route, queries, radii, p, offsets, indices, stream, order=None
+        self, route, queries, radii, p, offsets, indices, stream, schedule=None
     ):
         """Write radius matches into CSR slots on the device with the given route."""
-        if route == "leaf":
+        if route == "warp":
             _leaf_search.fill(
-                self.leaf_index(stream),
+                self.box_tree(),
                 queries,
                 radii,
                 offsets,
                 indices,
                 stream,
-                order,
+                schedule,
             )
         else:
-            _heap_search.fill_device(
+            _thread_search.fill_device(
                 self.view, queries, radii, p, offsets, indices, stream
             )
 
@@ -186,7 +182,7 @@ class RadiusSearchMixin:
             isinstance(queries, np.ndarray)
             and radius_route(self.n, len(queries), self.m, p, on_host=True) == "host"
         ):
-            distances = _heap_search.distances_host(
+            distances = _thread_search.distances_host(
                 self.data, queries, offsets, indices, p
             )
             return distances.astype(self.dtype, copy=False)
@@ -195,7 +191,7 @@ class RadiusSearchMixin:
         device_indices = ensure_device(indices, stream)
         device_queries = ensure_device(queries, stream)
         distances = empty(len(device_indices), np.float64, stream=stream)
-        _heap_search.distances_device(
+        _thread_search.distances_device(
             self.original_points(stream),
             device_queries,
             device_offsets,

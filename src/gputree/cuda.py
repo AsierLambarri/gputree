@@ -10,7 +10,9 @@ Inside ``@numba.cuda.jit`` kernels
     :func:`radius_count` and :func:`radius_next` per thread.
     :func:`build_block` builds a tree of up to 1,024 points with one thread
     block, and :func:`build_block_into` builds one of any size in
-    caller-provided scratch memory.
+    caller-provided scratch memory. :func:`leaf_count` and
+    :func:`bucket_count` give the sizes of the arrays a :class:`DeviceView`
+    of ``n`` points needs.
 
 The device functions are also callable from ``@numba.njit`` code on host
 arrays, which makes them easy to test.
@@ -18,11 +20,12 @@ arrays, which makes them easy to test.
 
 from math import inf
 
+from ._box_tree import DeviceView, bucket_count, leaf_count
 from ._build import build_block, build_block_into
 from ._cuda_support import tree_argument
 from ._device import ensure_device
 from ._routing import nearest_route, radius_route
-from ._traversal import DeviceView, nearest, nearest_k, radius_count, radius_next
+from ._traversal import nearest, nearest_k, radius_count, radius_next
 from ._validation import (
     as_queries,
     as_radii,
@@ -34,10 +37,12 @@ from ._validation import (
 
 __all__ = [
     "DeviceView",
+    "bucket_count",
     "build_block",
     "build_block_into",
     "device_view",
     "explain",
+    "leaf_count",
     "nearest",
     "nearest_k",
     "device_query",
@@ -180,7 +185,7 @@ def explain(tree, operation, n_queries, *, k=1, p=2.0, on_host=False):
 
     Returns
     -------
-    {"host", "leaf", "heap"}
+    {"host", "warp", "thread"}
         See :func:`gputree.set_config` for what each route does.
     """
     engine = tree._engine

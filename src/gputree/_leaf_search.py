@@ -1,4 +1,4 @@
-"""Warp-per-query searches over the leaf index.
+"""Warp searches over the box tree (the ``warp`` route).
 
 One warp answers one query. The box hierarchy is walked four binary levels
 at a time: every lane tests one of up to 16 child boxes, a ballot collects
@@ -11,14 +11,22 @@ re-checked against the tightened cutoff before the next descent.
 Leaves are scanned 32 points at a time. Each point is screened in the
 coordinate precision and, if it may qualify, refined with the exact float64
 distance. k-NN candidates are ranked by ``(distance, original index)`` in one
-or two sorted register runs of 32 entries.
+or two sorted register runs of 32 entries; distances are compared through
+their float64 bit patterns, which order the same way but use integer
+instructions (float64 ones are slow on most GPUs).
+
+Dense radius batches in few dimensions, such as every point of the tree,
+are answered 32 queries per warp instead (:func:`plan`): the warp walks the
+tree once for the group's box and every lane tests its own query against
+each leaf, copied once to shared memory.
 """
 
 from functools import cache
 from math import inf
 
 import numpy as np
-from numba import cuda, int32, int64, uint32, uint64
+from numba import cuda, float64, from_dtype, int32, int64, uint32
+from numba.cuda import libdevice
 
 from ._arithmetic import (
     distance,
@@ -26,7 +34,7 @@ from ._arithmetic import (
     narrow,
     outer_threshold,
 )
-from ._device import as_numba, empty, launch_kernel, radix_sort_pairs
+from ._device import as_numba, empty, exclusive_offsets, launch_kernel, zeros
 from ._warp import (
     FULL_MASK,
     MISSING,
@@ -45,6 +53,9 @@ MAX_K = 64
 """Largest k ranked in registers (two runs of 32)."""
 
 SINGLE, ONE_RUN, TWO_RUNS = 0, 1, 2
+
+INF_KEY = 0x7FF0000000000000
+"""Ranking key of an infinite distance (its float64 bit pattern)."""
 
 
 def ranking_mode(k):
@@ -128,14 +139,13 @@ def _choose(gap, survive, mask, lane, missing):
 
 
 @cuda.jit(device=True, inline=True)
-def _home_leaf(heap, axes, depth, point):
-    """Follow the heap's split planes from the root to the query's leaf."""
+def _home_leaf(split_axes, split_values, depth, point):
+    """Follow the split planes from the root to the query's leaf."""
     leaves = 1 << depth
     node = 1
-    level = 0
     while node < leaves:
-        node = 2 * node + int(point[axes[level]] > heap[node - 1, axes[level]])
-        level += 1
+        axis = split_axes[node]
+        node = 2 * node + int(float64(point[axis]) >= float64(split_values[node]))
     return node - leaves
 
 
@@ -186,7 +196,7 @@ def _offer(first, first_id, second, second_id, candidate, candidate_id, lane, mo
             below = cuda.shfl_up_sync(FULL_MASK, first, 1)
             below_id = cuda.shfl_up_sync(FULL_MASK, first_id, 1)
             if lane == 0:
-                below, below_id = -inf, int64(-1)
+                below, below_id = int64(-1), int64(-1)
             first, first_id = insert_into_run(
                 first, first_id, below, below_id, value, value_id
             )
@@ -210,10 +220,12 @@ def _offer(first, first_id, second, second_id, candidate, candidate_id, lane, mo
 def _kth_distance(first, second, k, mode):
     """Return the k-th ranked distance, or ``inf`` while fewer than k are known."""
     if mode == SINGLE:
-        return first
-    if mode == ONE_RUN:
-        return cuda.shfl_sync(FULL_MASK, first, k - 1)
-    return cuda.shfl_sync(FULL_MASK, second, k - 33)
+        key = first
+    elif mode == ONE_RUN:
+        key = cuda.shfl_sync(FULL_MASK, first, k - 1)
+    else:
+        key = cuda.shfl_sync(FULL_MASK, second, k - 33)
+    return libdevice.longlong_as_double(key)
 
 
 @cuda.jit(device=True, inline=True)
@@ -237,11 +249,12 @@ def _scan(
     first, first_id, second, second_id = ranking
     for chunk in range(start, stop, 32):
         row = chunk + lane
-        candidate, candidate_id = inf, int64(MISSING)
+        candidate, candidate_id = int64(INF_KEY), int64(MISSING)
         if row < stop and _point_gap(points, row, point, dimensions) <= outer:
             exact = distance(points, row, point, 2.0)
             if exact <= limit and (exact < bound or inclusive):
-                candidate, candidate_id = exact, ids[row]
+                candidate = libdevice.double_as_longlong(exact)
+                candidate_id = ids[row]
         first, first_id, second, second_id = _offer(
             first,
             first_id,
@@ -374,10 +387,10 @@ def _store_ranking(ranking, query, lane, k, mode, distances, indices, counts):
     if lane == 0:
         counts[query] = found
     if lane < k:
-        distances[query, lane] = first
+        distances[query, lane] = libdevice.longlong_as_double(first)
         indices[query, lane] = -1 if first_id == MISSING else first_id
     if mode == TWO_RUNS and lane + 32 < k:
-        distances[query, lane + 32] = second
+        distances[query, lane + 32] = libdevice.longlong_as_double(second)
         indices[query, lane + 32] = -1 if second_id == MISSING else second_id
 
 
@@ -392,8 +405,8 @@ def _nearest_kernel(mode, dimensions):
         ranges,
         lower,
         upper,
-        heap,
-        axes,
+        split_axes,
+        split_values,
         depth,
         queries,
         k,
@@ -412,11 +425,11 @@ def _nearest_kernel(mode, dimensions):
         leaves = ranges.shape[0]
         inclusive = bound == inf
         missing = narrow(points, point, inf)
-        ranking = (inf, int64(MISSING), inf, int64(MISSING))
+        ranking = (int64(INF_KEY), int64(MISSING), int64(INF_KEY), int64(MISSING))
 
         # Seed the ranking with a contiguous range around the query's own leaf.
         seed_first, seed_stop = _seed_leaves(
-            ranges, depth, _home_leaf(heap, axes, depth, point), k
+            ranges, depth, _home_leaf(split_axes, split_values, depth, point), k
         )
         seed_start, seed_end = ranges[seed_first, 0], ranges[seed_stop - 1, 1]
         limit = bound
@@ -714,33 +727,321 @@ def _fill_kernel(dimensions, ordered):
     return fill
 
 
+GROUP_WARPS = 4
+"""Warps per block of the grouped radius kernels."""
+
+LEAF_ROWS = 64
+"""Rows of a leaf tile in shared memory (leaves hold at most 63 points)."""
+
+DENSE_RATIO = 32
+"""Batches with at least this many queries per leaf may use the grouped kernels."""
+
+GROUP_DIMENSIONS = 4
+"""Most dimensions answered by the grouped kernels.
+
+A group's box grows with the dimension, and from five dimensions on a lane
+scans so many leaves for its neighbors that one warp per query is faster
+(measured on an RTX 4060, see ``benchmarks/RESULTS.md``).
+"""
+
+
+@cuda.jit(device=True, inline=True)
+def _group_gap(lower, upper, box, low_box, high_box, point, points, dimensions):
+    """Return the screened squared distance between box ``box`` and the group box."""
+    total = narrow(points, point, 0.0)
+    for axis in range(dimensions):
+        gap = max(
+            narrow(points, point, lower[axis, box])
+            - narrow(points, point, high_box[axis]),
+            narrow(points, point, low_box[axis])
+            - narrow(points, point, upper[axis, box]),
+        )
+        if gap > 0:
+            total += gap * gap
+    return total
+
+
+@cuda.jit(device=True)
+def _group_walk(
+    points,
+    ids,
+    ranges,
+    lower,
+    upper,
+    depth,
+    point,
+    radius,
+    valid,
+    low_box,
+    high_box,
+    group_outer,
+    tile,
+    warp,
+    lane,
+    slot,
+    output,
+    dimensions,
+):
+    """Visit every leaf a group of 32 queries may match; each lane counts its query.
+
+    The warp walks the box tree once, pruning with the distance between each
+    box and the group's box. Every surviving leaf is copied to shared memory
+    once and tested by every lane against its own query. Matches go to
+    ``output[slot:]`` unless ``output`` is None. Returns the match count.
+    """
+    leaves = ranges.shape[0]
+    outer = outer_threshold(points, point, radius)
+    inner = inner_threshold(points, point, radius)
+    count = int64(0)
+    node = 1
+    level = 0
+    saved_base = 0
+    saved_mask = uint32(0)
+    while node:
+        if node < leaves:
+            width, shift = _level_shape(depth, level)
+            base = node * width
+            partial = False
+            if lane < width:
+                gap = _group_gap(
+                    lower,
+                    upper,
+                    base + lane,
+                    low_box,
+                    high_box,
+                    point,
+                    points,
+                    dimensions,
+                )
+                partial = gap <= group_outer
+            mask = uint32(cuda.ballot_sync(FULL_MASK, partial))
+            if mask:
+                chosen = cuda.ffs(mask) - 1
+                if lane == level:
+                    saved_base = base
+                    saved_mask = mask ^ (uint32(1) << uint32(chosen))
+                node = base + chosen
+                level += 1
+                continue
+        else:
+            start, stop = _leaf_span(ranges, node, 0)
+            size = stop - start
+            for row in range(lane, size, 32):
+                for axis in range(dimensions):
+                    tile[warp, row, axis] = points[start + row, axis]
+            cuda.syncwarp(FULL_MASK)
+            if valid:
+                near, far = _box_gaps(lower, upper, node, point, points, dimensions)
+                if far < inner:
+                    if output is not None:
+                        for row in range(size):
+                            output[slot + count + row] = ids[start + row]
+                    count += size
+                elif near <= outer:
+                    for row in range(size):
+                        total = narrow(points, point, 0.0)
+                        for axis in range(dimensions):
+                            delta = narrow(points, point, point[axis]) - narrow(
+                                points, point, tile[warp, row, axis]
+                            )
+                            total += delta * delta
+                        if total < inner or (
+                            total <= outer
+                            and distance(points, start + row, point, 2.0) <= radius
+                        ):
+                            if output is not None:
+                                output[slot + count] = ids[start + row]
+                            count += 1
+            cuda.syncwarp(FULL_MASK)
+
+        node = 0
+        while level:
+            level -= 1
+            mask = uint32(cuda.shfl_sync(FULL_MASK, int32(saved_mask), level))
+            if mask:
+                chosen = cuda.ffs(mask) - 1
+                if lane == level:
+                    saved_mask = mask ^ (uint32(1) << uint32(chosen))
+                node = cuda.shfl_sync(FULL_MASK, saved_base, level) + chosen
+                level += 1
+                break
+    return count
+
+
+@cuda.jit(device=True, inline=True)
+def _group_setup(queries, radii, order, low_box, high_box, lane, dimensions):
+    """Load a lane's query and the group's box.
+
+    Returns ``(query, radius, valid, widest, any_valid)``.
+
+    Lanes past the batch or with a negative radius are not valid; they take
+    the first valid lane's point so that the group box stays tight.
+    """
+    position = cuda.grid(1)
+    active = position < queries.shape[0]
+    query = order[position] if active else order[position - lane]
+    radius = float64(radii[query])
+    valid = active and radius >= 0.0
+    mask = uint32(cuda.ballot_sync(FULL_MASK, valid))
+    source = cuda.ffs(mask) - 1 if mask else 0
+    widest = radius if valid else 0.0
+    offset = 16
+    while offset:
+        widest = max(widest, cuda.shfl_xor_sync(FULL_MASK, widest, offset))
+        offset //= 2
+    point = queries[query]
+    for axis in range(dimensions):
+        value = cuda.shfl_sync(FULL_MASK, point[axis], source)
+        if valid:
+            value = point[axis]
+        low, high = value, value
+        offset = 16
+        while offset:
+            low = min(low, cuda.shfl_xor_sync(FULL_MASK, low, offset))
+            high = max(high, cuda.shfl_xor_sync(FULL_MASK, high, offset))
+            offset //= 2
+        low_box[axis] = low
+        high_box[axis] = high
+    return query, radius, valid, widest, mask != 0
+
+
+@cache
+def _group_count_kernel(dimensions, dtype):
+    """Return the grouped radius-count kernel for one dimension and dtype."""
+    element = from_dtype(dtype)
+
+    @cuda.jit(cache=True)
+    def count(points, ids, ranges, lower, upper, depth, queries, radii, order, counts):
+        """One warp per 32 consecutive queries of ``order``."""
+        tile = cuda.shared.array((GROUP_WARPS, LEAF_ROWS, dimensions), element)
+        low_box = cuda.local.array(dimensions, element)
+        high_box = cuda.local.array(dimensions, element)
+        lane = cuda.grid(1) % 32
+        if cuda.grid(1) - lane >= queries.shape[0]:
+            return
+        query, radius, valid, widest, any_valid = _group_setup(
+            queries, radii, order, low_box, high_box, lane, dimensions
+        )
+        total = int64(0)
+        if any_valid:
+            point = queries[query]
+            total = _group_walk(
+                points,
+                ids,
+                ranges,
+                lower,
+                upper,
+                depth,
+                point,
+                radius,
+                valid,
+                low_box,
+                high_box,
+                outer_threshold(points, point, widest),
+                tile,
+                cuda.threadIdx.x // 32,
+                lane,
+                int64(0),
+                None,
+                dimensions,
+            )
+        if cuda.grid(1) < queries.shape[0]:
+            counts[query] = total
+
+    return count
+
+
+@cache
+def _group_fill_kernel(dimensions, dtype):
+    """Return the grouped radius-list kernel for one dimension and dtype."""
+    element = from_dtype(dtype)
+
+    @cuda.jit(cache=True)
+    def fill(
+        points, ids, ranges, lower, upper, depth, queries, radii, order, offsets, output
+    ):
+        """One warp per 32 consecutive queries of ``order``, writing CSR rows."""
+        tile = cuda.shared.array((GROUP_WARPS, LEAF_ROWS, dimensions), element)
+        low_box = cuda.local.array(dimensions, element)
+        high_box = cuda.local.array(dimensions, element)
+        lane = cuda.grid(1) % 32
+        if cuda.grid(1) - lane >= queries.shape[0]:
+            return
+        # Write nothing when the caller's buffer cannot hold every match.
+        if offsets[queries.shape[0]] > output.shape[0]:
+            return
+        query, radius, valid, widest, any_valid = _group_setup(
+            queries, radii, order, low_box, high_box, lane, dimensions
+        )
+        if any_valid:
+            point = queries[query]
+            _group_walk(
+                points,
+                ids,
+                ranges,
+                lower,
+                upper,
+                depth,
+                point,
+                radius,
+                valid,
+                low_box,
+                high_box,
+                outer_threshold(points, point, widest),
+                tile,
+                cuda.threadIdx.x // 32,
+                lane,
+                offsets[query],
+                output,
+                dimensions,
+            )
+
+    return fill
+
+
 @cuda.jit(cache=True)
-def _home_key_kernel(heap, axes, depth, queries, keys, values):
-    """Write each query's home leaf as the sort key and its index as value."""
+def _home_leaves(split_axes, split_values, depth, queries, homes, counts):
+    """Store every query's home leaf and count the queries of each leaf."""
     query = cuda.grid(1)
     if query < queries.shape[0]:
-        keys[query] = uint64(_home_leaf(heap, axes, depth, queries[query]))
-        values[query] = query
+        leaf = _home_leaf(split_axes, split_values, depth, queries[query])
+        homes[query] = leaf
+        cuda.atomic.add(counts, leaf, 1)
+
+
+@cuda.jit(cache=True)
+def _place_queries(homes, cursors, order):
+    """Write every query index into the next free slot of its home leaf."""
+    query = cuda.grid(1)
+    if query < homes.shape[0]:
+        order[cuda.atomic.add(cursors, homes[query], 1)] = query
 
 
 def spatial_order(index, queries, stream):
-    """Return the query permutation that groups queries by home leaf."""
+    """Return a query permutation that groups queries by home leaf.
+
+    A counting sort: count the queries of every leaf, scan the counts and
+    place every query. The order within a leaf is unspecified.
+    """
     n = len(queries)
-    keys = empty(n, np.uint64, stream=stream)
-    values = empty(n, np.int64, stream=stream)
+    leaves = 1 << index.depth
+    homes = empty(n, np.int64, stream=stream)
+    counts = zeros(leaves, np.int64, stream=stream)
+    blocks = (n + 127) // 128
     launch_kernel(
-        _home_key_kernel,
-        (n + 127) // 128,
+        _home_leaves,
+        blocks,
         128,
         stream,
-        *as_numba(index.heap, index.axes),
+        *index.views[5:],
         index.depth,
-        *as_numba(queries, keys, values),
+        *as_numba(queries, homes, counts),
     )
+    offsets = empty(leaves + 1, np.int64, stream=stream)
+    exclusive_offsets(counts, offsets, stream)
     order = empty(n, np.int64, stream=stream)
-    sorted_keys = empty(n, np.uint64, stream=stream)
-    radix_sort_pairs(
-        keys, values, sorted_keys, order, stream, end_bit=max(index.depth, 1)
+    launch_kernel(
+        _place_queries, blocks, 128, stream, *as_numba(homes, offsets[:leaves], order)
     )
     return order
 
@@ -750,8 +1051,8 @@ def nearest(index, queries, k, bound, distances, indices, counts, stream):
 
     Parameters
     ----------
-    index : LeafIndex
-        Leaf index of the tree.
+    index : BoxTree
+        The tree.
     queries : numba device array, shape (q, m)
         Query coordinates in the tree's dtype.
     k : int
@@ -798,11 +1099,44 @@ def _reorder(index, queries, stream):
     return None
 
 
-def count(index, queries, radii, counts, stream, order=None):
-    """Count the points within ``radii[i]`` of every query ``i``."""
+def plan(index, queries, stream):
+    """Return ``(order, grouped)`` for a radius batch.
+
+    Batches in at most :data:`GROUP_DIMENSIONS` dimensions with at least
+    :data:`DENSE_RATIO` queries per leaf (such as every point of the tree)
+    are sorted by home leaf and answered 32 queries per warp. Others use one
+    warp per query, sorted by home leaf only when :func:`_reorder` says it
+    pays off.
+    """
+    dense = len(queries) >= DENSE_RATIO * (1 << index.depth)
+    if dense and queries.shape[1] <= GROUP_DIMENSIONS and len(queries) >= 64:
+        return spatial_order(index, queries, stream), True
+    return _reorder(index, queries, stream), False
+
+
+def _group_blocks(n_queries):
+    """Return the blocks of the grouped kernels for ``n_queries`` queries."""
+    return (n_queries + 32 * GROUP_WARPS - 1) // (32 * GROUP_WARPS)
+
+
+def count(index, queries, radii, counts, stream, schedule=None):
+    """Count the points within ``radii[i]`` of every query ``i``.
+
+    ``schedule`` is the result of :func:`plan`, computed when omitted.
+    """
     if len(queries):
-        if order is None:
-            order = _reorder(index, queries, stream)
+        order, grouped = schedule or plan(index, queries, stream)
+        if grouped:
+            launch_kernel(
+                _group_count_kernel(queries.shape[1], queries.dtype),
+                _group_blocks(len(queries)),
+                32 * GROUP_WARPS,
+                stream,
+                *index.views[:5],
+                index.depth,
+                *as_numba(queries, radii, order, counts),
+            )
+            return
         launch_kernel(
             _count_kernel(queries.shape[1], order is not None),
             (len(queries) + 3) // 4,
@@ -816,14 +1150,24 @@ def count(index, queries, radii, counts, stream, order=None):
         )
 
 
-def fill(index, queries, radii, offsets, output, stream, order=None):
+def fill(index, queries, radii, offsets, output, stream, schedule=None):
     """Write the matches of every query ``i`` to ``output[offsets[i]:offsets[i + 1]]``.
 
     Nothing is written when ``offsets[-1]`` exceeds the size of ``output``.
     """
     if len(queries):
-        if order is None:
-            order = _reorder(index, queries, stream)
+        order, grouped = schedule or plan(index, queries, stream)
+        if grouped:
+            launch_kernel(
+                _group_fill_kernel(queries.shape[1], queries.dtype),
+                _group_blocks(len(queries)),
+                32 * GROUP_WARPS,
+                stream,
+                *index.views[:5],
+                index.depth,
+                *as_numba(queries, radii, order, offsets, output),
+            )
+            return
         launch_kernel(
             _fill_kernel(queries.shape[1], order is not None),
             (len(queries) + 3) // 4,

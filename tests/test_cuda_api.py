@@ -31,29 +31,49 @@ def _fused(view, queries, nearest_ids, k_ids, counts, totals):
             k_ids[i, slot] = indices[slot]
         counts[i] = gpu.radius_count(view, point, -0.3)
         total = 0
-        node, previous, depth = 0, -1, 0
+        node, previous, row = 0, -1, 0
         while node >= 0:
-            match, node, previous, depth = gpu.radius_next(
-                view, point, 0.3, node, previous, depth
+            match, node, previous, row = gpu.radius_next(
+                view, point, 0.3, node, previous, row
             )
             total += max(match, 0)
         totals[i] = total
 
 
+def _view_arrays(shape, n, dtype=cp.float32):
+    """Allocate CuPy arrays for a DeviceView of ``n`` points per leading index."""
+    leaves, buckets = gpu.leaf_count(n), gpu.bucket_count(n)
+    return (
+        cp.empty((*shape, n, 3), dtype),
+        cp.empty((*shape, n), cp.int64),
+        cp.empty((*shape, 3, 2 * leaves), dtype),
+        cp.empty((*shape, 3, 2 * leaves), dtype),
+        cp.empty((*shape, buckets), cp.int32),
+        cp.empty((*shape, buckets), dtype),
+    )
+
+
 @cuda.jit
-def _build_and_query(source, heap, ids, axes, found):
+def _build_and_query(source, points, ids, lower, upper, axes, values, found):
     block, thread = cuda.blockIdx.x, cuda.threadIdx.x
     n = source.shape[1] - 37 * block
-    view = gpu.build_block(
-        source[block, :n], heap[block, :n], ids[block, :n], axes[block]
+    view = gpu.DeviceView(
+        points[block, :n],
+        ids[block, :n],
+        lower[block],
+        upper[block],
+        axes[block],
+        values[block],
     )
+    view = gpu.build_block(source[block, :n], view)
     for row in range(thread, n, cuda.blockDim.x):
         _, found[block, row] = gpu.nearest(view, source[block, row])
 
 
 @cuda.jit
-def _build_large(source, heap, ids, axes, tags, scratch, found):
-    view = gpu.build_block_into(source, heap, ids, axes, tags, scratch)
+def _build_large(source, points, ids, lower, upper, axes, values, scratch, found):
+    view = gpu.DeviceView(points, ids, lower, upper, axes, values)
+    view = gpu.build_block_into(source, view, *scratch)
     for row in range(cuda.threadIdx.x, source.shape[0], cuda.blockDim.x):
         _, found[row] = gpu.nearest(view, source[row])
 
@@ -101,21 +121,19 @@ class DeviceFunctions(unittest.TestCase):
 
     def test_build_block_into_scratch_for_any_size(self):
         source = cp.asarray(
-            np.random.default_rng(57).random((5000, 2)), dtype=cp.float32
+            np.random.default_rng(57).random((5000, 3)), dtype=cp.float32
         )
-        heap, ids, axes = (
-            cp.empty_like(source),
-            cp.empty(5000, cp.int64),
-            cp.empty(13, cp.int64),
+        scratch = (
+            cp.empty((2, 5000), cp.int32),
+            cp.empty(5000, cp.int32),
+            cp.empty(5000 // 4 + 16, cp.int64),
         )
-        tags, scratch = cp.empty(8192, cp.int32), cp.empty(8192, cp.int32)
         found = cp.full(5000, -1, cp.int64)
-        _build_large[1, 256](source, heap, ids, axes, tags, scratch, found)
+        _build_large[1, 256](source, *_view_arrays((), 5000), scratch, found)
         np.testing.assert_array_equal(found.get(), np.arange(5000))
 
     def test_device_functions_compile_for_the_cpu(self):
-        points, ids, axes = self.tree._engine.host_arrays()
-        view = gpu.DeviceView(points, ids, axes)
+        view = gpu.DeviceView(*self.tree._engine.host_arrays())
         (distance, index), indices, count = _host_device_functions(
             view, self.queries[0]
         )
@@ -132,11 +150,10 @@ class DeviceFunctions(unittest.TestCase):
         # register budget.
         for threads, size in ((128, 300), (256, 1024), (512, 1024), (32, 5)):
             source = cp.asarray(rng.random((4, size, 3)), dtype=cp.float32)
-            heap = cp.empty_like(source)
-            ids = cp.empty((4, size), cp.int64)
-            axes = cp.empty((4, 11), cp.int64)
+            arrays = _view_arrays((4,), size)
+            ids = arrays[1]
             found = cp.full((4, size), -1, cp.int64)
-            _build_and_query[4, threads](source, heap, ids, axes, found)
+            _build_and_query[4, threads](source, *arrays, found)
             for block in range(4):
                 n = max(0, size - 37 * block)
                 with self.subTest(threads=threads, size=size, block=block):
@@ -224,10 +241,10 @@ class DeviceBatches(unittest.TestCase):
                 self.assertEqual(view.points.shape, self.data.shape)
 
     def test_explain(self):
-        self.assertEqual(gpu.explain(self.tree, "nearest", 300, k=4), "leaf")
-        self.assertEqual(gpu.explain(self.tree, "nearest", 300, k=100), "heap")
+        self.assertEqual(gpu.explain(self.tree, "nearest", 300, k=4), "warp")
+        self.assertEqual(gpu.explain(self.tree, "nearest", 300, k=100), "thread")
         self.assertEqual(gpu.explain(self.tree, "radius", 10, on_host=True), "host")
-        self.assertEqual(gpu.explain(self.tree, "radius", 300, p=1.0), "heap")
+        self.assertEqual(gpu.explain(self.tree, "radius", 300, p=1.0), "thread")
 
 
 NO_CUPY_SCRIPT = """
@@ -282,7 +299,7 @@ class SpatialQueryOrder(unittest.TestCase):
         _leaf_search.ORDER_MIN_QUERIES.update({False: 1, True: 1})
         try:
             order = _leaf_search._reorder(
-                tree._engine.leaf_index(stream), cuda.to_device(queries), stream
+                tree._engine.box_tree(), cuda.to_device(queries), stream
             )
             self.assertIsNotNone(order)
             reordered = gpu.device_query_radius(tree, cp.asarray(queries), radius)
