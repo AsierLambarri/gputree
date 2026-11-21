@@ -15,6 +15,6 @@ from . import _numba_support  # noqa: F401  (registers Numba support)
 from ._config import config_context, get_config, set_config
 from .kd_tree import KDTree, KDTreeType
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = ["KDTree", "KDTreeType", "config_context", "get_config", "set_config"]
