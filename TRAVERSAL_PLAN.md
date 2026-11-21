@@ -11,12 +11,12 @@ sorting, the CPU route) is recovered from it with
 
 - **The build.** `_build.py` and `_box_tree.py` stay untouched: same tree
   layout, same arrays, same CPU builder.
-- **The public API.** `gputree.KDTree`, `gputree.sklearn.KDTree`,
-  `gputree.cuda` and the configuration functions keep their names,
-  signatures and result formats. While only the thread route exists,
-  `set_config(route=...)` and `gputree.cuda.explain` stay, and forcing
-  `"warp"` or `"host"` raises the existing "route cannot serve this query"
-  `ValueError`.
+- **The public API.** `gputree.KDTree`, `gputree.sklearn.KDTree` and
+  `gputree.cuda` keep their names, signatures and result formats. The
+  routing functions are removed until there is more than one search path:
+  `gputree.set_config`, `get_config`, `config_context` and
+  `gputree.cuda.explain`. Every tree is built on the GPU, and `@njit`
+  callers search through the Python tree in object mode.
 - **Exactness.** Final distances in float64, equal distances ordered by
   original index, and results that do not depend on the batch size.
 - **The test reference.** Results are checked against brute force
