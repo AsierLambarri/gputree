@@ -24,7 +24,6 @@ from ._box_tree import DeviceView, bucket_count, leaf_count
 from ._build import build_block, build_block_into
 from ._cuda_support import tree_argument
 from ._device import ensure_device
-from ._routing import nearest_route, radius_route
 from ._traversal import nearest, nearest_k, radius_count, radius_next
 from ._validation import (
     as_queries,
@@ -41,7 +40,6 @@ __all__ = [
     "build_block",
     "build_block_into",
     "device_view",
-    "explain",
     "leaf_count",
     "nearest",
     "nearest_k",
@@ -143,8 +141,7 @@ def device_query_radius(
         valid, and ``offsets[-1] > indices.size`` signals the overflow.
     sort : bool, default=False
         Sort each row by original index. Otherwise the order within a row is
-        unspecified and can change with the batch size or search route.
-        Sorting reads the result size on the host.
+        unspecified. Sorting reads the result size on the host.
 
     Returns
     -------
@@ -163,34 +160,3 @@ def device_query_radius(
     return engine.radius_csr(
         queries, radii, p, sort=sort, stream=stream, offsets=offsets, indices=indices
     )
-
-
-def explain(tree, operation, n_queries, *, k=1, p=2.0, on_host=False):
-    """Return the search route gputree would use for a call.
-
-    Parameters
-    ----------
-    tree : gputree tree
-        The tree.
-    operation : {"nearest", "radius"}
-        The kind of query.
-    n_queries : int
-        Batch size.
-    k : int, default=1
-        Number of neighbors for ``"nearest"``.
-    p : float, default=2.0
-        Minkowski norm.
-    on_host : bool, default=False
-        Whether queries and results live on the host.
-
-    Returns
-    -------
-    {"host", "warp", "thread"}
-        See :func:`gputree.set_config` for what each route does.
-    """
-    engine = tree._engine
-    if operation == "nearest":
-        return nearest_route(engine.n, n_queries, engine.m, k, p, on_host=on_host)
-    if operation == "radius":
-        return radius_route(engine.n, n_queries, engine.m, p, on_host=on_host)
-    raise ValueError(f"operation must be 'nearest' or 'radius', got {operation!r}")

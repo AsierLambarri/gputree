@@ -1,4 +1,4 @@
-"""The scikit-learn compatible interface and configuration."""
+"""The scikit-learn compatible interface."""
 
 import unittest
 
@@ -85,25 +85,6 @@ class SklearnInterface(unittest.TestCase):
         np.testing.assert_allclose(
             self.tree.query(self.queries, 3)[0], reference.query(self.queries, 3)[0]
         )
-
-
-@require_gpu
-class Configuration(unittest.TestCase):
-    def test_context_and_validation(self):
-        before = gputree.get_config()
-        with gputree.config_context(host_fallback=False, route="thread"):
-            self.assertEqual(
-                gputree.get_config(), {"host_fallback": False, "route": "thread"}
-            )
-        self.assertEqual(gputree.get_config(), before)
-        with self.assertRaisesRegex(ValueError, "route"):
-            gputree.set_config(route="fast")
-        tree = gputree.KDTree(np.random.default_rng(0).random((100, 2)))
-        with (
-            gputree.config_context(route="warp"),
-            self.assertRaisesRegex(ValueError, "cannot serve"),
-        ):
-            tree.query(np.zeros(2), 3, p=1)
 
 
 if __name__ == "__main__":

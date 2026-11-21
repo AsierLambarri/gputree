@@ -90,11 +90,8 @@ class Preservation(unittest.TestCase):
             points = rng.random((2000, 3)).astype(dtype)
             queries = rng.random((40, 3)).astype(dtype)
             with self.subTest(dtype=dtype):
-                for route in ("host", "warp", "thread"):
-                    with gputree.config_context(route=route):
-                        tree = gputree.KDTree(points)
-                        self.assertEqual(tree.query(queries, 3)[0].dtype, dtype)
                 tree = gputree.KDTree(points)
+                self.assertEqual(tree.query(queries, 3)[0].dtype, dtype)
                 self.assertEqual(tree.data.dtype, dtype)
                 distances = gpu.device_query(tree, cp.asarray(queries), k=2)[0]
                 self.assertEqual(distances.dtype, dtype)

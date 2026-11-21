@@ -68,9 +68,8 @@ def main():
             lambda device=device: gputree.KDTree(device), 5
         )
     # A build that includes the upload of host data.
-    with gputree.config_context(host_fallback=False):
-        data = rng.random((1 << 20, 6)).astype(np.float32)
-        out["build_upload_1M_6"] = ms(lambda: gputree.KDTree(cuda.to_device(data)), 5)
+    data = rng.random((1 << 20, 6)).astype(np.float32)
+    out["build_upload_1M_6"] = ms(lambda: gputree.KDTree(cuda.to_device(data)), 5)
     # Resident queries.
     for n, m in ((65536, 6), (1 << 20, 6), (65536, 3)):
         data = rng.random((n, m)).astype(np.float32)
@@ -85,18 +84,16 @@ def main():
             out[f"radius_{n}_{m}_{batch}"] = ms(
                 lambda tree=tree, q=q, r=r: gpu.device_query_radius(tree, q, r)
             )
-    # Host API and small-call latency (GPU forced and automatic).
+    # Host API and small-call latency.
     data = rng.random((65536, 6)).astype(np.float32)
     tree = gputree.KDTree(data)
     for batch in (1, 32, 512):
         q = rng.random((batch, 6)).astype(np.float32)
         dq = cuda.to_device(q)
-        with gputree.config_context(host_fallback=False):
-            out[f"small_host_gpu_q{batch}"] = ms(lambda q=q: tree.query(q, 4), 25)
-            out[f"small_radius_gpu_q{batch}"] = ms(
-                lambda q=q: tree.query_radius(q, 0.1), 25
-            )
-        out[f"small_host_auto_q{batch}"] = ms(lambda q=q: tree.query(q, 4), 25)
+        out[f"small_host_gpu_q{batch}"] = ms(lambda q=q: tree.query(q, 4), 25)
+        out[f"small_radius_gpu_q{batch}"] = ms(
+            lambda q=q: tree.query_radius(q, 0.1), 25
+        )
         out[f"small_device_q{batch}"] = ms(
             lambda dq=dq: gpu.device_query(tree, dq, k=4), 25
         )

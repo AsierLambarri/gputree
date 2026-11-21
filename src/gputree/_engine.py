@@ -4,21 +4,20 @@ The public classes in :mod:`gputree.kd_tree` and :mod:`gputree.sklearn`
 validate arguments and format results. They delegate everything else to one
 :class:`Engine`, which owns
 
-* the box tree (:mod:`gputree._box_tree`), built on the GPU, or on the CPU
-  for small host inputs and uploaded on first GPU use,
+* the box tree (:mod:`gputree._box_tree`), built on the GPU, or restored
+  from a pickle on the host and uploaded on first use,
 * stream ordering and the lifetime of buffers used by queued work,
 * lazily derived data: host copies and the original order,
-* the choice of search route for every call (:mod:`gputree._routing`).
+* the searches (:mod:`gputree._stack_search`), which all run on the GPU.
 """
 
 import threading
 
 import numpy as np
 
-from . import _leaf_search, _stack_search, _thread_search
+from . import _stack_search
 from ._box_tree import build_tree_host, leaf_depth, leaf_ranges
 from ._build import bounding_box, build_tree, device_view, make_box_tree
-from ._config import get_config
 from ._device import (
     as_host,
     check_device,
@@ -34,14 +33,10 @@ from ._device import (
     to_host,
 )
 from ._radius_search import RadiusSearchMixin
-from ._routing import nearest_route
 from ._streams import StreamOrderingMixin
 from ._validation import as_points, check_disjoint, check_output
 
 PICKLE_VERSION = 2
-
-HOST_BUILD_LIMIT = 2**13
-"""Largest tree built on the CPU from host data while the host fallback is on."""
 
 
 class Engine(StreamOrderingMixin, RadiusSearchMixin):
@@ -55,24 +50,8 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
     """
 
     def __init__(self, data):
-        """Validate the input and build the tree on the CPU or the GPU."""
-        source = as_points(data)
-        if isinstance(source, np.ndarray) and builds_on_host(len(source)):
-            self._build_on_host(source)
-        else:
-            self._build_on_device(ensure_device(source))
-
-    def _build_on_host(self, source):
-        """Build a small tree from host data on the CPU.
-
-        The GPU copy is made the first time a GPU route needs it.
-        """
-        if not np.isfinite(source).all():
-            raise ValueError("data must contain only finite coordinates")
-        self._install(host=build_tree_host(np.ascontiguousarray(source)))
-
-    def _build_on_device(self, source):
-        """Build the tree on the GPU and keep it there."""
+        """Validate the input and build the tree on the GPU."""
+        source = ensure_device(as_points(data))
         check_device(current_device().device_id)
         stream = default_stream()
         lower, upper, finite = bounding_box(source, stream)
@@ -150,7 +129,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         return self._derived("original_points", stream, build)
 
     def host_arrays(self):
-        """Return host copies of the six view arrays for the CPU route."""
+        """Return host copies of the six view arrays, as pickled."""
         with self._lock:
             arrays = self._host_arrays
         if arrays is None:
@@ -203,54 +182,26 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
             Missing neighbors have distance ``inf`` and index ``-1``.
         counts : array of int64, shape (q,)
         """
-        on_host = isinstance(queries, np.ndarray)
-        route = nearest_route(self.n, len(queries), self.m, k, p, on_host=on_host)
-        if route == "host":
-            distances, indices, counts = _thread_search.nearest_host(
-                *self.host_arrays(), queries, k, bound, p
-            )
-            return distances.astype(self.dtype, copy=False), indices, counts
-
         stream = self.use_stream(stream)
         device_queries = ensure_device(queries, stream)
         distances, indices, counts = self._nearest_outputs(
             len(queries), k, out, device_queries, stream
         )
-        self._nearest_device(
-            route, device_queries, k, p, bound, distances, indices, counts, stream
-        )
-        self.retain(stream, queries, device_queries, distances, indices, counts)
-        if on_host:
-            return tuple(
-                to_host(array, stream) for array in (distances, indices, counts)
-            )
-        return distances, indices, counts
-
-    def _nearest_device(
-        self, route, queries, k, p, bound, distances, indices, counts, stream
-    ):
-        """Run a k-NN batch on the device with the given route."""
-        if route == "warp":
-            _leaf_search.nearest(
-                self.box_tree(),
-                queries,
-                k,
-                bound,
-                distances,
-                indices,
-                counts,
-                stream,
-            )
-            return
         # Rank in float64 when the heap lives in the output row (k > 64).
         work = distances
         if _stack_search.ranks_in_output(k) and distances.dtype != np.float64:
             work = empty(distances.shape, np.float64, stream=stream)
         _stack_search.nearest(
-            self.box_tree(), queries, k, bound, p, work, indices, counts, stream
+            self.box_tree(), device_queries, k, bound, p, work, indices, counts, stream
         )
         if work is not distances:
             copy(work.reshape(-1), distances.reshape(-1), stream)
+        self.retain(stream, queries, device_queries, distances, indices, counts)
+        if isinstance(queries, np.ndarray):
+            return tuple(
+                to_host(array, stream) for array in (distances, indices, counts)
+            )
+        return distances, indices, counts
 
     def _nearest_outputs(self, n_queries, k, out, queries, stream):
         """Allocate or validate the ``(distances, indices, counts)`` k-NN outputs."""
@@ -279,7 +230,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
     def __setstate__(self, state):
         """Restore a pickled tree.
 
-        The arrays stay on the host until a GPU route needs them. Version 1
+        The arrays stay on the host until a search needs them. Version 1
         states also hold the construction options and a bounding box, which
         are ignored.
         """
@@ -294,16 +245,6 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
             data[ids] = points
             arrays = build_tree_host(data)
         self._install(host=tuple(arrays))
-
-
-def builds_on_host(n_points):
-    """Whether a tree of ``n_points`` from host data is built on the CPU."""
-    config = get_config()
-    return (
-        n_points <= HOST_BUILD_LIMIT
-        and config["host_fallback"]
-        and config["route"] in ("auto", "host")
-    )
 
 
 __all__ = ["Engine"]

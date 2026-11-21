@@ -1,7 +1,7 @@
 """Shared helpers for the gputree tests.
 
 The oracle searches by brute force with the same float64 distance function
-as the library, so every route must match it exactly, including the order of
+as the library, so every search must match it exactly, including the order of
 equal distances (by original index).
 """
 
@@ -13,8 +13,6 @@ from numba import cuda, njit
 from numba.core.errors import NumbaPerformanceWarning
 
 from gputree._arithmetic import distance
-
-ROUTES = ("host", "warp", "thread")
 
 
 def require_gpu(test_case):

@@ -14,7 +14,6 @@ import gputree
 from _support import brute_nearest, brute_radius, require_gpu, tricky_points
 from gputree import cuda as gpu
 from gputree._device import pointer
-from gputree._routing import nearest_route, radius_route
 
 K = 5
 
@@ -241,12 +240,6 @@ class DeviceBatches(unittest.TestCase):
                 view = gpu.device_view(tree, stream)
                 self.assertEqual(view.points.shape, self.data.shape)
 
-    def test_explain(self):
-        self.assertEqual(gpu.explain(self.tree, "nearest", 300, k=4), "warp")
-        self.assertEqual(gpu.explain(self.tree, "nearest", 300, k=100), "thread")
-        self.assertEqual(gpu.explain(self.tree, "radius", 10, on_host=True), "host")
-        self.assertEqual(gpu.explain(self.tree, "radius", 300, p=1.0), "thread")
-
 
 NO_CUPY_SCRIPT = """
 import sys
@@ -276,65 +269,6 @@ class WithoutCupy(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr[-2000:])
-
-
-class SpatialQueryOrder(unittest.TestCase):
-    """Sorting queries by home leaf must not change any result."""
-
-    def test_reordered_radius_matches_plain(self):
-        require_gpu(self)
-        from gputree import _leaf_search
-        from gputree._device import as_stream
-
-        stream = as_stream()
-
-        rng = np.random.default_rng(3)
-        data = rng.random((5000, 4)).astype(np.float32)
-        queries = rng.random((700, 4)).astype(np.float32)
-        tree = gputree.KDTree(data)
-        radius = 0.3
-        plain = gpu.device_query_radius(tree, cp.asarray(queries), radius)
-        plain = [cp.asnumpy(cp.asarray(a)) for a in plain]
-        saved = (_leaf_search.ORDER_MIN_POINTS, dict(_leaf_search.ORDER_MIN_QUERIES))
-        _leaf_search.ORDER_MIN_POINTS = 1
-        _leaf_search.ORDER_MIN_QUERIES.update({False: 1, True: 1})
-        try:
-            order = _leaf_search._reorder(
-                tree._engine.box_tree(), cuda.to_device(queries), stream
-            )
-            self.assertIsNotNone(order)
-            reordered = gpu.device_query_radius(tree, cp.asarray(queries), radius)
-        finally:
-            _leaf_search.ORDER_MIN_POINTS, orders = saved
-            _leaf_search.ORDER_MIN_QUERIES.update(orders)
-        for a, b in zip(plain, reordered, strict=True):
-            np.testing.assert_array_equal(a, cp.asnumpy(cp.asarray(b)))
-
-
-class RouteChoice(unittest.TestCase):
-    """The automatic route for Euclidean k-NN on the GPU."""
-
-    def test_thread_route_for_large_batches_in_few_dimensions(self):
-        cases = (
-            (2048, 3, 1, "warp"),
-            (1 << 14, 3, 1, "thread"),
-            (1 << 14, 6, 1, "thread"),
-            (1 << 14, 8, 1, "warp"),
-            (1 << 14, 2, 8, "thread"),
-            (1 << 14, 3, 16, "warp"),
-            (1 << 17, 3, 16, "thread"),
-            (1 << 17, 6, 16, "warp"),
-            (1 << 20, 6, 16, "thread"),
-            (1 << 20, 3, 17, "warp"),
-            (1 << 20, 3, 64, "warp"),
-        )
-        for n_queries, dimensions, k, route in cases:
-            with self.subTest(n_queries=n_queries, dimensions=dimensions, k=k):
-                found = nearest_route(
-                    1 << 20, n_queries, dimensions, k, 2.0, on_host=False
-                )
-                self.assertEqual(found, route)
-        self.assertEqual(radius_route(1 << 20, 1 << 20, 2, 2.0, on_host=False), "warp")
 
 
 if __name__ == "__main__":

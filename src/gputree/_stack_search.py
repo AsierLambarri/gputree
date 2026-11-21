@@ -1,4 +1,4 @@
-"""Thread searches over the box tree with a short stack (the ``thread`` route).
+"""GPU searches over the box tree: one thread per query with a short stack.
 
 One CUDA thread answers one query. The walk goes to the child on the query's
 side of every split plane and pushes the other child, with the query's offset
@@ -7,14 +7,13 @@ A popped child is skipped when its offset exceeds the cutoff, which shrinks as
 neighbors are found, and once the cutoff is finite a child taken from the stack
 is also skipped when it lies above the leaves and its tight box is out of reach.
 Buckets of a few points are scanned with the same screens and exact float64
-distances as the other routes, and k-NN candidates are ranked by
-``(distance, original index)``, so every route returns identical results.
+distances as the device functions of :mod:`gputree._traversal`, and k-NN
+candidates are ranked by ``(distance, original index)``, so both return
+identical results.
 
 Kernels are compiled for each dimension, so the screening loops are unrolled.
 Up to 64 k-NN candidates stay in per-thread memory; more are ranked in the
-output row. Batches of at least :data:`ORDER_MIN_QUERIES` queries, except k-NN
-with ``k = 1``, are sorted by home leaf first (:func:`plan`), so the threads of
-a warp walk nearby paths.
+output row.
 """
 
 from functools import cache
@@ -33,7 +32,6 @@ from ._arithmetic import (
 )
 from ._box_tree import bucket_depth, leaf_count, leaf_start
 from ._device import as_numba, launch_kernel
-from ._leaf_search import _box_gap, _point_gap, spatial_order
 from ._traversal import (
     _before,
     _inclusive_bound,
@@ -48,12 +46,6 @@ STACK_DEPTH = 32
 
 THREADS = 128
 """Threads per block."""
-
-ORDER_MIN_QUERIES = 1 << 18
-"""Smallest batch sorted by home leaf.
-
-Sorting gives no gain at 131,072 queries and a gain at 1,048,576.
-"""
 
 
 def _capacity(k):
@@ -71,6 +63,33 @@ def ranks_in_output(k):
 
 
 # Screens ---------------------------------------------------------------------------
+
+
+@cuda.jit(device=True, inline=True)
+def _point_gap(points, row, point, dimensions):
+    """Return the screened squared distance between a packed point and ``point``."""
+    total = narrow(points, point, 0.0)
+    for axis in range(dimensions):
+        delta = narrow(points, point, point[axis]) - narrow(
+            points, point, points[row, axis]
+        )
+        total += delta * delta
+    return total
+
+
+@cuda.jit(device=True, inline=True)
+def _box_gap(lower, upper, box, point, points, dimensions):
+    """Return the screened squared distance from ``point`` to a box."""
+    total = narrow(points, point, 0.0)
+    for axis in range(dimensions):
+        coordinate = narrow(points, point, point[axis])
+        gap = max(
+            narrow(points, point, lower[axis, box]) - coordinate,
+            coordinate - narrow(points, point, upper[axis, box]),
+        )
+        if gap > 0:
+            total += gap * gap
+    return total
 
 
 @cuda.jit(device=True, inline=True)
@@ -294,8 +313,8 @@ def _radius_walk(tree, point, r, p, dimensions, nodes, gaps, write, output, star
 
 
 @cache
-def _nearest_kernel(dimensions, dtype, slots, ordered):
-    """Return the k-NN kernel for one dimension, dtype, candidate capacity and order."""
+def _nearest_kernel(dimensions, dtype, slots):
+    """Return the k-NN kernel for one dimension, dtype and candidate capacity."""
     element = from_dtype(dtype)
     local_slots = max(slots, 1)
 
@@ -311,7 +330,6 @@ def _nearest_kernel(dimensions, dtype, slots, ordered):
         buckets,
         depth,
         queries,
-        order,
         k,
         bound,
         p,
@@ -320,10 +338,9 @@ def _nearest_kernel(dimensions, dtype, slots, ordered):
         counts,
     ):
         """Thread-per-query k-NN search."""
-        slot = cuda.grid(1)
-        if slot >= queries.shape[0]:
+        query = cuda.grid(1)
+        if query >= queries.shape[0]:
             return
-        query = order[slot] if ordered else slot
         point = queries[query]
         tree = (
             points,
@@ -386,8 +403,8 @@ def _nearest_kernel(dimensions, dtype, slots, ordered):
 
 
 @cache
-def _count_kernel(dimensions, dtype, ordered):
-    """Return the radius-count kernel for one dimension, dtype and order."""
+def _count_kernel(dimensions, dtype):
+    """Return the radius-count kernel for one dimension and dtype."""
     element = from_dtype(dtype)
 
     @cuda.jit(cache=True)
@@ -402,16 +419,14 @@ def _count_kernel(dimensions, dtype, ordered):
         buckets,
         depth,
         queries,
-        order,
         radii,
         p,
         counts,
     ):
         """Thread-per-query radius count."""
-        slot = cuda.grid(1)
-        if slot >= queries.shape[0]:
+        query = cuda.grid(1)
+        if query >= queries.shape[0]:
             return
-        query = order[slot] if ordered else slot
         tree = (
             points,
             ids,
@@ -442,8 +457,8 @@ def _count_kernel(dimensions, dtype, ordered):
 
 
 @cache
-def _fill_kernel(dimensions, dtype, ordered):
-    """Return the radius-list kernel for one dimension, dtype and order."""
+def _fill_kernel(dimensions, dtype):
+    """Return the radius-list kernel for one dimension and dtype."""
     element = from_dtype(dtype)
 
     @cuda.jit(cache=True)
@@ -458,17 +473,15 @@ def _fill_kernel(dimensions, dtype, ordered):
         buckets,
         depth,
         queries,
-        order,
         radii,
         p,
         offsets,
         output,
     ):
         """Thread-per-query radius listing; nothing is written on overflow."""
-        slot = cuda.grid(1)
-        if slot >= queries.shape[0] or offsets[queries.shape[0]] > output.shape[0]:
+        query = cuda.grid(1)
+        if query >= queries.shape[0] or offsets[queries.shape[0]] > output.shape[0]:
             return
-        query = order[slot] if ordered else slot
         tree = (
             points,
             ids,
@@ -508,9 +521,7 @@ def _tree_arguments(index):
     depth = bucket_depth(n)
     if depth > 30:
         # Node numbers are int32 and the stack holds one entry per level.
-        raise OverflowError(
-            "the thread route supports trees of fewer than 2**33 points"
-        )
+        raise OverflowError("searches support trees of fewer than 2**33 points")
     return (
         points,
         ids,
@@ -529,13 +540,6 @@ def _blocks(n_queries):
     return (n_queries + THREADS - 1) // THREADS
 
 
-def plan(index, queries, stream):
-    """Return a query order by home leaf for large batches, else None."""
-    if len(queries) >= ORDER_MIN_QUERIES:
-        return spatial_order(index, queries, stream)
-    return None
-
-
 def nearest(index, queries, k, bound, p, distances, indices, counts, stream):
     """Find the ``k`` nearest neighbors of every query with one thread each.
 
@@ -544,18 +548,13 @@ def nearest(index, queries, k, bound, p, distances, indices, counts, stream):
     """
     if not len(queries):
         return
-    # Sorting never paid off for k = 1, whose walks are short.
-    order = plan(index, queries, stream) if k > 1 else None
-    kernel = _nearest_kernel(
-        queries.shape[1], queries.dtype, _capacity(k), order is not None
-    )
     launch_kernel(
-        kernel,
+        _nearest_kernel(queries.shape[1], queries.dtype, _capacity(k)),
         _blocks(len(queries)),
         THREADS,
         stream,
         *_tree_arguments(index),
-        *as_numba(queries, order if order is not None else counts),
+        *as_numba(queries),
         int(k),
         float(bound),
         float(p),
@@ -563,44 +562,36 @@ def nearest(index, queries, k, bound, p, distances, indices, counts, stream):
     )
 
 
-def count(index, queries, radii, p, counts, stream, order=None):
-    """Count the points within ``radii[i]`` of every query ``i``.
-
-    ``order`` is the result of :func:`plan`, computed when omitted.
-    """
+def count(index, queries, radii, p, counts, stream):
+    """Count the points within ``radii[i]`` of every query ``i``."""
     if not len(queries):
         return
-    if order is None:
-        order = plan(index, queries, stream)
     launch_kernel(
-        _count_kernel(queries.shape[1], queries.dtype, order is not None),
+        _count_kernel(queries.shape[1], queries.dtype),
         _blocks(len(queries)),
         THREADS,
         stream,
         *_tree_arguments(index),
-        *as_numba(queries, order if order is not None else counts, radii),
+        *as_numba(queries, radii),
         float(p),
         *as_numba(counts),
     )
 
 
-def fill(index, queries, radii, p, offsets, output, stream, order=None):
+def fill(index, queries, radii, p, offsets, output, stream):
     """Write the matches of every query ``i`` to ``output[offsets[i]:offsets[i + 1]]``.
 
     Nothing is written when ``offsets[-1]`` exceeds the size of ``output``.
-    ``order`` is the result of :func:`plan`, computed when omitted.
     """
     if not len(queries):
         return
-    if order is None:
-        order = plan(index, queries, stream)
     launch_kernel(
-        _fill_kernel(queries.shape[1], queries.dtype, order is not None),
+        _fill_kernel(queries.shape[1], queries.dtype),
         _blocks(len(queries)),
         THREADS,
         stream,
         *_tree_arguments(index),
-        *as_numba(queries, order if order is not None else offsets, radii),
+        *as_numba(queries, radii),
         float(p),
         *as_numba(offsets, output),
     )

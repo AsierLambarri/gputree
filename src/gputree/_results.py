@@ -1,7 +1,14 @@
-"""Sorting of CSR radius rows by index, with small Numba kernels."""
+"""Radius results: CSR rows sorted by index, match distances and typed lists.
 
-from numba import cuda, int64
+Rows are sorted and distances computed on the GPU by small Numba kernels.
+Host results are wrapped in Numba typed lists, as numba-kdtree returns them.
+"""
 
+import numpy as np
+from numba import cuda, int64, njit, prange, types
+from numba.typed import List
+
+from ._arithmetic import distance
 from ._device import as_numba, launch_kernel
 
 SORT_TILE = 2048
@@ -93,3 +100,52 @@ def sort_rows(offsets, indices, stream):
     arrays = as_numba(offsets, indices)
     launch_kernel(_sort_short_rows, (rows + 3) // 4, 128, stream, *arrays)
     launch_kernel(_sort_long_rows, rows, SORT_THREADS, stream, *arrays)
+
+
+@cuda.jit(cache=True)
+def _distances_kernel(points, queries, offsets, indices, p, distances):
+    """Compute the exact distance of every match of one query per thread."""
+    query = cuda.grid(1)
+    if query < queries.shape[0]:
+        point = queries[query]
+        for slot in range(offsets[query], offsets[query + 1]):
+            distances[slot] = distance(points, indices[slot], point, p)
+
+
+def match_distances(points, queries, offsets, indices, p, distances, stream):
+    """Write the float64 distance of every CSR match to its query into ``distances``.
+
+    ``points`` holds the coordinates in their original order.
+    """
+    if len(queries):
+        launch_kernel(
+            _distances_kernel,
+            (len(queries) + 127) // 128,
+            128,
+            stream,
+            *as_numba(points, queries, offsets, indices),
+            float(p),
+            *as_numba(distances),
+        )
+
+
+@njit(parallel=True, cache=True)
+def rows_to_list(flat, offsets):
+    """Split CSR rows into a Numba typed list of int64 arrays."""
+    n_rows = len(offsets) - 1
+    rows = List.empty_list(types.int64[::1], allocated=n_rows)
+    empty = np.empty(0, dtype=np.int64)
+    for _ in range(n_rows):
+        rows.append(empty)
+    for query in prange(n_rows):
+        rows[query] = flat[offsets[query] : offsets[query + 1]].copy()
+    return rows
+
+
+@njit(cache=True)
+def counts_to_list(counts):
+    """Wrap every count in a one-element int64 array, as numba-kdtree does."""
+    rows = List.empty_list(types.int64[::1])
+    for count in counts:
+        rows.append(np.array([count], dtype=np.int64))
+    return rows

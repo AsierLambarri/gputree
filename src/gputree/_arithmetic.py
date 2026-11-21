@@ -2,8 +2,9 @@
 
 gputree answers every query exactly. A distance that decides a result is
 computed by :func:`distance` in float64 with fused multiply-adds on both the
-CPU and the GPU, so the CPU fallback and every GPU route agree to the last
-bit. (Left alone, NVVM fuses some operations and LLVM on the CPU fuses none.)
+CPU and the GPU, so the GPU searches and the device functions compiled for the
+CPU agree to the last bit. (Left alone, NVVM fuses some operations and LLVM on
+the CPU fuses none.)
 
 Cheaper comparisons in the coordinate precision only *screen* candidates.
 A screen may keep a candidate that the exact test rejects, but it never

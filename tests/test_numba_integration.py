@@ -49,18 +49,13 @@ class CompiledCallers(unittest.TestCase):
                 [row.tolist() for row in got], [row.tolist() for row in want]
             )
 
-    def test_small_trees_on_the_cpu_and_large_ones_on_the_gpu(self):
+    def test_compiled_calls_match_python(self):
         rng = np.random.default_rng(61)
         for n, m, batch in ((500, 6, 500), (70000, 3, 40000)):
             data = rng.random((n, m)).astype(np.float32)
             tree = gputree.KDTree(data)
             queries = rng.random((batch, m)).astype(np.float32)
             with self.subTest(n=n):
-                self.check_against_python(tree, queries)
-            with (
-                self.subTest(n=n, fallback=False),
-                gputree.config_context(host_fallback=False),
-            ):
                 self.check_against_python(tree, queries)
 
     def test_construct_return_and_attributes(self):

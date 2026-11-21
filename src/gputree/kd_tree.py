@@ -2,14 +2,10 @@
 
 from math import inf
 
-import numpy as np
-
 from ._adapter import TreeAdapter
-from ._config import get_config
 from ._device import as_host
 from ._engine import Engine
-from ._routing import HOST_TREE_LIMIT
-from ._thread_search import counts_to_list
+from ._results import counts_to_list
 from ._validation import (
     as_queries,
     as_radii,
@@ -131,8 +127,7 @@ class KDTree(TreeAdapter):
             Accepted for compatibility; the search is always exact.
         return_sorted : bool, default=False
             Sort every row by original index. Otherwise the order within a
-            row is unspecified and can change with the batch size, because
-            different batch sizes may use different search routes.
+            row is unspecified.
         return_length : bool, default=False
             Return only the number of matches.
 
@@ -158,39 +153,6 @@ class KDTree(TreeAdapter):
     ):
         """Same as :meth:`query_radius`; every query runs in parallel."""
         return self.query_radius(X, r, p, eps, return_sorted, return_length)
-
-    def _njit_arrays(self):
-        """Return what ``@njit`` code needs to search on the CPU without the GIL.
-
-        The tree arrays are only included for small trees while the host
-        fallback is enabled; otherwise they are empty and compiled callers
-        always use the GPU.
-        """
-        engine = self._engine
-        config = get_config()
-        if (
-            engine.n
-            and engine.n <= HOST_TREE_LIMIT
-            and config["host_fallback"]
-            and config["route"] in ("auto", "host")
-        ):
-            points, ids, lower, upper, split_axes, split_values = engine.host_arrays()
-        else:
-            points = np.empty((0, engine.m), dtype=engine.dtype)
-            ids = np.empty(0, dtype=np.int64)
-            lower = upper = np.empty((engine.m, 0), dtype=engine.dtype)
-            split_axes = np.empty(0, dtype=np.int32)
-            split_values = np.empty(0, dtype=engine.dtype)
-        return (
-            engine.n,
-            engine.m,
-            np.ascontiguousarray(points),
-            ids,
-            np.ascontiguousarray(lower),
-            np.ascontiguousarray(upper),
-            split_axes,
-            split_values,
-        )
 
 
 KDTreeType = KDTree

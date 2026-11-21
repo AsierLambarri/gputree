@@ -171,8 +171,7 @@ def as_radii(r, batch_shape, p, *, device, keep_sign=False, stream=None):
     values convert to float64 exactly. Integer, boolean and complex arrays
     are rejected. The magnitude is used for the Euclidean norm, like
     numba-kdtree. With ``keep_sign``, negative radii match nothing instead,
-    like scikit-learn; they become NaN, which every search route treats as
-    empty. Device radii of the batch's size stay on the device; anything else
+    like scikit-learn; they become NaN, which every search treats as empty. Device radii of the batch's size stay on the device; anything else
     is prepared on the host and uploaded on ``stream`` when ``device`` is set.
     """
     dtype = getattr(r, "dtype", None)
