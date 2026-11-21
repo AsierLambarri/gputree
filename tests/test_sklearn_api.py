@@ -5,7 +5,6 @@ import unittest
 import numpy as np
 from scipy.spatial import KDTree as SciPyKDTree
 
-import gputree
 from _support import brute_radius, require_gpu
 from gputree.sklearn import KDTree as GPUSklearnKDTree
 
