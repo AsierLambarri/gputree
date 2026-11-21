@@ -25,7 +25,7 @@ sorting, the CPU route) is recovered from it with
 
 ## How I'd proceed, briefly
 
-1. **Freeze what works.** Keep the box-tree build, the public API, and exact results (float64 final distances, ties broken by index). The norm split was dropped: the lean kernel will be compiled per norm from the start.
+1. **Freeze what works.** Keep the box-tree build, the public API, and exact results (float64 final distances, ties broken by index). The norm split was dropped: kernels take the norm at run time.
 2. **Strip the query side down to one GPU path.** Every query goes through one fused thread-per-query traversal. The warp route, the grouped radius, query sorting and the automatic CPU route come out of the code; git keeps them, and each comes back later only if it wins a measured case. The public device functions stay.
 3. **Copy cudaKDTree's structure.** Write one generic walk with a pluggable result handler: closest point, k-NN heap, radius count, radius fill. Compile it per dimension, dtype, norm and handler. That leaves one module, one walk, four small handlers, and no routing.
 4. **Make it lean by design, aiming for ≤ 40 registers** (full occupancy on the 4060):

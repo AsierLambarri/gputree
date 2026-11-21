@@ -1,21 +1,27 @@
 """GPU searches over the box tree: one thread per query with a short stack.
 
-One CUDA thread answers one query. The walk goes to the child on the query's
-side of every split plane and pushes the other child, with the query's offset
-from the plane, on a per-thread stack that holds at most one entry per level.
-A popped child is skipped when its offset exceeds the cutoff, which shrinks as
-neighbors are found, and once the cutoff is finite a child taken from the stack
-is also skipped when it lies above the leaves and its tight box is out of reach.
-Buckets of a few points are scanned with the same screens and exact float64
-distances as the device functions of :mod:`gputree._traversal`, and k-NN
-candidates are ranked by ``(distance, original index)``, so both return
-identical results.
+The walk is the stack-based traversal of cudaKDTree, on the split planes of
+the box tree. One CUDA thread answers one query. It goes to the child on the
+query's side of every split plane and pushes the other child, with the
+query's offset from the plane, on a stack that holds at most one entry per
+level. A popped child is skipped when its offset exceeds the cutoff, which
+shrinks as neighbors are found. The walk ends at buckets of a few points.
+
+:func:`_next_bucket` is the walk. Each search loops over the buckets it
+returns and decides what to do with their points: :func:`_closest` keeps the
+nearest point, :func:`_k_nearest` ranks ``k`` points in a heap, and
+:func:`_within` counts or lists the points within a radius. Points are first
+screened in the coordinate precision and then measured exactly in float64,
+and k-NN candidates are ranked by ``(distance, original index)``, as in the
+device functions of :mod:`gputree._traversal`, so both return identical
+results.
 
 Kernels are compiled for each dimension, so the screening loops are unrolled.
 Up to 64 k-NN candidates stay in per-thread memory; more are ranked in the
 output row.
 """
 
+from collections import namedtuple
 from functools import cache
 from math import inf
 
@@ -30,16 +36,9 @@ from ._arithmetic import (
     plane_threshold,
     screened_norm,
 )
-from ._box_tree import bucket_depth, leaf_count, leaf_start
+from ._box_tree import bucket_depth, leaf_start
 from ._device import as_numba, launch_kernel
-from ._traversal import (
-    _before,
-    _inclusive_bound,
-    _push,
-    _radius_limit,
-    _sift_down,
-    screened_box_norm,
-)
+from ._traversal import _before, _inclusive_bound, _push, _radius_limit, _sift_down
 
 STACK_DEPTH = 32
 """Pending children per thread: one per level of a tree of fewer than 2**33 points."""
@@ -47,11 +46,12 @@ STACK_DEPTH = 32
 THREADS = 128
 """Threads per block."""
 
+_Tree = namedtuple("_Tree", ["points", "ids", "split_axes", "split_values", "depth"])
+"""The tree arrays a search reads, and the number of split levels above the buckets."""
+
 
 def _capacity(k):
-    """Return the per-thread candidate slots for ``k`` neighbors (0: the output row)."""
-    if k == 1:
-        return 1
+    """Return the per-thread heap slots for ``k`` neighbors (0: the output row)."""
     if k <= 16:
         return 16
     return 64 if k <= 64 else 0
@@ -66,46 +66,17 @@ def ranks_in_output(k):
 
 
 @cuda.jit(device=True, inline=True)
-def _point_gap(points, row, point, dimensions):
-    """Return the screened squared distance between a packed point and ``point``."""
-    total = narrow(points, point, 0.0)
-    for axis in range(dimensions):
-        delta = narrow(points, point, point[axis]) - narrow(
-            points, point, points[row, axis]
-        )
-        total += delta * delta
-    return total
-
-
-@cuda.jit(device=True, inline=True)
-def _box_gap(lower, upper, box, point, points, dimensions):
-    """Return the screened squared distance from ``point`` to a box."""
-    total = narrow(points, point, 0.0)
-    for axis in range(dimensions):
-        coordinate = narrow(points, point, point[axis])
-        gap = max(
-            narrow(points, point, lower[axis, box]) - coordinate,
-            coordinate - narrow(points, point, upper[axis, box]),
-        )
-        if gap > 0:
-            total += gap * gap
-    return total
-
-
-@cuda.jit(device=True, inline=True)
-def _point_measure(points, row, point, p, dimensions):
+def _screen(points, row, point, p, dimensions):
     """Return the screened measure of ``points[row]``, squared for ``p = 2``."""
     if p == 2.0:
-        return _point_gap(points, row, point, dimensions)
+        total = narrow(points, point, 0.0)
+        for axis in range(dimensions):
+            delta = narrow(points, point, point[axis]) - narrow(
+                points, point, points[row, axis]
+            )
+            total += delta * delta
+        return total
     return screened_norm(points, row, point, p)
-
-
-@cuda.jit(device=True, inline=True)
-def _box_measure(lower, upper, node, point, points, p, dimensions):
-    """Return the screened measure of the gap from ``point`` to box ``node``."""
-    if p == 2.0:
-        return _box_gap(lower, upper, node, point, points, dimensions)
-    return screened_box_norm(lower, upper, node, point, p)
 
 
 @cuda.jit(device=True, inline=True)
@@ -130,39 +101,29 @@ def _inner(points, point, limit, p):
 @cuda.jit(device=True, inline=True)
 def _start(tree, point, nodes, gaps):
     """Push the root and return the stack size, 0 for an empty tree."""
-    points, ids = tree[0], tree[1]
     nodes[0] = 1
-    gaps[0] = narrow(points, point, 0.0)
-    return 1 if ids.shape[0] > 0 else 0
+    gaps[0] = narrow(tree.points, point, 0.0)
+    return 1 if tree.ids.shape[0] > 0 else 0
 
 
 @cuda.jit(device=True, inline=True)
-def _next_bucket(tree, point, p, dimensions, nodes, gaps, top, outer, plane, bounded):
+def _next_bucket(tree, point, nodes, gaps, top, plane):
     """Return ``(bucket, top)``: the next bucket to scan, or 0 when the walk is over.
 
-    ``tree`` is the tuple of :func:`_tree_arguments`. Pending children whose
-    plane offset now exceeds ``plane`` are skipped. Once ``bounded`` (the cutoff
-    is finite), a popped node above the leaves is also skipped when its box is
-    out of reach. Going down, the far child of every split within ``plane`` is
-    pushed with its offset, and the walk continues on the query's side.
+    Pending children whose plane offset exceeds ``plane`` are skipped. Going
+    down, the far child of every split within ``plane`` is pushed with its
+    offset, and the walk continues on the query's side.
     """
-    points, _, lower, upper, split_axes, split_values, boxed, buckets, _ = tree
+    points = tree.points
+    buckets = int64(1) << tree.depth
     while top > 0:
         top -= 1
         if gaps[top] > plane:
             continue
         node = int64(nodes[top])
-        if (
-            bounded
-            and node < boxed
-            and _box_measure(lower, upper, node, point, points, p, dimensions) > outer
-        ):
-            continue
-        while True:
-            if node >= buckets:
-                return node, top
-            offset = narrow(points, point, point[split_axes[node]]) - narrow(
-                points, point, split_values[node]
+        while node < buckets:
+            offset = narrow(points, point, point[tree.split_axes[node]]) - narrow(
+                points, point, tree.split_values[node]
             )
             near = 2 * node + (1 if offset >= 0 else 0)
             gap = abs(offset)
@@ -171,44 +132,41 @@ def _next_bucket(tree, point, p, dimensions, nodes, gaps, top, outer, plane, bou
                 gaps[top] = gap
                 top += 1
             node = near
+        return node, top
     return int64(0), top
 
 
 @cuda.jit(device=True, inline=True)
-def _bucket_rows(tree, bucket, n):
+def _bucket_rows(tree, bucket):
     """Return the packed rows ``(start, stop)`` of ``bucket``, a node number."""
-    _, _, _, _, _, _, _, buckets, depth = tree
-    first = bucket - buckets
-    return leaf_start(first, n, depth), leaf_start(first + 1, n, depth)
+    n = tree.ids.shape[0]
+    first = bucket - (int64(1) << tree.depth)
+    return leaf_start(first, n, tree.depth), leaf_start(first + 1, n, tree.depth)
 
 
 # Searches --------------------------------------------------------------------------
 
 
 @cuda.jit(device=True, inline=True)
-def _nearest_one(tree, point, bound, p, dimensions, nodes, gaps):
+def _closest(tree, point, bound, p, dimensions, nodes, gaps):
     """Return ``(distance, index)`` of the nearest point.
 
     Same rules as :func:`gputree._traversal.nearest`.
     """
-    points, ids = tree[0], tree[1]
-    n = ids.shape[0]
+    points, ids = tree.points, tree.ids
     limit, inclusive = _inclusive_bound(bound, p)
     best = inf
     best_index = int64(-1)
     outer = _outer(points, point, limit, p)
     plane = plane_threshold(points, point, limit)
-    bounded = plane < inf
     top = _start(tree, point, nodes, gaps)
     while True:
-        bucket, top = _next_bucket(
-            tree, point, p, dimensions, nodes, gaps, top, outer, plane, bounded
-        )
+        bucket, top = _next_bucket(tree, point, nodes, gaps, top, plane)
         if bucket == 0:
             return best, best_index
-        start, stop = _bucket_rows(tree, bucket, n)
+        start, stop = _bucket_rows(tree, bucket)
         for row in range(start, stop):
-            if _point_measure(points, row, point, p, dimensions) > outer:
+            if _screen(points, row, point, p, dimensions) > outer:
                 continue
             candidate = distance(points, row, point, p)
             index = ids[row]
@@ -220,11 +178,10 @@ def _nearest_one(tree, point, bound, p, dimensions, nodes, gaps):
                 best_index = index
                 outer = _outer(points, point, best, p)
                 plane = plane_threshold(points, point, best)
-                bounded = plane < inf
 
 
 @cuda.jit(device=True, inline=True)
-def _rank(
+def _k_nearest(
     tree, point, k, bound, p, dimensions, nodes, gaps, heap_distances, heap_indices
 ):
     """Rank the ``k`` nearest points into a heap and return how many were found.
@@ -233,23 +190,19 @@ def _rank(
     entries of the heap arrays hold the neighbors in ascending
     ``(distance, index)`` order.
     """
-    points, ids = tree[0], tree[1]
-    n = ids.shape[0]
+    points, ids = tree.points, tree.ids
     limit, inclusive = _inclusive_bound(bound, p)
     outer = _outer(points, point, limit, p)
     plane = plane_threshold(points, point, limit)
-    bounded = plane < inf
     found = 0
-    top = _start(tree, point, nodes, gaps) if k > 0 else 0
+    top = _start(tree, point, nodes, gaps)
     while True:
-        bucket, top = _next_bucket(
-            tree, point, p, dimensions, nodes, gaps, top, outer, plane, bounded
-        )
+        bucket, top = _next_bucket(tree, point, nodes, gaps, top, plane)
         if bucket == 0:
             break
-        start, stop = _bucket_rows(tree, bucket, n)
+        start, stop = _bucket_rows(tree, bucket)
         for row in range(start, stop):
-            if _point_measure(points, row, point, p, dimensions) > outer:
+            if _screen(points, row, point, p, dimensions) > outer:
                 continue
             candidate = distance(points, row, point, p)
             if not (candidate < limit or (inclusive and candidate == limit)):
@@ -265,7 +218,6 @@ def _rank(
             if found == k:
                 outer = _outer(points, point, heap_distances[0], p)
                 plane = plane_threshold(points, point, heap_distances[0])
-                bounded = plane < inf
     # Heap sort: repeatedly move the largest remaining entry to the end.
     for end in range(found - 1, 0, -1):
         heap_distances[0], heap_distances[end] = heap_distances[end], heap_distances[0]
@@ -275,32 +227,28 @@ def _rank(
 
 
 @cuda.jit(device=True, inline=True)
-def _radius_walk(tree, point, r, p, dimensions, nodes, gaps, write, output, start):
+def _within(tree, point, r, p, dimensions, nodes, gaps, write, output, start):
     """Count the points within ``r`` of ``point``; with ``write`` also list them.
 
     Matches go to ``output[start:]`` in visiting order. Same rules as
     :func:`gputree._traversal.radius_count`.
     """
-    points, ids = tree[0], tree[1]
-    n = ids.shape[0]
+    points, ids = tree.points, tree.ids
     radius = _radius_limit(r, p)
-    if not radius >= 0.0 or n == 0:
+    if not radius >= 0.0:
         return 0
     outer = _outer(points, point, radius, p)
     inner = _inner(points, point, radius, p)
     plane = plane_threshold(points, point, radius)
-    bounded = plane < inf
     found = 0
     top = _start(tree, point, nodes, gaps)
     while True:
-        bucket, top = _next_bucket(
-            tree, point, p, dimensions, nodes, gaps, top, outer, plane, bounded
-        )
+        bucket, top = _next_bucket(tree, point, nodes, gaps, top, plane)
         if bucket == 0:
             return found
-        first, stop = _bucket_rows(tree, bucket, n)
+        first, stop = _bucket_rows(tree, bucket)
         for row in range(first, stop):
-            screened = _point_measure(points, row, point, p, dimensions)
+            screened = _screen(points, row, point, p, dimensions)
             if screened > outer:
                 continue
             if screened < inner or distance(points, row, point, p) <= radius:
@@ -313,8 +261,44 @@ def _radius_walk(tree, point, r, p, dimensions, nodes, gaps, write, output, star
 
 
 @cache
-def _nearest_kernel(dimensions, dtype, slots):
-    """Return the k-NN kernel for one dimension, dtype and candidate capacity."""
+def _closest_kernel(dimensions, dtype):
+    """Return the nearest-point kernel for one dimension and dtype."""
+    element = from_dtype(dtype)
+
+    @cuda.jit(cache=True)
+    def search(
+        points,
+        ids,
+        split_axes,
+        split_values,
+        depth,
+        queries,
+        bound,
+        p,
+        distances,
+        indices,
+        counts,
+    ):
+        """Find the nearest point of every query, one thread each."""
+        query = cuda.grid(1)
+        if query >= queries.shape[0]:
+            return
+        tree = _Tree(points, ids, split_axes, split_values, depth)
+        nodes = cuda.local.array(STACK_DEPTH, int32)
+        gaps = cuda.local.array(STACK_DEPTH, element)
+        best, best_index = _closest(
+            tree, queries[query], bound, p, dimensions, nodes, gaps
+        )
+        distances[query, 0] = best
+        indices[query, 0] = best_index
+        counts[query] = 1 if best_index >= 0 else 0
+
+    return search
+
+
+@cache
+def _k_nearest_kernel(dimensions, dtype, slots):
+    """Return the k-NN kernel for one dimension, dtype and heap capacity."""
     element = from_dtype(dtype)
     local_slots = max(slots, 1)
 
@@ -322,12 +306,8 @@ def _nearest_kernel(dimensions, dtype, slots):
     def search(
         points,
         ids,
-        lower,
-        upper,
         split_axes,
         split_values,
-        boxed,
-        buckets,
         depth,
         queries,
         k,
@@ -337,34 +317,16 @@ def _nearest_kernel(dimensions, dtype, slots):
         indices,
         counts,
     ):
-        """Thread-per-query k-NN search."""
+        """Find the ``k`` nearest neighbors of every query, one thread each."""
         query = cuda.grid(1)
         if query >= queries.shape[0]:
             return
+        tree = _Tree(points, ids, split_axes, split_values, depth)
         point = queries[query]
-        tree = (
-            points,
-            ids,
-            lower,
-            upper,
-            split_axes,
-            split_values,
-            boxed,
-            buckets,
-            depth,
-        )
         nodes = cuda.local.array(STACK_DEPTH, int32)
         gaps = cuda.local.array(STACK_DEPTH, element)
-        if slots == 1:
-            best, best_index = _nearest_one(
-                tree, point, bound, p, dimensions, nodes, gaps
-            )
-            distances[query, 0] = best
-            indices[query, 0] = best_index
-            counts[query] = 1 if best_index >= 0 else 0
-            return
         if slots == 0:
-            found = _rank(
+            found = _k_nearest(
                 tree,
                 point,
                 k,
@@ -379,7 +341,7 @@ def _nearest_kernel(dimensions, dtype, slots):
         else:
             heap_distances = cuda.local.array(local_slots, float64)
             heap_indices = cuda.local.array(local_slots, int64)
-            found = _rank(
+            found = _k_nearest(
                 tree,
                 point,
                 k,
@@ -408,39 +370,15 @@ def _count_kernel(dimensions, dtype):
     element = from_dtype(dtype)
 
     @cuda.jit(cache=True)
-    def search(
-        points,
-        ids,
-        lower,
-        upper,
-        split_axes,
-        split_values,
-        boxed,
-        buckets,
-        depth,
-        queries,
-        radii,
-        p,
-        counts,
-    ):
-        """Thread-per-query radius count."""
+    def search(points, ids, split_axes, split_values, depth, queries, radii, p, counts):
+        """Count the points within the radius of every query, one thread each."""
         query = cuda.grid(1)
         if query >= queries.shape[0]:
             return
-        tree = (
-            points,
-            ids,
-            lower,
-            upper,
-            split_axes,
-            split_values,
-            boxed,
-            buckets,
-            depth,
-        )
+        tree = _Tree(points, ids, split_axes, split_values, depth)
         nodes = cuda.local.array(STACK_DEPTH, int32)
         gaps = cuda.local.array(STACK_DEPTH, element)
-        counts[query] = _radius_walk(
+        counts[query] = _within(
             tree,
             queries[query],
             radii[query],
@@ -465,12 +403,8 @@ def _fill_kernel(dimensions, dtype):
     def search(
         points,
         ids,
-        lower,
-        upper,
         split_axes,
         split_values,
-        boxed,
-        buckets,
         depth,
         queries,
         radii,
@@ -478,24 +412,14 @@ def _fill_kernel(dimensions, dtype):
         offsets,
         output,
     ):
-        """Thread-per-query radius listing; nothing is written on overflow."""
+        """List the points within the radius of every query; nothing on overflow."""
         query = cuda.grid(1)
         if query >= queries.shape[0] or offsets[queries.shape[0]] > output.shape[0]:
             return
-        tree = (
-            points,
-            ids,
-            lower,
-            upper,
-            split_axes,
-            split_values,
-            boxed,
-            buckets,
-            depth,
-        )
+        tree = _Tree(points, ids, split_axes, split_values, depth)
         nodes = cuda.local.array(STACK_DEPTH, int32)
         gaps = cuda.local.array(STACK_DEPTH, element)
-        _radius_walk(
+        _within(
             tree,
             queries[query],
             radii[query],
@@ -516,23 +440,12 @@ def _fill_kernel(dimensions, dtype):
 
 def _tree_arguments(index):
     """Return the kernel arguments of a :class:`~gputree._box_tree.BoxTree`."""
-    points, ids, _, lower, upper, split_axes, split_values = index.views
-    n = ids.shape[0]
-    depth = bucket_depth(n)
+    points, ids, _, _, _, split_axes, split_values = index.views
+    depth = bucket_depth(ids.shape[0])
     if depth > 30:
         # Node numbers are int32 and the stack holds one entry per level.
         raise OverflowError("searches support trees of fewer than 2**33 points")
-    return (
-        points,
-        ids,
-        lower,
-        upper,
-        split_axes,
-        split_values,
-        2 * leaf_count(n),
-        1 << depth,
-        depth,
-    )
+    return points, ids, split_axes, split_values, depth
 
 
 def _blocks(n_queries):
@@ -548,16 +461,21 @@ def nearest(index, queries, k, bound, p, distances, indices, counts, stream):
     """
     if not len(queries):
         return
+    dimensions, dtype = queries.shape[1], queries.dtype
+    if k == 1:
+        kernel = _closest_kernel(dimensions, dtype)
+        options = (float(bound), float(p))
+    else:
+        kernel = _k_nearest_kernel(dimensions, dtype, _capacity(k))
+        options = (int(k), float(bound), float(p))
     launch_kernel(
-        _nearest_kernel(queries.shape[1], queries.dtype, _capacity(k)),
+        kernel,
         _blocks(len(queries)),
         THREADS,
         stream,
         *_tree_arguments(index),
         *as_numba(queries),
-        int(k),
-        float(bound),
-        float(p),
+        *options,
         *as_numba(distances, indices, counts),
     )
 
