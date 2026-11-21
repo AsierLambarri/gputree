@@ -14,6 +14,7 @@ import gputree
 from _support import brute_nearest, brute_radius, require_gpu, tricky_points
 from gputree import cuda as gpu
 from gputree._device import pointer
+from gputree._routing import nearest_route, radius_route
 
 K = 5
 
@@ -308,6 +309,32 @@ class SpatialQueryOrder(unittest.TestCase):
             _leaf_search.ORDER_MIN_QUERIES.update(orders)
         for a, b in zip(plain, reordered, strict=True):
             np.testing.assert_array_equal(a, cp.asnumpy(cp.asarray(b)))
+
+
+class RouteChoice(unittest.TestCase):
+    """The automatic route for Euclidean k-NN on the GPU."""
+
+    def test_thread_route_for_large_batches_in_few_dimensions(self):
+        cases = (
+            (2048, 3, 1, "warp"),
+            (1 << 14, 3, 1, "thread"),
+            (1 << 14, 6, 1, "thread"),
+            (1 << 14, 8, 1, "warp"),
+            (1 << 14, 2, 8, "thread"),
+            (1 << 14, 3, 16, "warp"),
+            (1 << 17, 3, 16, "thread"),
+            (1 << 17, 6, 16, "warp"),
+            (1 << 20, 6, 16, "thread"),
+            (1 << 20, 3, 17, "warp"),
+            (1 << 20, 3, 64, "warp"),
+        )
+        for n_queries, dimensions, k, route in cases:
+            with self.subTest(n_queries=n_queries, dimensions=dimensions, k=k):
+                found = nearest_route(
+                    1 << 20, n_queries, dimensions, k, 2.0, on_host=False
+                )
+                self.assertEqual(found, route)
+        self.assertEqual(radius_route(1 << 20, 1 << 20, 2, 2.0, on_host=False), "warp")
 
 
 if __name__ == "__main__":

@@ -1,10 +1,9 @@
-"""Batched searches with one CUDA thread or one CPU iteration per query.
+"""Batched searches with one CPU iteration per query (the ``host`` route).
 
-These kernels serve every request the warp kernels do not: Minkowski norms
-other than the Euclidean one and more than :data:`~gputree._leaf_search.MAX_K`
-neighbors. The CPU versions are the host fallback for small problems. Both
-call the same traversal functions in :mod:`gputree._traversal`, so they
-return identical results. ``arrays`` are the six arrays of a
+The CPU fallback for small problems calls the traversal functions of
+:mod:`gputree._traversal`, as kernels written by users do, so it returns the
+same results as the GPU routes. This module also computes the distance of
+every radius match, on either device. ``arrays`` are the six arrays of a
 :class:`~gputree._box_tree.DeviceView`, in its field order.
 """
 
@@ -46,73 +45,6 @@ def _row_distances(points, point, start, stop, indices, p, distances):
 
 
 @cuda.jit(cache=True)
-def _nearest_kernel(
-    points,
-    ids,
-    lower,
-    upper,
-    split_axes,
-    split_values,
-    queries,
-    bound,
-    p,
-    distances,
-    indices,
-    counts,
-):
-    """Thread-per-query k-NN kernel."""
-    query = cuda.grid(1)
-    if query < queries.shape[0]:
-        view = DeviceView(points, ids, lower, upper, split_axes, split_values)
-        counts[query] = _nearest_row(
-            view, queries[query], bound, p, distances[query], indices[query]
-        )
-
-
-@cuda.jit(cache=True)
-def _count_kernel(
-    points, ids, lower, upper, split_axes, split_values, queries, radii, p, counts
-):
-    """Thread-per-query radius-count kernel."""
-    query = cuda.grid(1)
-    if query < queries.shape[0]:
-        counts[query] = radius_count(
-            DeviceView(points, ids, lower, upper, split_axes, split_values),
-            queries[query],
-            radii[query],
-            p,
-        )
-
-
-@cuda.jit(cache=True)
-def _fill_kernel(
-    points,
-    ids,
-    lower,
-    upper,
-    split_axes,
-    split_values,
-    queries,
-    radii,
-    p,
-    offsets,
-    output,
-):
-    """Thread-per-query radius-list kernel."""
-    query = cuda.grid(1)
-    if query < queries.shape[0] and offsets[queries.shape[0]] <= output.shape[0]:
-        _fill_row(
-            DeviceView(points, ids, lower, upper, split_axes, split_values),
-            queries[query],
-            radii[query],
-            p,
-            offsets[query],
-            offsets[query + 1],
-            output,
-        )
-
-
-@cuda.jit(cache=True)
 def _distances_kernel(points, queries, offsets, indices, p, distances):
     """Thread-per-query kernel computing the distance of each CSR match."""
     query = cuda.grid(1)
@@ -125,57 +57,6 @@ def _distances_kernel(points, queries, offsets, indices, p, distances):
             indices,
             p,
             distances,
-        )
-
-
-def nearest_device(arrays, queries, k, bound, p, distances, indices, counts, stream):
-    """Run k-NN with one thread per query.
-
-    ``distances`` must be float64 when ``k > 1`` so that ties are ranked at
-    full precision.
-    """
-    if len(queries):
-        blocks = (len(queries) + 127) // 128
-        launch_kernel(
-            _nearest_kernel,
-            blocks,
-            128,
-            stream,
-            *arrays,
-            *as_numba(queries),
-            float(bound),
-            float(p),
-            *as_numba(distances, indices, counts),
-        )
-
-
-def count_device(arrays, queries, radii, p, counts, stream):
-    """Count radius matches with one thread per query."""
-    if len(queries):
-        launch_kernel(
-            _count_kernel,
-            (len(queries) + 127) // 128,
-            128,
-            stream,
-            *arrays,
-            *as_numba(queries, radii),
-            float(p),
-            *as_numba(counts),
-        )
-
-
-def fill_device(arrays, queries, radii, p, offsets, output, stream):
-    """List radius matches with one thread per query; nothing is written on overflow."""
-    if len(queries):
-        launch_kernel(
-            _fill_kernel,
-            (len(queries) + 127) // 128,
-            128,
-            stream,
-            *arrays,
-            *as_numba(queries, radii),
-            float(p),
-            *as_numba(offsets, output),
         )
 
 

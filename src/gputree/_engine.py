@@ -15,7 +15,7 @@ import threading
 
 import numpy as np
 
-from . import _leaf_search, _thread_search
+from . import _leaf_search, _stack_search, _thread_search
 from ._box_tree import build_tree_host, leaf_depth, leaf_ranges
 from ._build import bounding_box, build_tree, device_view, make_box_tree
 from ._config import get_config
@@ -276,12 +276,12 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
                 stream,
             )
             return
-        # Rank in float64 even when the caller wants float32 distances.
+        # Rank in float64 when the heap lives in the output row (k > 64).
         work = distances
-        if distances.dtype != np.float64:
+        if _stack_search.ranks_in_output(k) and distances.dtype != np.float64:
             work = empty(distances.shape, np.float64, stream=stream)
-        _thread_search.nearest_device(
-            self.view, queries, k, bound, p, work, indices, counts, stream
+        _stack_search.nearest(
+            self.box_tree(), queries, k, bound, p, work, indices, counts, stream
         )
         if work is not distances:
             copy(work.reshape(-1), distances.reshape(-1), stream)

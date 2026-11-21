@@ -35,7 +35,7 @@ def set_config(host_fallback=None, route=None):
         - ``"host"``: one CPU thread per query, for host input and output;
         - ``"warp"``: one GPU warp per query, for the Euclidean norm and
           ``k <= 64``;
-        - ``"thread"``: one GPU thread per query.
+        - ``"thread"``: one GPU thread per query with a short stack.
 
         A forced route that cannot serve a call raises ``ValueError``.
     """

@@ -7,7 +7,7 @@ relies on its ``n``, ``m``, ``use_stream``, ``retain``, ``box_tree``,
 
 import numpy as np
 
-from . import _leaf_search, _thread_search
+from . import _leaf_search, _stack_search, _thread_search
 from ._device import (
     as_stream,
     empty,
@@ -53,7 +53,9 @@ class RadiusSearchMixin:
                 self.box_tree(), queries, radii, counts, stream, schedule
             )
         else:
-            _thread_search.count_device(self.view, queries, radii, p, counts, stream)
+            _stack_search.count(
+                self.box_tree(), queries, radii, p, counts, stream, schedule
+            )
         return counts
 
     def radius_lists(self, queries, radii, p, *, sort=False):
@@ -125,8 +127,9 @@ class RadiusSearchMixin:
             n_queries, device_queries, offsets, indices, stream
         )
         schedule = None
-        if route == "warp" and n_queries:
-            schedule = _leaf_search.plan(self.box_tree(), device_queries, stream)
+        if n_queries:
+            planner = _leaf_search if route == "warp" else _stack_search
+            schedule = planner.plan(self.box_tree(), device_queries, stream)
         counts = self._count_device(
             route, device_queries, device_radii, p, stream, schedule
         )
@@ -168,8 +171,8 @@ class RadiusSearchMixin:
                 schedule,
             )
         else:
-            _thread_search.fill_device(
-                self.view, queries, radii, p, offsets, indices, stream
+            _stack_search.fill(
+                self.box_tree(), queries, radii, p, offsets, indices, stream, schedule
             )
 
     def radius_distances(self, queries, offsets, indices, p):

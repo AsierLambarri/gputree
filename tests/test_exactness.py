@@ -13,6 +13,7 @@ from _support import (
     require_gpu,
     tricky_points,
 )
+from gputree import _stack_search
 from gputree import cuda as gpu
 
 SIZES = (1, 5, 63, 64, 65, 1000, 4097)
@@ -169,6 +170,41 @@ class RadiusSearches(unittest.TestCase):
                     for i in range(len(queries))
                 ]
                 self.assertEqual(rows, [row.tolist() for row in expected])
+
+
+@require_gpu
+class LargeThreadBatches(unittest.TestCase):
+    """Batches sorted by home leaf before the thread search match the other routes."""
+
+    def test_sorted_batches_match_other_routes(self):
+        default = _stack_search.ORDER_MIN_QUERIES
+        _stack_search.ORDER_MIN_QUERIES = 1 << 14
+        self.addCleanup(setattr, _stack_search, "ORDER_MIN_QUERIES", default)
+        rng = np.random.default_rng(23)
+        data = tricky_points(rng, 6000, 3, np.float32)
+        queries = query_points(rng, data, 20000)
+        self.assertGreaterEqual(len(queries), _stack_search.ORDER_MIN_QUERIES)
+        tree = gputree.KDTree(data)
+        for k, reference in ((1, "warp"), (8, "warp"), (65, "host")):
+            with self.subTest(k=k):
+                with gputree.config_context(route=reference):
+                    expected = tree.query(queries, k=k)
+                with gputree.config_context(route="thread"):
+                    found = tree.query(queries, k=k)
+                for got, want in zip(found, expected, strict=True):
+                    np.testing.assert_array_equal(got, want)
+        for route in ("warp", "thread"):
+            with gputree.config_context(route=route):
+                counts = tree.query_radius(queries, 0.05, return_length=True)
+                rows = tree.query_radius(queries, 0.05)
+            if route == "warp":
+                expected_counts = counts
+                expected_rows = [sorted(row.tolist()) for row in rows]
+            else:
+                np.testing.assert_array_equal(
+                    np.concatenate(counts), np.concatenate(expected_counts)
+                )
+                self.assertEqual([sorted(row.tolist()) for row in rows], expected_rows)
 
 
 if __name__ == "__main__":
