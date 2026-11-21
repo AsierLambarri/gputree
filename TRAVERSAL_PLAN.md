@@ -17,6 +17,11 @@ sorting, the CPU route) is recovered from it with
   `gputree.set_config`, `get_config`, `config_context` and
   `gputree.cuda.explain`. Every tree is built on the GPU, and `@njit`
   callers search through the Python tree in object mode.
+- **Norms.** Like cudaKDTree, searches use the Euclidean norm only until the
+  end of the rework; `p` stays in every signature, and other values raise
+  `ValueError` (scikit-learn: metrics other than Euclidean). Code for other
+  norms (`pow`) cost every kernel 8-17 registers, Euclidean ones included.
+  The public device functions of `_traversal.py` keep every norm.
 - **Exactness.** Final distances in float64, equal distances ordered by
   original index, and results that do not depend on the batch size.
 - **The test reference.** Results are checked against brute force
