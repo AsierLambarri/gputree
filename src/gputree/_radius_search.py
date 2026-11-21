@@ -24,7 +24,7 @@ from ._validation import check_disjoint, check_output
 class RadiusSearchMixin:
     """Radius counts, lists and CSR results for a tree engine."""
 
-    def radius_counts(self, queries, radii, p, *, stream=None):
+    def radius_counts(self, queries, radii, *, stream=None):
         """Count the points within ``radii[i]`` of every query ``i``.
 
         NumPy queries and radii give a NumPy result, device ones a Numba
@@ -33,30 +33,30 @@ class RadiusSearchMixin:
         stream = self.use_stream(stream)
         device_queries = ensure_device(queries, stream)
         device_radii = ensure_device(radii, stream)
-        counts = self._count_device(device_queries, device_radii, p, stream)
+        counts = self._count_device(device_queries, device_radii, stream)
         self.retain(stream, queries, radii, device_queries, device_radii, counts)
         if isinstance(queries, np.ndarray):
             return to_host(counts, stream)
         return counts
 
-    def _count_device(self, queries, radii, p, stream):
+    def _count_device(self, queries, radii, stream):
         """Count radius matches of device queries into a new device array."""
         counts = empty(len(queries), np.int64, stream=stream)
-        _stack_search.count(self.box_tree(), queries, radii, p, counts, stream)
+        _stack_search.count(self.box_tree(), queries, radii, counts, stream)
         return counts
 
-    def radius_lists(self, queries, radii, p, *, sort=False):
+    def radius_lists(self, queries, radii, *, sort=False):
         """List radius matches as host ``(offsets, indices)`` arrays.
 
         Queries and radii may live on the host or the device.
         """
-        offsets, indices = self.radius_csr(queries, radii, p, sort=sort)
+        offsets, indices = self.radius_csr(queries, radii, sort=sort)
         stream = as_stream()
         return to_host(offsets, stream, sync=False), to_host(indices, stream)
 
-    def radius_rows(self, queries, radii, p, *, sort=False):
+    def radius_rows(self, queries, radii, *, sort=False):
         """List radius matches as a Numba typed list of int64 arrays on the host."""
-        device_offsets, device_indices = self.radius_csr(queries, radii, p, sort=sort)
+        device_offsets, device_indices = self.radius_csr(queries, radii, sort=sort)
         stream = as_stream()
         offsets = to_host(device_offsets, stream, sync=False)
         # Rows are copied out below, so one pinned buffer is reused by every call.
@@ -68,7 +68,6 @@ class RadiusSearchMixin:
         self,
         queries,
         radii,
-        p,
         *,
         sort=False,
         stream=None,
@@ -89,12 +88,12 @@ class RadiusSearchMixin:
         offsets, indices = _csr_outputs(
             n_queries, device_queries, offsets, indices, stream
         )
-        counts = self._count_device(device_queries, device_radii, p, stream)
+        counts = self._count_device(device_queries, device_radii, stream)
         exclusive_offsets(counts, offsets, stream)
         if indices is None:
             indices = empty(_total(offsets, stream), np.int64, stream=stream)
         _stack_search.fill(
-            self.box_tree(), device_queries, device_radii, p, offsets, indices, stream
+            self.box_tree(), device_queries, device_radii, offsets, indices, stream
         )
         if sort:
             required = _total(offsets, stream)
@@ -112,8 +111,8 @@ class RadiusSearchMixin:
         )
         return offsets, indices
 
-    def radius_distances(self, queries, offsets, indices, p):
-        """Return the distance of every CSR match to its query, on the host.
+    def radius_distances(self, queries, offsets, indices):
+        """Return the Euclidean distance of every CSR match to its query, on the host.
 
         Distances are computed exactly in float64 and returned in the tree's
         dtype.
@@ -128,7 +127,6 @@ class RadiusSearchMixin:
             device_queries,
             device_offsets,
             device_indices,
-            p,
             distances,
             stream,
         )

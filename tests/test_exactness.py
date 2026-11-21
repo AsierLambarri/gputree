@@ -19,14 +19,14 @@ SIZES = (1, 5, 63, 64, 65, 1000, 4097)
 
 @require_gpu
 class NearestNeighbors(unittest.TestCase):
-    def check(self, data, queries, k, p=2.0, bound=np.inf):
+    def check(self, data, queries, k, bound=np.inf):
         expected = brute_nearest(
-            data.astype(np.float64), queries.astype(np.float64), k, p, bound
+            data.astype(np.float64), queries.astype(np.float64), k, bound=bound
         )
         tree = gputree.KDTree(data)
-        with self.subTest(n=len(data), m=data.shape[1], k=k, p=p, bound=bound):
+        with self.subTest(n=len(data), m=data.shape[1], k=k, bound=bound):
             distances, indices, counts = tree.query(
-                queries, k=k, p=p, distance_upper_bound=bound
+                queries, k=k, distance_upper_bound=bound
             )
             self.assertEqual(distances.dtype, data.dtype)
             np.testing.assert_array_equal(indices, expected[1])
@@ -50,8 +50,17 @@ class NearestNeighbors(unittest.TestCase):
         self.check(data, queries, 8)
         self.check(data, queries, 8, bound=0.9)
         self.check(data, queries, 3, bound=0.0)
+
+    def test_other_norms_are_not_supported_yet(self):
+        rng = np.random.default_rng(11)
+        tree = gputree.KDTree(rng.random((100, 3)).astype(np.float32))
+        queries = rng.random((4, 3)).astype(np.float32)
         for p in (1.0, 3.5, np.inf):
-            self.check(data[:, :4].copy(), queries[:, :4].copy(), 5, p=p)
+            with self.subTest(p=p):
+                with self.assertRaisesRegex(ValueError, "only the Euclidean norm"):
+                    tree.query(queries, 2, p=p)
+                with self.assertRaisesRegex(ValueError, "only the Euclidean norm"):
+                    tree.query_radius(queries, 0.2, p=p)
 
     def test_degenerate_and_extreme_coordinates(self):
         rng = np.random.default_rng(13)
@@ -79,19 +88,19 @@ class NearestNeighbors(unittest.TestCase):
 
 @require_gpu
 class RadiusSearches(unittest.TestCase):
-    def check(self, data, queries, radii, p=2.0):
+    def check(self, data, queries, radii):
         expected = brute_radius(
-            data.astype(np.float64), queries.astype(np.float64), np.abs(radii), p
+            data.astype(np.float64), queries.astype(np.float64), np.abs(radii)
         )
         tree = gputree.KDTree(data)
-        with self.subTest(n=len(data), m=data.shape[1], p=p):
-            rows = tree.query_radius(queries, radii, p=p, return_sorted=True)
+        with self.subTest(n=len(data), m=data.shape[1]):
+            rows = tree.query_radius(queries, radii, return_sorted=True)
             self.assertEqual(
                 [row.tolist() for row in rows], [row.tolist() for row in expected]
             )
-            counts = tree.query_radius(queries, radii, p=p, return_length=True)
+            counts = tree.query_radius(queries, radii, return_length=True)
             self.assertEqual([row[0] for row in counts], [len(row) for row in expected])
-            unsorted = tree.query_radius(queries, radii, p=p)
+            unsorted = tree.query_radius(queries, radii)
             self.assertEqual(
                 [sorted(row.tolist()) for row in unsorted],
                 [row.tolist() for row in expected],
@@ -118,8 +127,6 @@ class RadiusSearches(unittest.TestCase):
             np.sum((data[5].astype(np.float64) - queries[0].astype(np.float64)) ** 2)
         )
         self.check(data, queries[:1], np.float64(exact))
-        for p in (1.0, np.inf, 2.5):
-            self.check(data, queries, np.float64(0.2), p=p)
 
     def test_device_csr(self):
         import cupy as cp

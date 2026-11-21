@@ -34,7 +34,7 @@ def _metric_norm(metric, p):
         raise ValueError(
             f"metric {metric!r} is not supported; use one of {KDTree.valid_metrics}"
         )
-    return _METRIC_NORMS[metric]
+    return check_p(_METRIC_NORMS[metric])
 
 
 def _object_rows(offsets, values):
@@ -56,7 +56,9 @@ class KDTree(TreeAdapter):
         Points to index: finite float32 or float64 coordinates. The tree keeps
         this dtype, and queries must have the same one.
     metric : str, default="minkowski"
-        One of :attr:`valid_metrics`.
+        One of :attr:`valid_metrics`. Only the Euclidean norm is supported for
+        now: ``"euclidean"``, ``"l2"``, or ``"minkowski"`` and ``"p"`` with
+        ``p = 2``; the others raise ``ValueError``.
     **kwargs
         ``p`` for the Minkowski metric (default 2).
 
@@ -144,7 +146,7 @@ class KDTree(TreeAdapter):
             )
         queries = self._queries(X)
         distances, indices, _ = self._host_result(
-            *self._engine.nearest(queries, k, self.p, inf)
+            *self._engine.nearest(queries, k, inf)
         )
         indices = indices.astype(np.intp, copy=False)
         return (distances, indices) if return_distance else indices
@@ -190,13 +192,13 @@ class KDTree(TreeAdapter):
             keep_sign=True,
         )
         if count_only:
-            counts = self._engine.radius_counts(queries, radii, self.p)
+            counts = self._engine.radius_counts(queries, radii)
             return as_host(counts).astype(np.intp)
-        offsets, indices = self._engine.radius_lists(queries, radii, self.p, sort=True)
+        offsets, indices = self._engine.radius_lists(queries, radii, sort=True)
         index_rows = _object_rows(offsets, indices.astype(np.intp, copy=False))
         if not return_distance:
             return index_rows
-        distances = self._engine.radius_distances(queries, offsets, indices, self.p)
+        distances = self._engine.radius_distances(queries, offsets, indices)
         if sort_results:
             _sort_by_distance(offsets, indices, distances)
             index_rows = _object_rows(offsets, indices.astype(np.intp, copy=False))

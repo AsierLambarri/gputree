@@ -68,14 +68,17 @@ class SklearnInterface(unittest.TestCase):
             self.tree.query_radius(self.queries, 0.2, sort_results=True)
 
     def test_metrics(self):
-        for metric, options, p in (
-            ("manhattan", {}, 1),
-            ("chebyshev", {}, np.inf),
-            ("minkowski", {"p": 3}, 3),
-        ):
+        want = SciPyKDTree(self.data).query(self.queries, 3)
+        for metric, options in (("euclidean", {}), ("l2", {}), ("p", {"p": 2})):
             tree = GPUSklearnKDTree(self.data, metric=metric, **options)
-            want = SciPyKDTree(self.data).query(self.queries, 3, p=p)
             np.testing.assert_allclose(tree.query(self.queries, 3)[0], want[0])
+        for metric, options in (
+            ("manhattan", {}),
+            ("chebyshev", {}),
+            ("minkowski", {"p": 3}),
+        ):
+            with self.assertRaisesRegex(ValueError, "only the Euclidean norm"):
+                GPUSklearnKDTree(self.data, metric=metric, **options)
         with self.assertRaisesRegex(ValueError, "not supported"):
             GPUSklearnKDTree(self.data, metric="cosine")
 

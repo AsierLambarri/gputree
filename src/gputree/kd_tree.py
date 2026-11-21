@@ -82,7 +82,7 @@ class KDTree(TreeAdapter):
         k : int, default=1
             Number of neighbors.
         p : float, default=2.0
-            Minkowski norm, ``1 <= p <= inf``.
+            Minkowski norm. Only ``p = 2`` is supported for now.
         eps : float, default=0.0
             Accepted for compatibility; the search is always exact.
         distance_upper_bound : float, default=inf
@@ -103,7 +103,7 @@ class KDTree(TreeAdapter):
         check_eps(eps)
         bound = check_upper_bound(distance_upper_bound, p)
         queries, _ = as_queries(X, self._engine.m, self._engine.dtype, flatten=True)
-        return self._host_result(*self._engine.nearest(queries, k, p, bound))
+        return self._host_result(*self._engine.nearest(queries, k, bound))
 
     def query_parallel(self, X, k=1, p=2.0, eps=0.0, distance_upper_bound=inf):
         """Same as :meth:`query`; every query runs in parallel."""
@@ -122,7 +122,7 @@ class KDTree(TreeAdapter):
             Radius, or one radius per query. The magnitude is used for
             ``p == 2``.
         p : float, default=2.0
-            Minkowski norm, ``1 <= p <= inf``.
+            Minkowski norm. Only ``p = 2`` is supported for now.
         eps : float, default=0.0
             Accepted for compatibility; the search is always exact.
         return_sorted : bool, default=False
@@ -144,9 +144,9 @@ class KDTree(TreeAdapter):
         )
         radii = as_radii(r, batch_shape, p, device=is_device_array(queries))
         if return_length:
-            counts = as_host(self._engine.radius_counts(queries, radii, p))
+            counts = as_host(self._engine.radius_counts(queries, radii))
             return counts_to_list(counts)
-        return self._engine.radius_rows(queries, radii, p, sort=return_sorted)
+        return self._engine.radius_rows(queries, radii, sort=return_sorted)
 
     def query_radius_parallel(
         self, X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False

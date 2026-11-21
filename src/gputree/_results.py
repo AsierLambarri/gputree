@@ -103,17 +103,17 @@ def sort_rows(offsets, indices, stream):
 
 
 @cuda.jit(cache=True)
-def _distances_kernel(points, queries, offsets, indices, p, distances):
-    """Compute the exact distance of every match of one query per thread."""
+def _distances_kernel(points, queries, offsets, indices, distances):
+    """Compute the exact Euclidean distance of every match of one query per thread."""
     query = cuda.grid(1)
     if query < queries.shape[0]:
         point = queries[query]
         for slot in range(offsets[query], offsets[query + 1]):
-            distances[slot] = distance(points, indices[slot], point, p)
+            distances[slot] = distance(points, indices[slot], point, 2.0)
 
 
-def match_distances(points, queries, offsets, indices, p, distances, stream):
-    """Write the float64 distance of every CSR match to its query into ``distances``.
+def match_distances(points, queries, offsets, indices, distances, stream):
+    """Write the Euclidean distance of every CSR match to its query into ``distances``.
 
     ``points`` holds the coordinates in their original order.
     """
@@ -123,9 +123,7 @@ def match_distances(points, queries, offsets, indices, p, distances, stream):
             (len(queries) + 127) // 128,
             128,
             stream,
-            *as_numba(points, queries, offsets, indices),
-            float(p),
-            *as_numba(distances),
+            *as_numba(points, queries, offsets, indices, distances),
         )
 
 

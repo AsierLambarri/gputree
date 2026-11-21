@@ -113,7 +113,7 @@ def device_query(
     bound = check_upper_bound(distance_upper_bound, p)
     stream = engine.use_stream(stream)
     queries = _device_queries(engine, X, stream)
-    return engine.nearest(queries, k, p, bound, stream=stream, out=out)
+    return engine.nearest(queries, k, bound, stream=stream, out=out)
 
 
 def device_query_radius(
@@ -158,5 +158,5 @@ def device_query_radius(
     queries = _device_queries(engine, X, stream)
     radii = as_radii(r, (len(queries),), p, device=True, stream=stream)
     return engine.radius_csr(
-        queries, radii, p, sort=sort, stream=stream, offsets=offsets, indices=indices
+        queries, radii, sort=sort, stream=stream, offsets=offsets, indices=indices
     )

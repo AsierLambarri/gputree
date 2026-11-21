@@ -16,25 +16,26 @@ and k-NN candidates are ranked by ``(distance, original index)``, as in the
 device functions of :mod:`gputree._traversal`, so both return identical
 results.
 
-Kernels are compiled for each dimension, so the screening loops are unrolled.
-Up to 64 k-NN candidates stay in per-thread memory; more are ranked in the
-output row.
+Like cudaKDTree, the searches use the Euclidean norm only: code for other
+norms (``pow``) would cost every kernel registers. Kernels are compiled for
+each dimension, so the screening loops are unrolled. Up to 64 k-NN candidates
+stay in per-thread memory; more are ranked in the output row.
 """
 
+import math
 from collections import namedtuple
 from functools import cache
-from math import inf
 
-from numba import cuda, float64, from_dtype, int32, int64
+from numba import cuda, float64, from_dtype, int32, int64, types
+from numba.core.extending import overload
 
 from ._arithmetic import (
     distance,
     inner_threshold,
     narrow,
-    norm_thresholds,
     outer_threshold,
     plane_threshold,
-    screened_norm,
+    squared_distance,
 )
 from ._box_tree import bucket_depth, leaf_start
 from ._device import as_numba, launch_kernel
@@ -66,33 +67,36 @@ def ranks_in_output(k):
 
 
 @cuda.jit(device=True, inline=True)
-def _screen(points, row, point, p, dimensions):
-    """Return the screened measure of ``points[row]``, squared for ``p = 2``."""
-    if p == 2.0:
-        total = narrow(points, point, 0.0)
-        for axis in range(dimensions):
-            delta = narrow(points, point, point[axis]) - narrow(
-                points, point, points[row, axis]
-            )
-            total += delta * delta
-        return total
-    return screened_norm(points, row, point, p)
+def _screen(points, row, point, dimensions):
+    """Return the squared distance of ``points[row]`` in the coordinate precision."""
+    total = narrow(points, point, 0.0)
+    for axis in range(dimensions):
+        delta = narrow(points, point, point[axis]) - narrow(
+            points, point, points[row, axis]
+        )
+        total += delta * delta
+    return total
 
 
-@cuda.jit(device=True, inline=True)
-def _outer(points, point, limit, p):
-    """Return the screened measure beyond which a point is farther than ``limit``."""
-    if p == 2.0:
-        return outer_threshold(points, point, limit)
-    return norm_thresholds(points, point, limit, p)[0]
+def _distance(points, row, point):
+    """Return the exact Euclidean distance from ``points[row]`` to ``point``."""
+    return distance(points, row, point, 2.0)
 
 
-@cuda.jit(device=True, inline=True)
-def _inner(points, point, limit, p):
-    """Return the screened measure below which a point is within ``limit``."""
-    if p == 2.0:
-        return inner_threshold(points, point, limit)
-    return norm_thresholds(points, point, limit, p)[1]
+@overload(_distance, target="cuda")
+def _distance_cuda(points, row, point):
+    """Skip the rescaling of :func:`~gputree._arithmetic.distance` for float32 data.
+
+    Squared differences of float32 coordinates, summed in float64, never
+    overflow, and a nonzero sum is at least about 2e-90, far above the range
+    that ``distance`` rescales. The square root of the sum is then exactly
+    what ``distance`` returns, including ``0.0`` for a zero sum.
+    """
+    if points.dtype == types.float32 and point.dtype == types.float32:
+        return lambda points, row, point: math.sqrt(
+            squared_distance(points, row, point)
+        )
+    return lambda points, row, point: distance(points, row, point, 2.0)
 
 
 # Walk ------------------------------------------------------------------------------
@@ -148,16 +152,16 @@ def _bucket_rows(tree, bucket):
 
 
 @cuda.jit(device=True, inline=True)
-def _closest(tree, point, bound, p, dimensions, nodes, gaps):
+def _closest(tree, point, bound, dimensions, nodes, gaps):
     """Return ``(distance, index)`` of the nearest point.
 
     Same rules as :func:`gputree._traversal.nearest`.
     """
     points, ids = tree.points, tree.ids
-    limit, inclusive = _inclusive_bound(bound, p)
-    best = inf
+    limit, inclusive = _inclusive_bound(bound, 2.0)
+    best = math.inf
     best_index = int64(-1)
-    outer = _outer(points, point, limit, p)
+    outer = outer_threshold(points, point, limit)
     plane = plane_threshold(points, point, limit)
     top = _start(tree, point, nodes, gaps)
     while True:
@@ -166,9 +170,9 @@ def _closest(tree, point, bound, p, dimensions, nodes, gaps):
             return best, best_index
         start, stop = _bucket_rows(tree, bucket)
         for row in range(start, stop):
-            if _screen(points, row, point, p, dimensions) > outer:
+            if _screen(points, row, point, dimensions) > outer:
                 continue
-            candidate = distance(points, row, point, p)
+            candidate = _distance(points, row, point)
             index = ids[row]
             admissible = candidate < limit or (inclusive and candidate == limit)
             if admissible and (
@@ -176,13 +180,13 @@ def _closest(tree, point, bound, p, dimensions, nodes, gaps):
             ):
                 best = candidate
                 best_index = index
-                outer = _outer(points, point, best, p)
+                outer = outer_threshold(points, point, best)
                 plane = plane_threshold(points, point, best)
 
 
 @cuda.jit(device=True, inline=True)
 def _k_nearest(
-    tree, point, k, bound, p, dimensions, nodes, gaps, heap_distances, heap_indices
+    tree, point, k, bound, dimensions, nodes, gaps, heap_distances, heap_indices
 ):
     """Rank the ``k`` nearest points into a heap and return how many were found.
 
@@ -191,8 +195,8 @@ def _k_nearest(
     ``(distance, index)`` order.
     """
     points, ids = tree.points, tree.ids
-    limit, inclusive = _inclusive_bound(bound, p)
-    outer = _outer(points, point, limit, p)
+    limit, inclusive = _inclusive_bound(bound, 2.0)
+    outer = outer_threshold(points, point, limit)
     plane = plane_threshold(points, point, limit)
     found = 0
     top = _start(tree, point, nodes, gaps)
@@ -202,9 +206,9 @@ def _k_nearest(
             break
         start, stop = _bucket_rows(tree, bucket)
         for row in range(start, stop):
-            if _screen(points, row, point, p, dimensions) > outer:
+            if _screen(points, row, point, dimensions) > outer:
                 continue
-            candidate = distance(points, row, point, p)
+            candidate = _distance(points, row, point)
             if not (candidate < limit or (inclusive and candidate == limit)):
                 continue
             index = ids[row]
@@ -216,7 +220,7 @@ def _k_nearest(
                 heap_indices[0] = index
                 _sift_down(heap_distances, heap_indices, found)
             if found == k:
-                outer = _outer(points, point, heap_distances[0], p)
+                outer = outer_threshold(points, point, heap_distances[0])
                 plane = plane_threshold(points, point, heap_distances[0])
     # Heap sort: repeatedly move the largest remaining entry to the end.
     for end in range(found - 1, 0, -1):
@@ -227,18 +231,18 @@ def _k_nearest(
 
 
 @cuda.jit(device=True, inline=True)
-def _within(tree, point, r, p, dimensions, nodes, gaps, write, output, start):
+def _within(tree, point, r, dimensions, nodes, gaps, write, output, start):
     """Count the points within ``r`` of ``point``; with ``write`` also list them.
 
     Matches go to ``output[start:]`` in visiting order. Same rules as
     :func:`gputree._traversal.radius_count`.
     """
     points, ids = tree.points, tree.ids
-    radius = _radius_limit(r, p)
+    radius = _radius_limit(r, 2.0)
     if not radius >= 0.0:
         return 0
-    outer = _outer(points, point, radius, p)
-    inner = _inner(points, point, radius, p)
+    outer = outer_threshold(points, point, radius)
+    inner = inner_threshold(points, point, radius)
     plane = plane_threshold(points, point, radius)
     found = 0
     top = _start(tree, point, nodes, gaps)
@@ -248,10 +252,10 @@ def _within(tree, point, r, p, dimensions, nodes, gaps, write, output, start):
             return found
         first, stop = _bucket_rows(tree, bucket)
         for row in range(first, stop):
-            screened = _screen(points, row, point, p, dimensions)
+            screened = _screen(points, row, point, dimensions)
             if screened > outer:
                 continue
-            if screened < inner or distance(points, row, point, p) <= radius:
+            if screened < inner or _distance(points, row, point) <= radius:
                 if write:
                     output[start + found] = ids[row]
                 found += 1
@@ -274,7 +278,6 @@ def _closest_kernel(dimensions, dtype):
         depth,
         queries,
         bound,
-        p,
         distances,
         indices,
         counts,
@@ -287,7 +290,7 @@ def _closest_kernel(dimensions, dtype):
         nodes = cuda.local.array(STACK_DEPTH, int32)
         gaps = cuda.local.array(STACK_DEPTH, element)
         best, best_index = _closest(
-            tree, queries[query], bound, p, dimensions, nodes, gaps
+            tree, queries[query], bound, dimensions, nodes, gaps
         )
         distances[query, 0] = best
         indices[query, 0] = best_index
@@ -312,7 +315,6 @@ def _k_nearest_kernel(dimensions, dtype, slots):
         queries,
         k,
         bound,
-        p,
         distances,
         indices,
         counts,
@@ -331,7 +333,6 @@ def _k_nearest_kernel(dimensions, dtype, slots):
                 point,
                 k,
                 bound,
-                p,
                 dimensions,
                 nodes,
                 gaps,
@@ -346,7 +347,6 @@ def _k_nearest_kernel(dimensions, dtype, slots):
                 point,
                 k,
                 bound,
-                p,
                 dimensions,
                 nodes,
                 gaps,
@@ -357,7 +357,7 @@ def _k_nearest_kernel(dimensions, dtype, slots):
                 distances[query, rank] = heap_distances[rank]
                 indices[query, rank] = heap_indices[rank]
         for rank in range(found, k):
-            distances[query, rank] = inf
+            distances[query, rank] = math.inf
             indices[query, rank] = -1
         counts[query] = found
 
@@ -370,7 +370,7 @@ def _count_kernel(dimensions, dtype):
     element = from_dtype(dtype)
 
     @cuda.jit(cache=True)
-    def search(points, ids, split_axes, split_values, depth, queries, radii, p, counts):
+    def search(points, ids, split_axes, split_values, depth, queries, radii, counts):
         """Count the points within the radius of every query, one thread each."""
         query = cuda.grid(1)
         if query >= queries.shape[0]:
@@ -382,7 +382,6 @@ def _count_kernel(dimensions, dtype):
             tree,
             queries[query],
             radii[query],
-            p,
             dimensions,
             nodes,
             gaps,
@@ -408,7 +407,6 @@ def _fill_kernel(dimensions, dtype):
         depth,
         queries,
         radii,
-        p,
         offsets,
         output,
     ):
@@ -423,7 +421,6 @@ def _fill_kernel(dimensions, dtype):
             tree,
             queries[query],
             radii[query],
-            p,
             dimensions,
             nodes,
             gaps,
@@ -453,7 +450,7 @@ def _blocks(n_queries):
     return (n_queries + THREADS - 1) // THREADS
 
 
-def nearest(index, queries, k, bound, p, distances, indices, counts, stream):
+def nearest(index, queries, k, bound, distances, indices, counts, stream):
     """Find the ``k`` nearest neighbors of every query with one thread each.
 
     ``distances`` must be float64 when :func:`ranks_in_output` is True, so that ties
@@ -464,10 +461,10 @@ def nearest(index, queries, k, bound, p, distances, indices, counts, stream):
     dimensions, dtype = queries.shape[1], queries.dtype
     if k == 1:
         kernel = _closest_kernel(dimensions, dtype)
-        options = (float(bound), float(p))
+        options = (float(bound),)
     else:
         kernel = _k_nearest_kernel(dimensions, dtype, _capacity(k))
-        options = (int(k), float(bound), float(p))
+        options = (int(k), float(bound))
     launch_kernel(
         kernel,
         _blocks(len(queries)),
@@ -480,7 +477,7 @@ def nearest(index, queries, k, bound, p, distances, indices, counts, stream):
     )
 
 
-def count(index, queries, radii, p, counts, stream):
+def count(index, queries, radii, counts, stream):
     """Count the points within ``radii[i]`` of every query ``i``."""
     if not len(queries):
         return
@@ -491,12 +488,11 @@ def count(index, queries, radii, p, counts, stream):
         stream,
         *_tree_arguments(index),
         *as_numba(queries, radii),
-        float(p),
         *as_numba(counts),
     )
 
 
-def fill(index, queries, radii, p, offsets, output, stream):
+def fill(index, queries, radii, offsets, output, stream):
     """Write the matches of every query ``i`` to ``output[offsets[i]:offsets[i + 1]]``.
 
     Nothing is written when ``offsets[-1]`` exceeds the size of ``output``.
@@ -510,6 +506,5 @@ def fill(index, queries, radii, p, offsets, output, stream):
         stream,
         *_tree_arguments(index),
         *as_numba(queries, radii),
-        float(p),
         *as_numba(offsets, output),
     )

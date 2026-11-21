@@ -33,10 +33,18 @@ def check_positive_int(value, name):
 
 
 def check_p(p):
-    """Return the Minkowski norm ``p`` as a float in ``[1, inf]``."""
+    """Return the Minkowski norm ``p``, which must be 2 for now.
+
+    Values outside ``[1, inf]`` are invalid; the other norms are not supported
+    yet, because their code would cost every search kernel registers.
+    """
     p = float(p)
     if not p >= 1.0:
         raise ValueError(f"p must be in [1, inf], got {p}")
+    if p != 2.0:
+        raise ValueError(
+            f"only the Euclidean norm (p = 2) is supported for now, got p = {p}"
+        )
     return p
 
 

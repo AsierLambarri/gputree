@@ -156,8 +156,8 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
 
     # Nearest neighbors --------------------------------------------------------------
 
-    def nearest(self, queries, k, p, bound, *, stream=None, out=None):
-        """Find the ``k`` nearest neighbors of every query.
+    def nearest(self, queries, k, bound, *, stream=None, out=None):
+        """Find the ``k`` nearest neighbors of every query in the Euclidean norm.
 
         Parameters
         ----------
@@ -166,8 +166,6 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
             output; device input returns Numba device arrays.
         k : int
             Number of neighbors.
-        p : float
-            Minkowski norm.
         bound : float
             Strict upper bound on distances, or ``inf``.
         stream : optional
@@ -192,7 +190,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         if _stack_search.ranks_in_output(k) and distances.dtype != np.float64:
             work = empty(distances.shape, np.float64, stream=stream)
         _stack_search.nearest(
-            self.box_tree(), device_queries, k, bound, p, work, indices, counts, stream
+            self.box_tree(), device_queries, k, bound, work, indices, counts, stream
         )
         if work is not distances:
             copy(work.reshape(-1), distances.reshape(-1), stream)
