@@ -84,8 +84,8 @@ Coordinates must be float32 or float64. Anything else (integers, booleans,
 complex numbers, float16) raises `TypeError`; nothing is converted silently.
 The tree keeps the dtype of its data everywhere:
 
-- queries and `root_bbox` must have the tree's dtype;
-- returned distances, `data` and `root_bbox` have the tree's dtype;
+- queries must have the tree's dtype;
+- returned distances and `data` have the tree's dtype;
 - radii may be Python numbers or floating arrays of any precision.
 
 In `@njit` code, a wrong dtype is a compile-time `TypingError`.
@@ -128,7 +128,7 @@ tree, rows = neighbors(points, 0.01)
   within a row is unspecified and can change with the batch size.
 - `query_parallel` and `query_radius_parallel` are aliases, since every query
   already runs in parallel.
-- Attributes: `data`, `idx`, `size`, `leafsize`, `root_bbox`.
+- Attributes: `data`, `idx`, `size`.
 
 Trees can be passed to, built in and returned from `@njit` functions.
 Inside compiled code, small searches run natively on the CPU without the GIL.
@@ -136,12 +136,12 @@ Larger ones call back into Python in object mode and run on the GPU.
 
 Differences from numba-kdtree:
 
-- `leafsize` is accepted but does not change the layout, which always uses
-  leaves of 32 to 63 points split into buckets of 4 to 7.
-- `compact` and `balanced` are accepted but change nothing. In numba-kdtree
-  they shrink cells and switch from midpoint to median splits. gputree's
-  boxes are always tight, every node splits its widest axis at the median,
-  and equal coordinates are always broken by original index.
+- The constructor is `KDTree(data)`: there are no `leafsize`, `compact`,
+  `balanced` or `root_bbox` arguments and no `leafsize` or `root_bbox`
+  attributes.
+  The layout is fixed: leaves of 32 to 63 points split into buckets of 4 to
+  7, tight boxes, every node split at the median of its widest axis, and
+  equal coordinates broken by original index.
 - `idx` is the original index of every stored point, in the tree's bucket
   order, and `size` is the number of points.
 - `eps` is validated but the search stays exact.

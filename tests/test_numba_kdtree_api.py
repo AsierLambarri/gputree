@@ -65,8 +65,7 @@ class Interface(unittest.TestCase):
 
     def test_boundaries(self):
         points = np.array([[0, 0], [0, 0], [1, 0], [-1, 0]], dtype=np.float32)
-        bbox = np.array([[-2, -1], [2, 1]], dtype=np.float32)
-        tree = gputree.KDTree(points, 4, True, True, bbox)
+        tree = gputree.KDTree(points)
         distances, indices, counts = tree.query(points[0], 6, distance_upper_bound=1)
         np.testing.assert_array_equal(indices, [[0, 1, -1, -1, -1, -1]])
         np.testing.assert_array_equal(
@@ -90,10 +89,6 @@ class Interface(unittest.TestCase):
         np.testing.assert_array_equal(self.tree.data, self.data)
         self.assertEqual(sorted(self.tree.idx.tolist()), list(range(len(self.data))))
         self.assertEqual(self.tree.size, len(self.data))
-        self.assertEqual(self.tree.leafsize, 10)
-        np.testing.assert_array_equal(
-            self.tree.root_bbox, [self.data.min(0), self.data.max(0)]
-        )
         self.assertIs(KDTreeType, gputree.KDTree)
 
     def test_device_input(self):
@@ -119,10 +114,6 @@ class Interface(unittest.TestCase):
             self.tree.query(np.full(4, np.nan, np.float32))
         with self.assertRaisesRegex(ValueError, "multiple"):
             self.tree.query(np.zeros(5, np.float32))
-        with self.assertRaisesRegex(ValueError, "enclose"):
-            gputree.KDTree(
-                self.data, root_bbox=np.array([[0.5] * 4, [1] * 4], np.float32)
-            )
         with self.assertRaisesRegex(ValueError, "finite"):
             gputree.KDTree(cp.full((10, 2), cp.inf))
         with self.assertRaisesRegex(ValueError, r"shape \(n, m\)"):
@@ -131,17 +122,34 @@ class Interface(unittest.TestCase):
 
 @require_gpu
 class Pickling(unittest.TestCase):
-    def test_round_trip_and_version_1_state(self):
+    def test_round_trip_and_state(self):
         rng = np.random.default_rng(31)
         data = rng.random((300, 3)).astype(np.float32)
-        tree = gputree.KDTree(data, leafsize=7, compact=True)
+        tree = gputree.KDTree(data)
         restored = pickle.loads(pickle.dumps(tree))
-        self.assertEqual(restored.leafsize, 7)
         np.testing.assert_array_equal(
             restored.query(data[:5], 3)[1], tree.query(data[:5], 3)[1]
         )
-        version, options, arrays = tree.__getstate__()
-        self.assertEqual((version, options, len(arrays)), (2, (7, True, False), 7))
+        version, arrays = tree.__getstate__()
+        self.assertEqual((version, len(arrays)), (2, 6))
+
+    def test_version_1_state_loads(self):
+        rng = np.random.default_rng(33)
+        data = rng.random((300, 3)).astype(np.float32)
+        tree = gputree.KDTree(data)
+        # gputree 0.2 stored (leafsize, compact, balanced), the points in heap
+        # order, their original indices and a bounding box.
+        order = rng.permutation(len(data))
+        heap = (
+            data[order],
+            order.astype(np.int64),
+            np.stack((data.min(0), data.max(0))),
+        )
+        restored = gputree.KDTree.__new__(gputree.KDTree)
+        restored.__setstate__((1, (10, False, False), heap))
+        np.testing.assert_array_equal(
+            restored.query(data[:5], 3)[1], tree.query(data[:5], 3)[1]
+        )
 
     def test_legacy_import_paths_and_fresh_process(self):
         from gputree import _tree

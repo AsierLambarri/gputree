@@ -1,43 +1,14 @@
-"""Small helpers for the engine: the reported bounding box and CSR row sorting."""
+"""Sorting of CSR radius rows by index, with small Numba kernels."""
 
-import numpy as np
 from numba import cuda, int64
 
-from ._device import as_host, as_numba, launch_kernel
+from ._device import as_numba, launch_kernel
 
 SORT_TILE = 2048
 """Longest row sorted in shared memory; longer rows are sorted in place."""
 
 SORT_THREADS = 256
 LARGEST = 0x7FFFFFFFFFFFFFFF
-
-
-def reported_bounding_box(root_bbox, lower, upper):
-    """Return the tree's reported box: ``root_bbox`` if given, else the data's."""
-    if root_bbox is None:
-        return np.stack((lower, upper))
-    return check_root_bbox(root_bbox, lower, upper, lower.dtype)
-
-
-def check_root_bbox(root_bbox, lower, upper, dtype):
-    """Return ``root_bbox`` as a host array after checking it.
-
-    It must have the tree's ``dtype`` and enclose the data.
-    """
-    bbox = as_host(root_bbox)
-    if bbox.dtype != dtype:
-        raise TypeError(
-            f"root_bbox must have the tree's dtype {dtype}, got {bbox.dtype}"
-        )
-    if bbox.shape != (2, len(lower)):
-        raise ValueError(
-            f"root_bbox must have shape (2, {len(lower)}), got {bbox.shape}"
-        )
-    if not (bbox[0] <= bbox[1]).all() or not (
-        (bbox[0] <= lower).all() and (upper <= bbox[1]).all()
-    ):
-        raise ValueError("root_bbox must enclose the data")
-    return bbox
 
 
 @cuda.jit(cache=True)

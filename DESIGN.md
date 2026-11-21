@@ -72,9 +72,9 @@ points that come first in `(coordinate, original index)` order, with `-0.0`
 equal to `0.0`. Every split is therefore a median by count, and equal
 coordinates are always broken by original index. `split_values[v]` is the
 coordinate of the first point of the right child, so a query belongs to the
-right child when its coordinate is at least the split value. The `compact`
-and `balanced` constructor options are accepted for compatibility with
-numba-kdtree and change nothing.
+right child when its coordinate is at least the split value. The layout has
+no options: unlike numba-kdtree, the constructor takes no `leafsize`,
+`compact`, `balanced` or `root_bbox`.
 
 The design follows Wald's observation, in his cudaKDTree and cuBQL
 libraries, that the faster variants of a GPU k-d tree store more than a
@@ -337,11 +337,12 @@ searches by at most about 10% either way, so buckets keep 4 to 7 points.
   the work recorded on their stream completes.
 - **Devices.** The engine checks that both `cuda.core` and Numba target the tree's
   device.
-- **Pickling.** Version 2 pickle state is `(2, (leafsize, compact, balanced),
-  (points, indices, lower, upper, split_axes, split_values, bbox))` with host
-  arrays. Restoring keeps the arrays on the host until a GPU route needs
-  them. Version 1 pickles, which stored a heap, still load: their points are
-  restored to original order and the box tree is rebuilt on the CPU. Import
+- **Pickling.** Version 2 pickle state is `(2, (points, indices, lower, upper,
+  split_axes, split_values))` with host arrays. Restoring keeps the arrays on
+  the host until a GPU route needs them. Version 1 pickles stored the
+  construction options, a heap and a bounding box: the options and the box
+  are ignored, the points are restored to original order and the box tree is
+  rebuilt on the CPU. Import
   paths used by older pickles (`gputree.kd_tree.KDTreeType`,
   `gputree._tree.KDTree`) remain valid.
 
@@ -357,7 +358,7 @@ A compiled tree value holds two things:
 Compiled `query` and `query_radius` run the CPU search natively, without the
 GIL, when the routing rule allows. Otherwise they call the Python method in
 object mode, which uses exactly the same routes. `size` is read natively.
-Construction and the `data`, `idx`, `root_bbox` and `leafsize` attributes
+Construction and the `data` and `idx` attributes
 always use object mode, because the tree owns Numba device arrays, which are
 Python objects.
 

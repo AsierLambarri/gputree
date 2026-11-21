@@ -21,7 +21,7 @@ class SklearnInterface(unittest.TestCase):
         rng = np.random.default_rng(43)
         self.data = rng.random((500, 3))
         self.queries = rng.random((25, 3))
-        self.tree = GPUSklearnKDTree(self.data, leaf_size=20)
+        self.tree = GPUSklearnKDTree(self.data)
 
     def test_query(self):
         distances, indices = self.tree.query(self.queries, k=4)

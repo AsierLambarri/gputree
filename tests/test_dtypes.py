@@ -59,7 +59,7 @@ class Rejection(unittest.TestCase):
                     with self.assertRaisesRegex(TypeError, "tree's dtype"):
                         gpu.device_query(tree, cp.asarray(queries))
 
-    def test_radii_and_root_bbox(self):
+    def test_radii(self):
         points = np.random.default_rng(0).random((50, 2)).astype(np.float32)
         tree = gputree.KDTree(points)
         for radii in (np.ones(2, np.int64), True, np.ones(2, np.complex64)):
@@ -71,10 +71,6 @@ class Rejection(unittest.TestCase):
         # Python numbers and float arrays of any precision are accepted.
         for radius in (1, 0.5, np.float32(0.5), np.full(2, 0.5, np.float16)):
             self.assertEqual(len(tree.query_radius(points[:2], radius)), 2)
-        bbox = np.array([[-1, -1], [2, 2]])
-        with self.assertRaisesRegex(TypeError, "root_bbox"):
-            gputree.KDTree(points, root_bbox=bbox)
-        gputree.KDTree(points, root_bbox=bbox.astype(np.float32))
 
     def test_compiled_callers_reject_at_compile_time(self):
         tree = gputree.KDTree(np.zeros((50, 3), np.float32))
@@ -98,11 +94,8 @@ class Preservation(unittest.TestCase):
                     with gputree.config_context(route=route):
                         tree = gputree.KDTree(points)
                         self.assertEqual(tree.query(queries, 3)[0].dtype, dtype)
-                tree = gputree.KDTree(
-                    points, root_bbox=np.stack((points.min(0), points.max(0)))
-                )
+                tree = gputree.KDTree(points)
                 self.assertEqual(tree.data.dtype, dtype)
-                self.assertEqual(tree.root_bbox.dtype, dtype)
                 distances = gpu.device_query(tree, cp.asarray(queries), k=2)[0]
                 self.assertEqual(distances.dtype, dtype)
                 self.assertEqual(_query(tree, queries)[0].dtype, dtype)

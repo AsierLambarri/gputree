@@ -9,7 +9,7 @@ A compiled tree value holds
 
 Searches that do not qualify for the CPU call back into the Python tree in
 object mode, which uses exactly the same routes as a Python call. Building a
-tree and reading ``data``, ``idx`` and ``root_bbox`` also use object mode,
+tree and reading ``data`` and ``idx`` also use object mode,
 because the tree owns device arrays, which are Python objects.
 """
 
@@ -157,17 +157,15 @@ def _require_radii(r):
 
 
 @overload(KDTree)
-def _construct(data, leafsize=10, compact=False, balanced=False, root_bbox=None):
+def _construct(data):
     """Compile ``KDTree(...)`` inside ``@njit`` code as an object-mode call."""
     _require_coordinates(data, "data")
     result_type = tree_type(data.dtype)
 
-    def implementation(
-        data, leafsize=10, compact=False, balanced=False, root_bbox=None
-    ):
+    def implementation(data):
         """Build the tree in object mode."""
         with objmode(tree=result_type):
-            tree = KDTree(data, leafsize, compact, balanced, root_bbox)
+            tree = KDTree(data)
         return tree  # noqa: RET504  (objmode needs a named result)
 
     return implementation
@@ -328,6 +326,4 @@ def _object_mode_attribute(name, result_type):
 
 
 _object_mode_attribute("data", lambda tree: types.Array(tree.dtype, 2, "C"))
-_object_mode_attribute("root_bbox", lambda tree: types.Array(tree.dtype, 2, "C"))
 _object_mode_attribute("idx", lambda tree: types.Array(types.int64, 1, "C"))
-_object_mode_attribute("leafsize", lambda tree: types.int64)

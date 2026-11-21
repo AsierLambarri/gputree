@@ -55,8 +55,6 @@ class KDTree(TreeAdapter):
     X : array_like or CUDA array, shape (n_samples, n_features)
         Points to index: finite float32 or float64 coordinates. The tree keeps
         this dtype, and queries must have the same one.
-    leaf_size : int, default=40
-        Accepted for compatibility; the GPU layout does not depend on it.
     metric : str, default="minkowski"
         One of :attr:`valid_metrics`.
     **kwargs
@@ -82,14 +80,14 @@ class KDTree(TreeAdapter):
         "infinity",
     )
 
-    def __init__(self, X, leaf_size=40, metric="minkowski", **kwargs):
+    def __init__(self, X, metric="minkowski", **kwargs):
         """Build the tree; see the class docstring for the parameters."""
         p = kwargs.pop("p", 2)
         if kwargs:
             raise TypeError(f"unexpected keyword arguments: {sorted(kwargs)}")
         self.metric = metric
         self.p = _metric_norm(metric, p)
-        self._engine = Engine(X, leafsize=leaf_size)
+        self._engine = Engine(X)
 
     @property
     def data(self):

@@ -33,15 +33,6 @@ class KDTree(TreeAdapter):
     data : array_like or CUDA array, shape (n, m)
         Points to index: finite float32 or float64 coordinates. The tree keeps
         this dtype everywhere; other dtypes raise ``TypeError``.
-    leafsize : int, default=10
-        Accepted for compatibility. The GPU layout uses fixed leaves of 32 to
-        63 points regardless of this value.
-    compact, balanced : bool, default=False
-        Accepted for compatibility; they change nothing. Every node splits
-        its widest axis at the median, equal coordinates are broken by
-        original index, and search boxes are always tight.
-    root_bbox : array_like, shape (2, m), optional
-        A box that must enclose the data, reported by :attr:`root_bbox`.
 
     See Also
     --------
@@ -65,17 +56,9 @@ class KDTree(TreeAdapter):
     array([[0, 1]])
     """
 
-    def __init__(
-        self, data, leafsize=10, compact=False, balanced=False, root_bbox=None
-    ):
+    def __init__(self, data):
         """Build the tree; see the class docstring for the parameters."""
-        self._engine = Engine(
-            data,
-            leafsize=leafsize,
-            compact=compact,
-            balanced=balanced,
-            root_bbox=root_bbox,
-        )
+        self._engine = Engine(data)
 
     @property
     def data(self):
@@ -91,16 +74,6 @@ class KDTree(TreeAdapter):
     def size(self):
         """int: the number of indexed points."""
         return self._engine.n
-
-    @property
-    def leafsize(self):
-        """int: the ``leafsize`` given at construction."""
-        return self._engine.leafsize
-
-    @property
-    def root_bbox(self):
-        """ndarray, shape (2, m): the bounding box given or computed at construction."""
-        return self._engine.bbox.copy()
 
     def query(self, X, k=1, p=2.0, eps=0.0, distance_upper_bound=inf):
         """Find the ``k`` nearest neighbors of every query point.

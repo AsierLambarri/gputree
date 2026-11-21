@@ -19,15 +19,8 @@ def _search(tree, queries, k, radius):
 
 @njit
 def _build_and_return(points):
-    tree = gputree.KDTree(points, 12)
-    return (
-        tree,
-        tree.size,
-        tree.leafsize,
-        tree.data.shape[0],
-        tree.idx.shape[0],
-        tree.root_bbox[1, 0],
-    )
+    tree = gputree.KDTree(points)
+    return tree, tree.size, tree.data.shape[0], tree.idx.shape[0]
 
 
 @njit(parallel=True)
@@ -72,10 +65,9 @@ class CompiledCallers(unittest.TestCase):
 
     def test_construct_return_and_attributes(self):
         points = np.random.default_rng(67).random((300, 2))
-        tree, size, leafsize, n_data, n_idx, upper = _build_and_return(points)
+        tree, size, n_data, n_idx = _build_and_return(points)
         self.assertIsInstance(tree, gputree.KDTree)
-        self.assertEqual((size, leafsize, n_data, n_idx), (300, 12, 300, 300))
-        self.assertEqual(upper, points[:, 0].max())
+        self.assertEqual((size, n_data, n_idx), (300, 300, 300))
         np.testing.assert_array_equal(
             tree.query(points[:4], 1)[1].ravel(), np.arange(4)
         )

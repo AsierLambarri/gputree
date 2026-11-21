@@ -67,11 +67,10 @@ def main():
         out[f"build_dev_{n}_{m}_{np.dtype(dtype).name}"] = ms(
             lambda device=device: gputree.KDTree(device), 5
         )
+    # A build that includes the upload of host data.
     with gputree.config_context(host_fallback=False):
         data = rng.random((1 << 20, 6)).astype(np.float32)
-        out["build_balanced_1M_6"] = ms(
-            lambda: gputree.KDTree(cuda.to_device(data), balanced=True), 5
-        )
+        out["build_upload_1M_6"] = ms(lambda: gputree.KDTree(cuda.to_device(data)), 5)
     # Resident queries.
     for n, m in ((65536, 6), (1 << 20, 6), (65536, 3)):
         data = rng.random((n, m)).astype(np.float32)
