@@ -201,8 +201,8 @@ tests and benchmarks.
 | Route | Serves | Implementation |
 | --- | --- | --- |
 | `host` | Input and output on the host, `p` in {1, 2, inf}, and `queries * log2(n) * m <= 2**17` with `n <= 2**20` | `_thread_search.*_host`: the per-thread walk compiled with `numba.njit`, parallel over queries |
-| `warp` | Euclidean norm, non-empty tree, and `k <= 64` for nearest neighbors | `_leaf_search`: one warp per query, or 32 queries per warp for dense radius batches |
-| `thread` | Everything else (`p != 2`, `k > 64`, empty trees) | `_thread_search.*_device`: one GPU thread per query |
+| `warp` | Euclidean norm, non-empty tree, and `k <= 64` for nearest neighbors, unless one thread per query is faster (see Thread searches) | `_leaf_search`: one warp per query, or 32 queries per warp for dense radius batches |
+| `thread` | Large k-NN batches in few dimensions, and everything else (`p != 2`, `k > 64`, empty trees) | `_stack_search`: one GPU thread per query with a short stack |
 
 The host limits were measured on an RTX 4060 with 24 CPU threads. Below them,
 a GPU round trip, about 0.3 ms for nearest neighbors and 0.6 ms for radius
@@ -238,8 +238,9 @@ threads that move then stay in step, which reduces SIMT divergence.
 `nearest_k` keeps the best `k` pairs in a binary max-heap in the caller's
 arrays and sorts them at the end. `radius_next` returns after every match
 with the state `(node, previous, row)`, where a nonzero `row` resumes the
-scan inside the bucket `previous`. The device functions, the thread-per-query
-kernels and the host route all use this walk.
+scan inside the bucket `previous`. The device functions and the host route
+use this walk; batched GPU searches use the stack walk of `_stack_search.py`
+(see Thread searches).
 
 ### Warp searches
 
@@ -294,6 +295,29 @@ follow the visiting order. When
 sorting is requested, the GPU sorts rows of up to 32 entries in the
 registers of one warp and longer rows with one block, in shared memory up to
 2,048 entries. Short CPU rows use an insertion sort.
+
+### Thread searches
+
+`_stack_search.py` runs one GPU thread per query. The walk goes to the child
+on the query's side of each split plane and pushes the other child, with the
+query's offset from the plane, on a per-thread stack that holds at most one
+entry per level. A child taken from the stack is skipped when its offset
+exceeds the cutoff or, above the leaves, when its tight box is out of reach.
+Testing boxes only there was faster than testing every node on the way down.
+Buckets are scanned with the same screens and exact distances as the other
+searches. `k = 1` keeps the best pair in registers, `k <= 64` keeps a heap
+in per-thread memory, and larger `k` ranks in the output row. Kernels are
+compiled for each dimension. Batches of at least 2**18 queries, except k-NN
+with `k = 1`, are first sorted by home leaf.
+
+One thread per query does less work than a warp per query but needs enough
+queries to fill the GPU, which holds about 37,000 threads on an RTX 4060. The
+router therefore uses it for k-NN with `k = 1` from 16,384 queries in up to
+six dimensions, and with `k <= 16` from 16,384 queries in one or two
+dimensions, 131,072 in three or four and 1,048,576 in five or six. The warp
+search stays faster for larger `k`, for Euclidean radius searches and in more
+dimensions. Smaller (2-3 points) or larger (8-15 points) buckets changed these
+searches by at most about 10% either way, so buckets keep 4 to 7 points.
 
 ## Streams, lifetimes and pickling
 

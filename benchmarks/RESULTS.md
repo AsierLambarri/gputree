@@ -1,5 +1,128 @@
 # Benchmark results
 
+## Box tree and thread searches (0.3)
+
+RTX 4060, uniform float32 data unless noted, warmed medians in ms. gputree times come from `benchmarks/suite.py` and
+`benchmarks/heavy.py` with queries and results on the GPU; they include the Python call, about 0.13 ms.
+numba-kdtree 0.6.0 runs on 24 CPU threads with NumPy input and output. cudaKDTree (commit `37ce4c3`) is timed from
+C++ with `benchmarks/cudakdtree.cu`, so it pays no Python cost; it uses float32 distances (gputree computes exact
+float64 distances and returns sorted rows) and returns heap-ordered (unsorted) rows for its heap variants. 0.1 is
+commit `39a9cbd`, 0.2 (CuPy) is commit `6f8a7ff` and 0.2 (main) is commit `7cc6611`; their numbers are the recorded
+ones in the sections below. "Search" names the 0.3 route used: `warp` (one warp per query), `thread` (one thread per
+query with a short stack), `grouped` (32 queries per warp), and "sorted" when queries were first ordered by home
+leaf. cudaKDTree variants: `stack` and `CCT` (closest-corner tracking) traversals of its left-balanced tree with one
+thread per query; `fcp` (k = 1), `fixed` (sorted list) and `heap` candidate lists; builds use its thrust builder.
+The CCT column is the cudaKDTree traversal closest to gputree's (it prunes by box distance).
+
+### gputree versions
+
+| Case | 0.1 | 0.2 (CuPy) | 0.2 (main) | 0.3 | 0.3 search |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 65K × 3D | 2.69 | 2.87 | 1.54 | 1.41 | build |
+| 65K × 6D | 2.79 | 2.86 | 1.54 | 1.5 | build |
+| 1M × 3D | 23.4 | 24.0 | 17.8 | 9.29 | build |
+| 1M × 6D | 28.4 | 26.2 | 19.8 | 12.3 | build |
+| 1M × 6D, float64 | – | 70.9 | 28.1 | 15.4 | build |
+| 4M × 3D | – | 141 | 105 | 36.5 | build |
+| 65K × 6D, 2,048 q, k = 1 | 0.347 | 0.43 | 0.35 | 0.297 | warp |
+| 65K × 6D, 2,048 q, k = 16 | 0.835 | 0.76 | 0.71 | 0.633 | warp |
+| 65K × 6D, 2,048 q, k = 64 | 2.21 | 1.87 | 1.9 | 1.33 | warp |
+| 65K × 6D, 2,048 q, radius | – | 0.64 | 0.44 | 0.445 | warp |
+| 65K × 6D, 16,384 q, k = 1 | – | 1.78 | 1.81 | 1.02 | thread |
+| 65K × 6D, 16,384 q, k = 16 | – | 4.29 | 4.49 | 3.92 | warp |
+| 65K × 6D, 16,384 q, k = 64 | – | 12.6 | 13.4 | 8.95 | warp |
+| 65K × 6D, 16,384 q, radius | – | 1.82 | 1.71 | 1.69 | warp |
+| 1M × 6D, 2,048 q, k = 1 | 0.425 | 0.5 | 0.42 | 0.305 | warp |
+| 1M × 6D, 2,048 q, k = 16 | 0.95 | 1 | 0.96 | 0.77 | warp |
+| 1M × 6D, 2,048 q, k = 64 | 2.27 | 2.25 | 2.17 | 1.48 | warp |
+| 1M × 6D, 2,048 q, radius | – | 1.45 | 1.23 | 1.14 | warp |
+| 1M × 6D, 16,384 q, k = 1 | – | 2.33 | 2.23 | 1.36 | thread |
+| 1M × 6D, 16,384 q, k = 16 | – | 5.68 | 5.6 | 4.67 | warp |
+| 1M × 6D, 16,384 q, k = 64 | – | 15.0 | 14.9 | 10.1 | warp |
+| 1M × 6D, 16,384 q, radius | – | 7.29 | 6.59 | 6.18 | warp, sorted |
+| 65K × 3D, 2,048 q, k = 1 | 0.308 | 0.25 | 0.17 | 0.143 | warp |
+| 65K × 3D, 2,048 q, k = 16 | 0.899 | 0.37 | 0.29 | 0.223 | warp |
+| 65K × 3D, 2,048 q, k = 64 | 2.37 | 0.81 | 0.76 | 0.385 | warp |
+| 65K × 3D, 2,048 q, radius | – | 0.43 | 0.3 | 0.291 | warp |
+| 65K × 3D, 16,384 q, k = 1 | – | 0.63 | 0.57 | 0.263 | thread |
+| 65K × 3D, 16,384 q, k = 16 | – | 1.5 | 1.49 | 1.03 | warp |
+| 65K × 3D, 16,384 q, k = 64 | – | 4.76 | 4.99 | 2.18 | warp |
+| 65K × 3D, 16,384 q, radius | – | 0.66 | 0.48 | 0.487 | warp |
+| Self radius, 1M × 3D | – | – | 20.9 | 12.3 | grouped |
+| Self k = 16, 1M × 3D | – | – | 85.4 | 44.5 | thread |
+| Self radius, 1M × 6D | – | – | 65.4 | 60.5 | warp, sorted |
+| Self k = 16, 1M × 6D | – | – | 340 | 240 | thread |
+
+### Against numba-kdtree and cudaKDTree
+
+| Case | gputree 0.3 (search) | numba-kdtree | cudaKDTree best (variant) | cudaKDTree CCT |
+| --- | ---: | ---: | ---: | ---: |
+| Build 65K × 3D | 1.41 | 6.12 | 1.99 (thrust) | – |
+| Build 65K × 6D | 1.5 | 6.38 | 13.0 (thrust) | – |
+| Build 1M × 3D | 9.29 | 131 | 52.3 (thrust) | – |
+| Build 1M × 6D | 12.3 | 139 | 223 (thrust) | – |
+| Build 4M × 3D | 36.5 | 625 | 259 (thrust) | – |
+| 65K × 6D, 2,048 q, k = 1 | 0.297 (warp) | 0.693 | 0.284 (CCT·fcp) | 0.284 |
+| 65K × 6D, 2,048 q, k = 16 | 0.633 (warp) | 1.45 | 1.01 (CCT·fixed) | 1.01 |
+| 65K × 6D, 2,048 q, k = 64 | 1.33 (warp) | 3.16 | 2.83 (CCT·heap) | 2.83 |
+| 65K × 6D, 2,048 q, radius | 0.445 (warp) | 2.46 | 1.14 (CCT) | 1.14 |
+| 65K × 6D, 16,384 q, k = 1 | 1.02 (thread) | 3.2 | 0.782 (stack·fcp) | 1.36 |
+| 65K × 6D, 16,384 q, k = 16 | 3.92 (warp) | 11.3 | 4.51 (stack·heap) | 4.82 |
+| 65K × 6D, 16,384 q, k = 64 | 8.95 (warp) | 26.3 | 11.3 (stack·heap) | 11.8 |
+| 65K × 6D, 16,384 q, radius | 1.69 (warp) | 18.1 | 4.76 (stack) | 6.17 |
+| 1M × 6D, 2,048 q, k = 1 | 0.305 (warp) | 1.3 | 0.453 (CCT·fcp) | 0.453 |
+| 1M × 6D, 2,048 q, k = 16 | 0.77 (warp) | 4.04 | 1.44 (CCT·fixed) | 1.44 |
+| 1M × 6D, 2,048 q, k = 64 | 1.48 (warp) | 8.21 | 3.66 (CCT·heap) | 3.66 |
+| 1M × 6D, 2,048 q, radius | 1.14 (warp) | 14.7 | 6.4 (CCT) | 6.4 |
+| 1M × 6D, 16,384 q, k = 1 | 1.36 (thread) | 8.49 | 1.37 (stack·fcp) | 1.66 |
+| 1M × 6D, 16,384 q, k = 16 | 4.67 (warp) | 29.4 | 6.26 (CCT·fixed) | 6.26 |
+| 1M × 6D, 16,384 q, k = 64 | 10.1 (warp) | 61.4 | 14.4 (CCT·heap) | 14.4 |
+| 1M × 6D, 16,384 q, radius | 6.18 (warp, sorted) | 111 | 33.1 (CCT) | 33.1 |
+| 65K × 3D, 2,048 q, k = 1 | 0.143 (warp) | 0.287 | 0.0391 (CCT·fcp) | 0.0391 |
+| 65K × 3D, 2,048 q, k = 16 | 0.223 (warp) | 0.318 | 0.0936 (CCT·fixed) | 0.0936 |
+| 65K × 3D, 2,048 q, k = 64 | 0.385 (warp) | 0.857 | 0.39 (CCT·heap) | 0.39 |
+| 65K × 3D, 2,048 q, radius | 0.291 (warp) | 0.541 | 0.0788 (CCT) | 0.0788 |
+| 65K × 3D, 16,384 q, k = 1 | 0.263 (thread) | 0.666 | 0.0685 (stack·fcp) | 0.0812 |
+| 65K × 3D, 16,384 q, k = 16 | 1.03 (warp) | 2.31 | 0.248 (CCT·fixed) | 0.248 |
+| 65K × 3D, 16,384 q, k = 64 | 2.18 (warp) | 6.93 | 1.5 (CCT·heap) | 1.5 |
+| 65K × 3D, 16,384 q, radius | 0.487 (warp) | 4.03 | 0.216 (CCT) | 0.216 |
+| Self k = 16, 1M × 3D | 44.5 (thread) | 246 | 26.4 (CCT·heap) | 26.4 |
+| Self radius, 1M × 3D | 12.3 (grouped) | 314 | 8.77 (stack) | 10.4 |
+| Self k = 16, 1M × 6D | 240 (thread) | 2,089 | 361 (stack·heap) | 478 |
+| Self radius, 1M × 6D | 60.5 (warp, sorted) | 1,202 | 116 (stack) | 188 |
+
+### Choosing between warp and thread searches
+
+A sweep over dimensions, batch sizes and `k` compared the two routes. For Euclidean k-NN the thread search is
+faster for `k = 1` from 16,384 queries in 2 to 6 dimensions, for `k <= 16` from 16,384 queries in 2 dimensions,
+131,072 in 3-4 and 1,048,576 in 5-6, and never for `k = 64` or Euclidean radius searches. This sets
+`_thread_minimum` in `src/gputree/_routing.py`.
+
+| Search | Thread search used from | Thread against warp |
+| --- | --- | --- |
+| k-NN, k = 1 | 16,384 queries in 2-6D | 1.25-4.3x faster |
+| k-NN, k <= 16 | 16,384 queries in 2D; 131,072 in 3-4D; 1,048,576 in 5-6D | 3-47% faster |
+| k-NN, k = 64 | never | 1.5-6.7x slower |
+| Radius, Euclidean | never | warp faster or within 7%, except one 2D case |
+
+Sorting queries by home leaf helped only at about a million queries with `k > 1` (3-17%) and slowed `k = 1` by up
+to 2.4x at 16,384 queries, so batches are sorted from 2**18 queries and never for `k = 1`. With float64 trees the
+thread search wins at least as often (for example 3D, 131,072 queries, `k = 1`: 3.09 against 8.47 ms), so the
+float32 thresholds are safe there.
+
+### Bucket size
+
+Buckets of 2-3 or 8-15 points instead of 4-7 changed builds and thread searches by at most about 10-13% either way,
+with no consistent winner (8-15 points: radius 5-10% faster and builds up to 13% faster, k-NN 5-10% slower), so
+buckets keep 4 to 7 points.
+
+### Cold start
+
+A fresh process imports gputree, builds 65,536 × 6D points from device input, and runs k-NN, a radius count and a
+sorted radius list. It takes 8.2 s with an empty kernel cache and 0.62 s with a warm one, against 7.2 s and 3.2 s for
+0.2 (main) and 4.6 s and 1.2 s for 0.2 (CuPy). The warm start is faster because no CCCL sort compiles in each
+process; the empty-cache start is 1 s slower because 0.3 compiles more kernels.
+
 ## CuPy to CCCL migration (Phases 0-5 and four tuning iterations)
 
 Previous = commit `6f8a7ff` (CuPy); current = this work. RTX 4060, quiet GPU, interleaved runs, median of two

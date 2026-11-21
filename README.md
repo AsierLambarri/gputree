@@ -47,18 +47,23 @@ The tests need a physical CUDA device.
 
 ## When is it fast?
 
-These are warmed medians from an RTX 4060 on uniform float32 data, measured
-with `benchmarks/bench.py`. Comparisons with numba-kdtree running on 24 CPU
-threads are in [benchmarks/RESULTS.md](benchmarks/RESULTS.md).
+These are warmed medians from an RTX 4060 on uniform float32 data, with the
+queries and results on the GPU, measured with `benchmarks/suite.py` and
+`benchmarks/heavy.py`. Comparisons with earlier versions, with numba-kdtree
+running on 24 CPU threads and with cudaKDTree are in
+[benchmarks/RESULTS.md](benchmarks/RESULTS.md).
 
 | Workload (resident, float32) | gputree |
 | --- | ---: |
-| 65,536 × 6D, 2,048 queries, k = 16 | 0.71 ms |
-| 65,536 × 6D, 2,048 queries, radius | 0.44 ms |
-| 65,536 × 6D, 16,384 queries, k = 16 | 4.49 ms |
-| 1,048,576 × 6D, 2,048 queries, k = 16 | 0.96 ms |
-| 1,048,576 × 6D, 16,384 queries, k = 16 | 5.60 ms |
-| 1,048,576 × 6D, 16,384 queries, radius | 6.59 ms |
+| 65,536 × 6D, 2,048 queries, k = 16 | 0.63 ms |
+| 65,536 × 6D, 2,048 queries, radius | 0.45 ms |
+| 65,536 × 6D, 16,384 queries, k = 16 | 3.92 ms |
+| 1,048,576 × 6D, 2,048 queries, k = 16 | 0.77 ms |
+| 1,048,576 × 6D, 16,384 queries, k = 16 | 4.67 ms |
+| 1,048,576 × 6D, 16,384 queries, radius | 6.18 ms |
+| 1,048,576 × 6D, 16,384 queries, k = 1 | 1.36 ms |
+| 1,048,576 × 3D, every point as a query, k = 16 | 44.5 ms |
+| Build 1,048,576 × 6D from device input | 12.3 ms |
 
 Trees are built on the GPU without a global sort. Small trees from host data
 are built on the CPU instead.
@@ -271,9 +276,12 @@ Search routes (`"auto"`, the default, picks one per call):
 - `host` runs small host-to-host problems on the CPU, with the per-thread
   search compiled by `numba.njit`.
 - `warp` runs one warp per query and serves the Euclidean norm with
-  `k <= 64`. Dense radius batches in at most four dimensions, such as every
-  point of the tree, are answered 32 queries per warp.
-- `thread` runs one GPU thread per query and serves everything else.
+  `k <= 64`, except large k-NN batches in few dimensions. Dense radius
+  batches in at most four dimensions, such as every point of the tree, are
+  answered 32 queries per warp.
+- `thread` runs one GPU thread per query with a short stack. It answers large
+  k-NN batches in few dimensions (with `k = 1` from 16,384 queries in up to
+  six dimensions) and everything the warp route does not serve.
 
 Every route walks the same tree and returns the same results.
 
@@ -281,6 +289,8 @@ Every route walks the same tree and returns the same results.
 
 ```sh
 NUMBA_NUM_THREADS=24 python benchmarks/bench.py --cpu > results.csv
+python benchmarks/suite.py > suite.json
+python benchmarks/heavy.py > heavy.json
 ```
 
 [benchmarks/RESULTS.md](benchmarks/RESULTS.md) records the current numbers.

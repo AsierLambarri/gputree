@@ -34,11 +34,25 @@ version 1 pickles still load (the tree is rebuilt from their points).
 - **Searches.** k-NN ranking compares distances through their integer bit
   patterns, which order the same way but avoid slow float64 instructions.
   Dense radius batches in up to four dimensions (such as every point of the
-  tree) are answered 32 queries per warp. Single-thread walks prune with
-  boxes down to the leaves and with planes below, and screen every norm in
-  the coordinate precision before the exact float64 distance.
+  tree) are answered 32 queries per warp. Single-thread walks prune with boxes
+  down to the leaves and with planes below, and screen every norm in the
+  coordinate precision before the exact float64 distance. Large k-NN batches
+  in few dimensions (for `k = 1`, from 16,384 queries in up to six dimensions)
+  run one thread per query with a short stack, up to 4x faster than one warp
+  per query there. The thread route also serves other norms and `k > 64`; on
+  1,048,576 × 6D points with 16,384 queries, p = 1 k-NN takes 16.3 ms (445 ms
+  in 0.2), `k = 100` 31.0 ms (56.9 ms) and a p = inf radius search 34.6 ms
+  (448 ms).
 - **Sorting radius rows** uses small Numba kernels (one warp or one block per
   row) instead of a global radix sort.
+- **Performance.** Compared with 0.2 on an RTX 4060 (see
+  `benchmarks/RESULTS.md`): builds are 1.6-1.9x faster at 1,048,576 points and
+  2.9x at 4,194,304 (17.8 to 9.29 ms for 1,048,576 × 3D); k-NN is 1.1-2.3x
+  faster, and 1.6-2.2x for `k = 1` batches of 16,384 queries; radius batches
+  are unchanged (0.99-1.08x); self-queries of every point are 1.1-2.4x faster.
+  A 1,048,576 × 6D float32 tree takes about 45% less device memory. A new
+  process with a warm kernel cache starts in 0.6 s instead of 3.2 s; with an
+  empty cache it takes 8.2 s instead of 7.2 s, because more kernels compile.
 
 ## 0.2.0
 
