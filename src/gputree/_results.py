@@ -1,15 +1,15 @@
 """Small helpers for the engine: the reported bounding box and CSR row sorting."""
 
 import numpy as np
-from numba import cuda
+from numba import cuda, int64
 
-from ._device import (
-    as_host,
-    copy,
-    empty,
-    launch,
-    radix_sort_pairs,
-)
+from ._device import as_host, as_numba, launch_kernel
+
+SORT_TILE = 2048
+"""Longest row sorted in shared memory; longer rows are sorted in place."""
+
+SORT_THREADS = 256
+LARGEST = 0x7FFFFFFFFFFFFFFF
 
 
 def reported_bounding_box(root_bbox, lower, upper):
@@ -41,39 +41,84 @@ def check_root_bbox(root_bbox, lower, upper, dtype):
 
 
 @cuda.jit(cache=True)
-def _row_keys(offsets, indices, n_points, keys):
-    """Build the key ``row * n_points + index`` of every CSR slot.
-
-    The row of a slot is found by binary search: the first row whose end
-    offset lies beyond the slot.
-    """
-    rows = offsets.size - 1
-    for slot in range(cuda.grid(1), indices.size, cuda.gridsize(1)):
-        low, high = 0, rows - 1
-        while low < high:
-            middle = (low + high) // 2
-            if offsets[middle + 1] > slot:
-                high = middle
-            else:
-                low = middle + 1
-        keys[slot] = low * n_points + indices[slot]
-
-
-def sort_rows(offsets, indices, n_points, stream):
-    """Sort every CSR row of original indices in place on the device.
-
-    Rows are sorted together with one integer key ``row * n_points + index``,
-    which one radix sort orders on the GPU; the sorted indices are carried
-    along as the values.
-    """
-    if not len(indices):
+def _sort_short_rows(offsets, indices):
+    """Sort every row of at most 32 entries with one warp, in registers."""
+    thread = cuda.grid(1)
+    row = thread // 32
+    lane = thread % 32
+    if row >= offsets.size - 1:
         return
-    keys = empty(len(indices), np.uint64, stream=stream)
-    launch(_row_keys, len(indices), stream, offsets, indices, n_points, keys)
-    bits = (len(offsets) * n_points).bit_length()
-    sorted_keys = empty(len(indices), np.uint64, stream=stream)
-    sorted_indices = empty(len(indices), np.int64, stream=stream)
-    radix_sort_pairs(
-        keys, indices, sorted_keys, sorted_indices, stream, end_bit=min(bits, 64)
-    )
-    copy(sorted_indices, indices, stream)
+    start = offsets[row]
+    length = offsets[row + 1] - start
+    if length <= 1 or length > 32:
+        return
+    value = indices[start + lane] if lane < length else int64(LARGEST)
+    width = 2
+    while width <= 32:
+        stride = width // 2
+        while stride:
+            other = cuda.shfl_xor_sync(0xFFFFFFFF, value, stride)
+            keep_smaller = ((lane & width) == 0) == ((lane & stride) == 0)
+            if (other < value) == keep_smaller:
+                value = other
+            stride //= 2
+        width *= 2
+    if lane < length:
+        indices[start + lane] = value
+
+
+@cuda.jit(device=True, inline=True)
+def _sort_in_place(values, length):
+    """Sort ``values[:length]`` with all threads of the block.
+
+    This is the bitonic network whose comparators all point the same way:
+    each merge first compares mirrored entries, then halves. Entries past
+    ``length`` act as infinity, so their comparators are skipped.
+    """
+    thread = cuda.threadIdx.x
+    padded = 1
+    while padded < length:
+        padded *= 2
+    width = 2
+    while width <= padded:
+        stride = width - 1
+        while True:
+            for item in range(thread, padded, cuda.blockDim.x):
+                partner = item ^ stride
+                if item < partner < length and values[partner] < values[item]:
+                    values[item], values[partner] = values[partner], values[item]
+            cuda.syncthreads()
+            stride = width // 4 if stride == width - 1 else stride // 2
+            if stride == 0:
+                break
+        width *= 2
+
+
+@cuda.jit(cache=True)
+def _sort_long_rows(offsets, indices):
+    """Sort every row of more than 32 entries with one block."""
+    tile = cuda.shared.array(SORT_TILE, int64)
+    row = cuda.blockIdx.x
+    start = offsets[row]
+    length = offsets[row + 1] - start
+    if length <= 32:
+        return
+    if length > SORT_TILE:
+        _sort_in_place(indices[start : start + length], length)
+        return
+    for item in range(cuda.threadIdx.x, length, cuda.blockDim.x):
+        tile[item] = indices[start + item]
+    cuda.syncthreads()
+    _sort_in_place(tile, length)
+    for item in range(cuda.threadIdx.x, length, cuda.blockDim.x):
+        indices[start + item] = tile[item]
+
+
+def sort_rows(offsets, indices, stream):
+    """Sort every CSR row of original indices in place on the device."""
+    rows = len(offsets) - 1
+    if rows <= 0 or not len(indices):
+        return
+    arrays = as_numba(offsets, indices)
+    launch_kernel(_sort_short_rows, (rows + 3) // 4, 128, stream, *arrays)
+    launch_kernel(_sort_long_rows, rows, SORT_THREADS, stream, *arrays)

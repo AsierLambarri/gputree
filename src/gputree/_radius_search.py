@@ -143,7 +143,7 @@ class RadiusSearchMixin:
         if sort:
             required = _total(offsets, stream)
             if required <= indices.size:
-                sort_rows(offsets, indices[:required], self.n, stream)
+                sort_rows(offsets, indices[:required], stream)
         self.retain(
             stream,
             queries,
