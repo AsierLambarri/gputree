@@ -13,6 +13,6 @@ functions for ``@numba.cuda.jit`` kernels.
 from . import _numba_support  # noqa: F401  (registers Numba support)
 from .kd_tree import KDTree, KDTreeType
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = ["KDTree", "KDTreeType"]
