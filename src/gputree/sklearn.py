@@ -129,7 +129,8 @@ class KDTree(TreeAdapter):
         dualtree, breadth_first : bool, default=False
             Accepted for compatibility.
         sort_results : bool, default=True
-            Accepted for compatibility; results are always sorted.
+            Sort every row by distance, then index. Otherwise the neighbors of
+            a row come in an unspecified order, which is faster.
 
         Returns
         -------
@@ -146,7 +147,7 @@ class KDTree(TreeAdapter):
             )
         queries = self._queries(X)
         distances, indices, _ = self._host_result(
-            *self._engine.nearest(queries, k, inf)
+            *self._engine.nearest(queries, k, inf, sort=bool(sort_results))
         )
         indices = indices.astype(np.intp, copy=False)
         return (distances, indices) if return_distance else indices

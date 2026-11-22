@@ -9,9 +9,12 @@ level. A popped child is skipped when that distance exceeds the cutoff, which
 shrinks as neighbors are found. The walk ends at buckets of a few points.
 
 :func:`_next_bucket` is the walk. Each search loops over the buckets it
-returns: :func:`_closest` keeps the nearest point, :func:`_k_nearest` ranks
-``k`` points in a heap that is sorted when the walk ends, and :func:`_within`
-counts or lists the points within a radius.
+returns: :func:`_closest` keeps the nearest point, :func:`_k_nearest_packed`
+(float32 trees) and :func:`_k_nearest` (float64 trees) rank ``k`` points in a
+heap that can be sorted when the walk ends, and :func:`_within` counts or
+lists the points within a radius. For float32 trees each heap entry packs the
+squared distance and the original index into one int64, as cudaKDTree's
+candidate lists do, so ranking is a single integer comparison.
 
 Points are ranked by their squared Euclidean distance in the coordinate
 precision (:func:`gputree._arithmetic.coordinate_squared_distance`), as in
@@ -28,7 +31,9 @@ import math
 from collections import namedtuple
 from functools import cache
 
-from numba import cuda, from_dtype, int32, int64
+import numpy as np
+from numba import cuda, float32, from_dtype, int32, int64
+from numba.cuda import libdevice
 
 from ._arithmetic import coordinate_squared_distance, narrow
 from ._box_tree import bucket_depth, leaf_start
@@ -202,13 +207,13 @@ def _closest(tree, point, dimensions, bound, nodes, gaps):
 
 @cuda.jit(device=True, inline=True)
 def _k_nearest(
-    tree, point, dimensions, k, bound, nodes, gaps, heap_squared, heap_indices
+    tree, point, dimensions, k, bound, nodes, gaps, heap_squared, heap_indices, sort
 ):
     """Rank the ``k`` nearest points into a heap and return how many were found.
 
     Only points strictly closer than ``bound`` count, unless it is infinite.
-    On return the first entries of the heap arrays hold the neighbors in
-    ascending ``(squared distance, index)`` order.
+    On return the first entries of the heap arrays hold the neighbors, in
+    ascending ``(squared distance, index)`` order when ``sort``.
     """
     points, ids = tree.points, tree.ids
     limit = narrow(points, point, bound)
@@ -238,11 +243,95 @@ def _k_nearest(
                 heap_indices[0] = index
                 _sift_down(heap_squared, heap_indices, found)
                 cutoff = heap_squared[0]
-    # Heap sort: repeatedly move the largest remaining entry to the end.
-    for end in range(found - 1, 0, -1):
-        heap_squared[0], heap_squared[end] = heap_squared[end], heap_squared[0]
-        heap_indices[0], heap_indices[end] = heap_indices[end], heap_indices[0]
-        _sift_down(heap_squared, heap_indices, end)
+    if sort:
+        # Heap sort: repeatedly move the largest remaining entry to the end.
+        for end in range(found - 1, 0, -1):
+            heap_squared[0], heap_squared[end] = heap_squared[end], heap_squared[0]
+            heap_indices[0], heap_indices[end] = heap_indices[end], heap_indices[0]
+            _sift_down(heap_squared, heap_indices, end)
+    return found
+
+
+@cuda.jit(device=True, inline=True)
+def _pack(squared, index):
+    """Return one int64 key that orders like ``(squared, index)``.
+
+    A nonnegative float32 orders like its bit pattern, so the squared distance
+    fills the high 32 bits and the original index the low 32 bits.
+    """
+    return (int64(libdevice.float_as_int(squared)) << 32) | int64(index)
+
+
+@cuda.jit(device=True, inline=True)
+def _unpack(key):
+    """Return the ``(squared distance, index)`` of a packed key."""
+    return libdevice.int_as_float(int32(key >> 32)), key & 0xFFFFFFFF
+
+
+@cuda.jit(device=True, inline=True)
+def _sift_key(keys, size, key):
+    """Put ``key`` at the root of a max-heap of ``size`` keys and sift it down."""
+    slot = 0
+    while True:
+        child = 2 * slot + 1
+        if child >= size:
+            break
+        if child + 1 < size and keys[child + 1] > keys[child]:
+            child += 1
+        if keys[child] <= key:
+            break
+        keys[slot] = keys[child]
+        slot = child
+    keys[slot] = key
+
+
+@cuda.jit(device=True, inline=True)
+def _k_nearest_packed(tree, point, dimensions, k, bound, nodes, gaps, keys, sort):
+    """Rank the ``k`` nearest points of a float32 tree as packed keys.
+
+    The heap starts full of keys that stand for the bound, as cudaKDTree's
+    candidate lists do: a key enters when it ranks before the root. Only
+    points strictly closer than ``bound`` count, unless it is infinite.
+    Returns how many were found; the first keys hold them, ascending when
+    ``sort``.
+    """
+    points, ids = tree.points, tree.ids
+    limit = narrow(points, point, bound)
+    cutoff = limit * limit
+    sentinel = _pack(cutoff, MAX_POINTS if bound == math.inf else 0)
+    for slot in range(k):
+        keys[slot] = sentinel
+    top = _start(tree, nodes, gaps)
+    while True:
+        bucket, top = _next_bucket(tree, point, dimensions, nodes, gaps, top, cutoff)
+        if bucket == 0:
+            break
+        start, stop = _bucket_rows(tree, bucket)
+        for row in range(start, stop):
+            squared = coordinate_squared_distance(points, row, point, dimensions)
+            if squared > cutoff:
+                continue
+            key = _pack(squared, ids[row])
+            if key < keys[0]:
+                _sift_key(keys, k, key)
+                cutoff = _unpack(keys[0])[0]
+    found = 0
+    for slot in range(k):
+        if keys[slot] < sentinel:
+            found += 1
+    if sort:
+        # Heap sort: repeatedly move the largest remaining key to the end.
+        for end in range(k - 1, 0, -1):
+            largest = keys[0]
+            _sift_key(keys, end, keys[end])
+            keys[end] = largest
+    else:
+        # Move the keys of found points to the front, in heap order.
+        slot = 0
+        for scan in range(k):
+            if keys[scan] < sentinel:
+                keys[slot] = keys[scan]
+                slot += 1
     return found
 
 
@@ -310,8 +399,8 @@ def _closest_kernel(dimensions, dtype):
 
 
 @cache
-def _k_nearest_kernel(dimensions, dtype, slots):
-    """Return the k-NN kernel for one dimension, dtype and heap capacity."""
+def _k_nearest_kernel(dimensions, dtype, slots, sort):
+    """Return the float64 k-NN kernel for one dimension, heap capacity and order."""
     element = from_dtype(dtype)
     local_slots = max(slots, 1)
 
@@ -351,6 +440,7 @@ def _k_nearest_kernel(dimensions, dtype, slots):
                 gaps,
                 distances[query],
                 indices[query],
+                sort,
             )
             for rank in range(found):
                 distances[query, rank] = math.sqrt(distances[query, rank])
@@ -367,10 +457,58 @@ def _k_nearest_kernel(dimensions, dtype, slots):
                 gaps,
                 heap_squared,
                 heap_indices,
+                sort,
             )
             for rank in range(found):
                 distances[query, rank] = math.sqrt(heap_squared[rank])
                 indices[query, rank] = heap_indices[rank]
+        for rank in range(found, k):
+            distances[query, rank] = math.inf
+            indices[query, rank] = -1
+        counts[query] = found
+
+    return search
+
+
+@cache
+def _packed_k_nearest_kernel(dimensions, slots, sort):
+    """Return the float32 k-NN kernel for one dimension, heap capacity and order."""
+    local_slots = max(slots, 1)
+
+    @cuda.jit(cache=True)
+    def search(
+        points,
+        ids,
+        split_axes,
+        split_values,
+        depth,
+        queries,
+        k,
+        bound,
+        distances,
+        indices,
+        counts,
+    ):
+        """Find the ``k`` nearest neighbors of every query, one thread each."""
+        query = cuda.grid(1)
+        if query >= queries.shape[0]:
+            return
+        tree = _Tree(points, ids, split_axes, split_values, depth)
+        point = cuda.local.array(dimensions, float32)
+        _load_query(queries, query, point, dimensions)
+        nodes = cuda.local.array(STACK_DEPTH, int32)
+        gaps = cuda.local.array(STACK_DEPTH, float32)
+        if slots == 0:
+            keys = indices[query]  # the heap lives in the output row
+        else:
+            keys = cuda.local.array(local_slots, int64)
+        found = _k_nearest_packed(
+            tree, point, dimensions, k, bound, nodes, gaps, keys, sort
+        )
+        for rank in range(found):
+            squared, index = _unpack(keys[rank])
+            distances[query, rank] = math.sqrt(squared)
+            indices[query, rank] = index
         for rank in range(found, k):
             distances[query, rank] = math.inf
             indices[query, rank] = -1
@@ -459,10 +597,11 @@ def _blocks(n_queries):
     return (n_queries + THREADS - 1) // THREADS
 
 
-def nearest(index, queries, k, bound, distances, indices, counts, stream):
+def nearest(index, queries, k, bound, distances, indices, counts, stream, sort=True):
     """Find the ``k`` nearest neighbors of every query with one thread each.
 
-    ``distances`` must have the tree's dtype.
+    ``distances`` must have the tree's dtype. Rows are sorted by distance, then
+    original index, when ``sort``; otherwise their order is unspecified.
     """
     if not len(queries):
         return
@@ -470,8 +609,11 @@ def nearest(index, queries, k, bound, distances, indices, counts, stream):
     if k == 1:
         kernel = _closest_kernel(dimensions, dtype)
         options = (float(bound),)
+    elif dtype == np.float32:
+        kernel = _packed_k_nearest_kernel(dimensions, _capacity(k), sort)
+        options = (int(k), float(bound))
     else:
-        kernel = _k_nearest_kernel(dimensions, dtype, _capacity(k))
+        kernel = _k_nearest_kernel(dimensions, dtype, _capacity(k), sort)
         options = (int(k), float(bound))
     launch_kernel(
         kernel,

@@ -155,7 +155,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
 
     # Nearest neighbors --------------------------------------------------------------
 
-    def nearest(self, queries, k, bound, *, stream=None, out=None):
+    def nearest(self, queries, k, bound, *, sort=True, stream=None, out=None):
         """Find the ``k`` nearest neighbors of every query in the Euclidean norm.
 
         Parameters
@@ -167,6 +167,8 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
             Number of neighbors.
         bound : float
             Strict upper bound on distances, or ``inf``.
+        sort : bool, default=True
+            Sort every row by distance, then original index.
         stream : optional
             Stream for device work; the legacy default stream by default.
         out : tuple of three CUDA arrays, optional
@@ -193,6 +195,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
             indices,
             counts,
             stream,
+            sort=sort,
         )
         self.retain(stream, queries, device_queries, distances, indices, counts)
         if isinstance(queries, np.ndarray):

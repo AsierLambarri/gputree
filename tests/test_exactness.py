@@ -49,6 +49,27 @@ class NearestNeighbors(unittest.TestCase):
         self.check(data, queries, 8, bound=0.9)
         self.check(data, queries, 3, bound=0.0)
 
+    def test_unsorted_rows_hold_the_same_neighbors(self):
+        rng = np.random.default_rng(41)
+        for dtype in (np.float32, np.float64):
+            data = tricky_points(rng, 3000, 3, dtype)
+            queries = query_points(rng, data, 40)
+            tree = gputree.KDTree(data)
+            for k in (5, 70):
+                expected = brute_nearest(data, queries, k)
+                with self.subTest(dtype=dtype, k=k):
+                    distances, indices, counts = tree.query(
+                        queries, k, return_sorted=False
+                    )
+                    order = np.lexsort((indices, distances))
+                    np.testing.assert_array_equal(
+                        np.take_along_axis(indices, order, 1), expected[1]
+                    )
+                    np.testing.assert_array_equal(
+                        np.take_along_axis(distances, order, 1), expected[0]
+                    )
+                    np.testing.assert_array_equal(counts, expected[2])
+
     def test_other_norms_are_not_supported_yet(self):
         rng = np.random.default_rng(11)
         tree = gputree.KDTree(rng.random((100, 3)).astype(np.float32))

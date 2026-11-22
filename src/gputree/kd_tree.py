@@ -71,7 +71,9 @@ class KDTree(TreeAdapter):
         """int: the number of indexed points."""
         return self._engine.n
 
-    def query(self, X, k=1, p=2.0, eps=0.0, distance_upper_bound=inf):
+    def query(
+        self, X, k=1, p=2.0, eps=0.0, distance_upper_bound=inf, return_sorted=True
+    ):
         """Find the ``k`` nearest neighbors of every query point.
 
         Parameters
@@ -87,11 +89,14 @@ class KDTree(TreeAdapter):
             Accepted for compatibility; the search is always exact.
         distance_upper_bound : float, default=inf
             Return only neighbors strictly closer than this.
+        return_sorted : bool, default=True
+            Sort every row by distance, then original index. Otherwise the
+            neighbors of a row come in an unspecified order, which is faster.
 
         Returns
         -------
         distances : ndarray, shape (queries, k)
-            Sorted distances in the tree's dtype; ``inf`` for missing neighbors.
+            Distances in the tree's dtype; ``inf`` for missing neighbors.
         indices : ndarray of int64, shape (queries, k)
             Original indices; ``-1`` for missing neighbors. Equal distances are
             ordered by index.
@@ -103,11 +108,14 @@ class KDTree(TreeAdapter):
         check_eps(eps)
         bound = check_upper_bound(distance_upper_bound, p)
         queries, _ = as_queries(X, self._engine.m, self._engine.dtype, flatten=True)
-        return self._host_result(*self._engine.nearest(queries, k, bound))
+        results = self._engine.nearest(queries, k, bound, sort=bool(return_sorted))
+        return self._host_result(*results)
 
-    def query_parallel(self, X, k=1, p=2.0, eps=0.0, distance_upper_bound=inf):
+    def query_parallel(
+        self, X, k=1, p=2.0, eps=0.0, distance_upper_bound=inf, return_sorted=True
+    ):
         """Same as :meth:`query`; every query runs in parallel."""
-        return self.query(X, k, p, eps, distance_upper_bound)
+        return self.query(X, k, p, eps, distance_upper_bound, return_sorted)
 
     def query_radius(
         self, X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False

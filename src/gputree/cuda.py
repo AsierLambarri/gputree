@@ -78,7 +78,16 @@ def _device_queries(engine, X, stream):
 
 
 def device_query(
-    tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=inf, *, stream=None, out=None
+    tree,
+    X,
+    k=1,
+    p=2.0,
+    eps=0.0,
+    distance_upper_bound=inf,
+    *,
+    stream=None,
+    out=None,
+    sort=True,
 ):
     """Find the ``k`` nearest neighbors of every query and keep the results on the GPU.
 
@@ -100,6 +109,9 @@ def device_query(
         Caller-owned ``(distances, indices, counts)`` of shapes ``(q, k)``,
         ``(q, k)`` and ``(q,)``, with the tree's dtype, int64 and int64. They
         must be writable, C-contiguous and must not overlap the queries.
+    sort : bool, default=True
+        Sort every row by distance, then original index. Otherwise the
+        neighbors of a row come in an unspecified order, which is faster.
 
     Returns
     -------
@@ -113,7 +125,7 @@ def device_query(
     bound = check_upper_bound(distance_upper_bound, p)
     stream = engine.use_stream(stream)
     queries = _device_queries(engine, X, stream)
-    return engine.nearest(queries, k, bound, stream=stream, out=out)
+    return engine.nearest(queries, k, bound, sort=sort, stream=stream, out=out)
 
 
 def device_query_radius(

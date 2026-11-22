@@ -133,17 +133,23 @@ def _construct(data):
 
 @overload_method(KDTreeNumbaType, "query")
 @overload_method(KDTreeNumbaType, "query_parallel")
-def _query(tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=np.inf):
+def _query(
+    tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=np.inf, return_sorted=True
+):
     """Compile ``tree.query`` for ``@njit`` callers as an object-mode call."""
     _require_coordinates(X, "queries", tree.dtype)
     distance_type = types.Array(tree.dtype, 2, "C")
     index_type = types.Array(types.int64, 2, "C")
     count_type = types.Array(types.int64, 1, "C")
 
-    def implementation(tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=np.inf):
+    def implementation(
+        tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=np.inf, return_sorted=True
+    ):
         """Search with the Python tree in object mode."""
         with objmode(distances=distance_type, indices=index_type, counts=count_type):
-            distances, indices, counts = tree.query(X, k, p, eps, distance_upper_bound)
+            distances, indices, counts = tree.query(
+                X, k, p, eps, distance_upper_bound, return_sorted
+            )
         return distances, indices, counts
 
     return implementation
