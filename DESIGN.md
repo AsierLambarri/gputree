@@ -1,10 +1,10 @@
 # gputree design
 
 gputree stores one tree, the *box tree*: a balanced, bucketed k-d tree whose
-nodes keep tight bounding boxes. It is the only representation. Kernels
-written by users read it, the batched GPU kernels read it, and the CPU
-fallback reads a host copy. Every search is exact, and every route returns
-bit-identical results.
+nodes keep tight bounding boxes. It is the only representation. The batched
+GPU searches and kernels written by users read it. The batched searches are
+a literal port of cudaKDTree's stack-based traversal and use its arithmetic;
+the device functions for user kernels compute exact float64 distances.
 
 ## Package layout
 
@@ -12,19 +12,15 @@ bit-identical results.
 | --- | --- |
 | `kd_tree.py`, `sklearn.py` | Public classes. They validate arguments, call the engine and format results for their library. |
 | `cuda.py` | Public CUDA interface: device-resident batches, device functions, `build_block` and the array-size helpers `leaf_count` and `bucket_count`. |
-| `_config.py` | `set_config`, `get_config` and `config_context`, modeled on scikit-learn. |
 | `_validation.py` | Conversion and checks of user input. |
-| `_engine.py` | `Engine`: owns the box tree, derived data and nearest-neighbor dispatch. |
+| `_engine.py` | `Engine`: owns the box tree, derived data and the k-NN calls. |
 | `_streams.py` | Stream ordering and buffer lifetimes (a mixin of `Engine`). |
-| `_radius_search.py`, `_results.py` | Radius counts, lists and CSR results (a mixin of `Engine`), plus the reported bounding box and the sorting of result rows on the GPU. |
-| `_routing.py` | Picks the search route for each call. |
+| `_radius_search.py`, `_results.py` | Radius counts, lists and CSR results (a mixin of `Engine`), plus sorting rows on the GPU, the distances of radius matches and Numba typed lists for host callers. |
+| `_stack_search.py` | The batched GPU searches: cudaKDTree's stack walk and result objects, one thread per query. |
 | `_box_tree.py` | The tree layout, its size and row-range helpers, and the CPU builder. |
 | `_build.py` | GPU construction: level kernels, block builds, bucket splits and `build_block`. |
-| `_arithmetic.py` | Exact distances, ranking keys and the conservative screening thresholds. |
-| `_traversal.py` | Stack-free walk of one thread, compiled for both the CPU and CUDA. Also the public device functions. |
-| `_thread_search.py` | Batched searches with one thread per query: CUDA kernels and their CPU equivalents. |
-| `_leaf_search.py` | Warp-per-query kernels and the grouped radius kernels. |
-| `_warp.py` | Warp reductions and sorted register runs. |
+| `_arithmetic.py` | Distances: the squared distance of the batched searches, and the exact float64 distances, ranking keys and screening thresholds of the device functions. |
+| `_traversal.py` | Stack-free walk of one thread, compiled for both the CPU and CUDA: the public device functions. |
 | `_numba_support.py`, `_cuda_support.py` | Numba typing for `@njit` callers and the kernel-argument extension. |
 | `_jit.py`, `_device.py` | Dual-target compilation helpers; `cuda.core` streams, the memory pool, device arrays and small helper kernels such as prefix sums. |
 | `_adapter.py`, `_tree.py` | Shared base class and the import path used by version 1 pickles. |
@@ -61,9 +57,9 @@ Nodes are numbered from one: node 1 is the root and node `v` has children
 Row ranges are implicit. Every level holds a power of two of nodes, and node
 `j` (counted from zero) of the level `d` levels below the root starts at row
 `leaf_start(j, n, d) = (j * n) >> d`. Every node owns a contiguous run of
-rows that follows from `n` alone, so the tree stores no offsets. The warp
-kernels still keep a small `(leaves, 2)` array of leaf row ranges, built
-with the tree.
+rows that follows from `n` alone, so the tree stores no offsets. The build
+also keeps a small `(leaves, 2)` array of leaf row ranges, which the warp
+searches of 0.3 used; no search reads it now.
 
 Every inner node splits on the axis of its widest extent, measured in
 float64 on its tight box (the first such axis on ties). Its left child gets
@@ -82,11 +78,9 @@ left-balanced tree with one point per node: tight boxes, which bound the
 points below a node more closely than the split planes above it, and
 buckets of several points. gputree adds both and keeps his stack-free walk.
 
-Boxes stop at the leaves. Above them, the searches prune with boxes, so the
-split axis can follow the data at every node at no query cost; the planes
-only choose which child to visit first. Warps scan whole leaves and ignore
-the buckets. Single threads walk on into the buckets, where the planes prune
-as well.
+Boxes stop at the leaves. The device functions prune with them above the
+leaves and with the split planes below. The batched searches, like
+cudaKDTree's stack walk, use only the split planes, down to the buckets.
 
 ### Construction
 
@@ -134,11 +128,10 @@ plane and moves the right child to the upper half of the node's slots. A
 last register sort puts every bucket back in index order before the rows
 are permuted in place.
 
-Small host inputs (up to `HOST_BUILD_LIMIT = 8192` points, while the host
-fallback is enabled and no GPU route is forced) are built on the CPU instead.
-`build_tree_host` applies the same rule with a stable sort per node and
-produces bit-identical arrays. The GPU copy is uploaded the first time a GPU
-route needs it.
+Every tree is built on the GPU, also from host data. `build_tree_host`
+applies the same rule on the CPU with a stable sort per node and produces
+bit-identical arrays; it rebuilds the trees of version 1 pickles, which are
+uploaded the first time a search needs them.
 
 Before a GPU build, one fused kernel computes the bounding box, which
 becomes the root's box, and checks that every coordinate is finite.
@@ -149,20 +142,74 @@ any size in caller-provided scratch memory. Both fill a `DeviceView` that
 the caller allocates with `leaf_count` and `bucket_count`, and both need a
 multiple of 32 threads per block.
 
-## Exact arithmetic and screens
+## Batched searches
+
+`_stack_search.py` answers every batched query, one GPU thread per query.
+It is a literal port of cudaKDTree's stack-based traversal
+(`traverse_default`) and of its result objects, onto the split planes of the
+box tree; `benchmarks/cukd_numba.py` keeps the stand-alone port it was taken
+from. There is no routing: every k-NN and radius call takes the same path.
+
+- **Walk.** Each thread copies its query to registers (selecting among
+  registers up to four dimensions, indexing above, as cudaKDTree does for
+  `float3` and `vec_float`). It goes to the child on the query's side of
+  every split plane and pushes the other child, with its squared distance
+  from the plane, on a stack of 30 entries of `(int32 node, float32
+  distance)`. A popped child is visited only when that distance is below the
+  cull distance. At a bucket the walk hands the squared distance of every
+  point to the result object, which returns the new cull distance.
+- **Result objects.** The closest point (`FCPResult`), the `k` nearest
+  (`FlexHeapCandidateList`: a max-heap of int64 keys that pack the float32
+  squared distance above the row, with `k` known at run time), and radius
+  count and fill (the result objects of `benchmarks/cudakdtree.cu`). Small
+  heaps live in per-thread memory (16 or 64 slots); for `k > 64` the heap
+  lives in the output row of indices.
+- **Arithmetic.** As in cudaKDTree, the squared distance is computed in the
+  coordinate type (`_arithmetic.coordinate_squared_distance`, one fused
+  multiply-add per axis) and handed to the result objects as float32, also
+  for float64 trees. Distances are reported as square roots, equal distances
+  come in tree order, and a radius test is `squared <= float32(r) ** 2`.
+  The tests reproduce this arithmetic on the CPU and require the same
+  distances and counts, accepting any tied neighbor.
+- **Additions to cudaKDTree.** k-NN rows are sorted by distance when the walk
+  ends unless the caller opts out (`return_sorted` / `sort`). The kernel
+  then reads the heap out: points at a finite `distance_upper_bound` do not
+  count (the bound of the API is strict), found neighbors come first, and
+  the rest of the row is `inf` and `-1`.
+- **Radius lists.** A count pass, a prefix sum, and a fill pass into exact
+  CSR slots, in the order the walk visits the points. When sorting is
+  requested, the GPU sorts rows of up to 32 entries in the registers of one
+  warp and longer rows with one block, in shared memory up to 2,048 entries.
+
+Only the Euclidean norm is supported: code for other norms (`pow`) cost every
+kernel 8 to 17 registers. Kernels are compiled for each dimension and
+coordinate type, and use 26 to 41 registers per thread. The warp searches,
+grouped radius searches, query sorting and the CPU searches of 0.3 are kept
+at the git tag `pre-traversal`; `TRAVERSAL_PLAN.md` tracks which of them come
+back.
+
+## Device functions
+
+The device functions of `gputree.cuda` (`nearest`, `nearest_k`,
+`radius_count`, `radius_next`) are the 0.3 walk of `_traversal.py`. They
+accept every Minkowski norm and compute exact distances, so they can differ
+from the batched searches at near-ties and on radius boundaries.
+
+### Exact arithmetic and screens
 
 A distance that decides a result comes from `_arithmetic.distance`. It sums
 squared float64 differences with fused multiply-adds: `libdevice.fma` on the
 GPU and `llvm.fma` on the CPU. The square root is taken in the normal range;
-outside it, the sum is rescaled by the largest difference. The CPU fallback
-and the GPU therefore agree to the last bit.
+outside it, the sum is rescaled by the largest difference. Compiled for the
+CPU (`numba.njit`) and the GPU, the functions agree to the last bit except
+for norms that use `pow`.
 
 The other norms work as follows:
 
 - `p = 1` sums absolute differences.
 - `p = inf` takes the largest difference.
 - Any other `p` uses `pow`, which may differ by one ulp between the CPU and
-  the GPU. For that reason the host route only serves `p` in {1, 2, inf}.
+  the GPU.
 
 Results are ranked by `(distance, original index)`. Distances are compared
 through their int64 bit patterns (`_arithmetic.order_key`), which order
@@ -190,23 +237,6 @@ A radius test accepts a point below the inner threshold without computing
 its exact distance; only points between the two thresholds need it. The
 bounds do not assume a nonzero limit, so a zero radius or a k-NN cutoff of
 zero still prunes. Any change to the arithmetic needs a matching bound.
-
-## Search routes
-
-`_routing.py` chooses one route per call. Every route walks the same tree
-and returns identical results, so the choice only affects speed.
-`gputree.cuda.explain` reports it, and `set_config(route=...)` forces it for
-tests and benchmarks.
-
-| Route | Serves | Implementation |
-| --- | --- | --- |
-| `host` | Input and output on the host, `p` in {1, 2, inf}, and `queries * log2(n) * m <= 2**17` with `n <= 2**20` | `_thread_search.*_host`: the per-thread walk compiled with `numba.njit`, parallel over queries |
-| `warp` | Euclidean norm, non-empty tree, and `k <= 64` for nearest neighbors, unless one thread per query is faster (see Thread searches) | `_leaf_search`: one warp per query, or 32 queries per warp for dense radius batches |
-| `thread` | Large k-NN batches in few dimensions, and everything else (`p != 2`, `k > 64`, empty trees) | `_stack_search`: one GPU thread per query with a short stack |
-
-The host limits were measured on an RTX 4060 with 24 CPU threads. Below them,
-a GPU round trip, about 0.3 ms for nearest neighbors and 0.6 ms for radius
-lists, costs more than the CPU search.
 
 ### Per-thread walk
 
@@ -238,86 +268,7 @@ threads that move then stay in step, which reduces SIMT divergence.
 `nearest_k` keeps the best `k` pairs in a binary max-heap in the caller's
 arrays and sorts them at the end. `radius_next` returns after every match
 with the state `(node, previous, row)`, where a nonzero `row` resumes the
-scan inside the bucket `previous`. The device functions and the host route
-use this walk; batched GPU searches use the stack walk of `_stack_search.py`
-(see Thread searches).
-
-### Warp searches
-
-`_leaf_search.py` runs one warp per query for the Euclidean norm. It walks
-the boxes four binary levels at a time:
-
-1. Each lane tests one of up to 16 child boxes, and a ballot collects the
-   survivors. Boxes are stored one row per axis, so consecutive lanes read
-   consecutive memory.
-2. The warp descends into the survivor with the smallest box distance.
-3. The lane whose number equals the current level keeps that level's remaining
-   children in registers, so backtracking needs no memory.
-4. When the warp returns to the level it tested last, the children's gaps are
-   still in registers and are re-checked against the tightened cutoff. Older
-   levels are not reloaded, because measurement showed that reloading costs
-   more than it prunes.
-
-Leaves are scanned 32 points at a time: each lane screens one point and
-refines it with the exact float64 distance if it may qualify.
-
-The k-NN search proceeds as follows:
-
-- **Seed.** The search follows the split planes to the query's home leaf and
-  first scans the smallest ancestor's range that holds at least `2k` points.
-  The walk then skips those leaves.
-- **Ranking.** It keeps `(distance, index)` pairs in one sorted run of 32
-  registers, or two runs when `k > 32`, comparing distances through their
-  bit patterns. `k = 1` keeps a single pair.
-- **Merging.** A few new candidates are inserted directly; a fuller batch is
-  merged with a bitonic network.
-
-Radius searches accept any child box whose farthest point lies inside the
-radius, descend into boxes that are only partly inside, and test individual
-points only in the leaves they reach. Radius batches of at least 8192
-queries (32768 below five dimensions) on trees of 2^18 points or more are
-processed in home-leaf order, found with a counting sort, through an index
-indirection in the kernels. This keeps neighboring warps on the same boxes
-while counts and CSR rows stay in the caller's query order.
-
-Dense radius batches, with at least 32 queries per leaf in at most four
-dimensions (every point of the tree, for example), use grouped kernels
-instead. The queries are put in home-leaf order and each warp takes 32 of
-them. The warp walks the tree once for the bounding box of its group and
-the largest radius in it, copies every leaf it reaches to shared memory
-once, and every lane tests its own query against that copy. From five
-dimensions on, a group's box reaches so many leaves that one warp per query
-is faster, as measured on an RTX 4060.
-
-On the GPU, radius lists take a count pass, a prefix sum, then a fill pass
-into exact CSR slots, with either the warp or the thread kernels. Rows
-follow the visiting order. When
-sorting is requested, the GPU sorts rows of up to 32 entries in the
-registers of one warp and longer rows with one block, in shared memory up to
-2,048 entries. Short CPU rows use an insertion sort.
-
-### Thread searches
-
-`_stack_search.py` runs one GPU thread per query. The walk goes to the child
-on the query's side of each split plane and pushes the other child, with the
-query's offset from the plane, on a per-thread stack that holds at most one
-entry per level. A child taken from the stack is skipped when its offset
-exceeds the cutoff or, above the leaves, when its tight box is out of reach.
-Testing boxes only there was faster than testing every node on the way down.
-Buckets are scanned with the same screens and exact distances as the other
-searches. `k = 1` keeps the best pair in registers, `k <= 64` keeps a heap
-in per-thread memory, and larger `k` ranks in the output row. Kernels are
-compiled for each dimension. Batches of at least 2**18 queries, except k-NN
-with `k = 1`, are first sorted by home leaf.
-
-One thread per query does less work than a warp per query but needs enough
-queries to fill the GPU, which holds about 37,000 threads on an RTX 4060. The
-router therefore uses it for k-NN with `k = 1` from 16,384 queries in up to
-six dimensions, and with `k <= 16` from 16,384 queries in one or two
-dimensions, 131,072 in three or four and 1,048,576 in five or six. The warp
-search stays faster for larger `k`, for Euclidean radius searches and in more
-dimensions. Smaller (2-3 points) or larger (8-15 points) buckets changed these
-searches by at most about 10% either way, so buckets keep 4 to 7 points.
+scan inside the bucket `previous`.
 
 ## Streams, lifetimes and pickling
 
@@ -339,7 +290,7 @@ searches by at most about 10% either way, so buckets keep 4 to 7 points.
   device.
 - **Pickling.** Version 2 pickle state is `(2, (points, indices, lower, upper,
   split_axes, split_values))` with host arrays. Restoring keeps the arrays on
-  the host until a GPU route needs them. Version 1 pickles stored the
+  the host until a search needs them. Version 1 pickles stored the
   construction options, a heap and a bounding box: the options and the box
   are ignored, the points are restored to original order and the box tree is
   rebuilt on the CPU. Import
@@ -348,37 +299,33 @@ searches by at most about 10% either way, so buckets keep 4 to 7 points.
 
 ## `@njit` callers
 
-A compiled tree value holds two things:
-
-- a NRT-managed reference to the Python tree, so it can be returned to Python
-  and keeps its GPU memory alive;
-- host copies of the six tree arrays when the tree has at most
-  `HOST_TREE_LIMIT` points and the host fallback is enabled.
-
-Compiled `query` and `query_radius` run the CPU search natively, without the
-GIL, when the routing rule allows. Otherwise they call the Python method in
-object mode, which uses exactly the same routes. `size` is read natively.
-Construction and the `data` and `idx` attributes
-always use object mode, because the tree owns Numba device arrays, which are
-Python objects.
+A compiled tree value holds an NRT-managed reference to the Python tree, so
+it can be returned to Python and keeps its GPU memory alive, and its size.
+Compiled `query` and `query_radius` call the Python methods in object mode
+and run on the GPU, like Python calls; argument dtypes are checked when the
+caller is compiled. Construction and the `data` and `idx` attributes also
+use object mode, because the tree owns Numba device arrays, which are Python
+objects. `size` is read natively.
 
 ## Extending gputree
 
-- **New route or kernel.** Add it to `_routing.py` with a predicate that uses
-  only information available before the launch. Make `set_config(route=...)`
-  able to force it, and add it to `ROUTES` in `tests/_support.py`.
-  `tests/test_exactness.py` then compares it with the brute-force oracle,
-  including ties, duplicates, zero radii, finite bounds, extreme coordinates
-  and odd sizes.
+- **New search.** Every batched call goes through `_stack_search.py`; a
+  second search needs a rule, decided before the launch, for when to use it
+  (see `TRAVERSAL_PLAN.md`). `tests/test_exactness.py` compares the searches
+  with the brute-force oracle of `tests/_support.py`, including ties,
+  duplicates, zero radii, finite bounds, extreme coordinates and odd sizes.
 - **Layout.** The GPU builder, `build_tree_host` and `build_block` must keep
   producing the same arrays. Any change to the split rule goes into all
   three.
-- **Arithmetic.** Keep every decisive comparison on `_arithmetic.distance`.
-  Derive a new screening bound before using a cheaper precision.
+- **Arithmetic.** The batched searches rank by
+  `_arithmetic.coordinate_squared_distance`, which the test oracle
+  reproduces on the CPU; keep them on it. The device functions keep every
+  decisive comparison on `_arithmetic.distance`; derive a new screening
+  bound before they use a cheaper precision.
 - **Kernel cache.** Kernels use `cache=True`. Numba invalidates a cached kernel
   when its own source file changes, but not when a helper in another file
-  does. After editing `_arithmetic.py`, `_box_tree.py`, `_traversal.py` or
-  `_warp.py`, clear `NUMBA_CACHE_DIR` or the `__pycache__` folders.
+  does. After editing `_arithmetic.py`, `_box_tree.py` or `_traversal.py`,
+  clear `NUMBA_CACHE_DIR` or the `__pycache__` folders.
 - **Benchmarks.** Validate the change against the oracle, then compare it with
   the previous version using `benchmarks/bench.py`, ideally interleaving runs
   of both, because GPU clocks vary by about ±15% between runs. Record results

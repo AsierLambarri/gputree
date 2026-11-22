@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.4.0
+
+The searches are rebuilt on cudaKDTree. Every batched k-NN and radius query
+now runs one literal port of cudaKDTree's stack-based traversal and of its
+result objects, on the box tree of 0.3, with cudaKDTree's arithmetic. The
+search routes, the CPU searches and the exact float64 arithmetic of the
+batched searches are gone. The box tree, its build and the device functions
+for user kernels are unchanged, and pickles of 0.3 still load.
+
+### Breaking changes
+
+| 0.3 | 0.4 | What to do |
+| --- | --- | --- |
+| Exact results: float64 distances, equal distances ordered by original index | cudaKDTree's arithmetic: squared distances in the coordinate type, rounded to float32 (float64 trees too), equal distances in tree order, distances reported as square roots | Nothing for most uses: results match numba-kdtree up to rounding. Code that needs float64 distances or index-ordered ties can call the device functions, which stay exact. |
+| Every Minkowski norm `p`; scikit-learn metrics `manhattan`, `chebyshev` and `minkowski` with any `p` | Only `p = 2` and the Euclidean scikit-learn metrics; other values raise `ValueError` | Use the Euclidean norm. Other norms may come back once the traversal rework ends. |
+| `gputree.set_config`, `get_config` and `config_context`; `gputree.cuda.explain` | Removed | Delete the calls: there is one search path, so there is nothing to configure or report. |
+| Small host problems searched on the CPU, small host trees built on the CPU, small `@njit` searches run natively | Every build and search runs on the GPU; `@njit` searches call back into Python in object mode | Nothing. A small call with host input and output pays a GPU round trip of about 0.15 ms. |
+
+### New
+
+- `return_sorted` on `KDTree.query` and `query_parallel` (also in `@njit`
+  code) and `sort` on `gputree.cuda.device_query`: k-NN rows stay sorted by
+  default and can skip the sort, which is slightly faster. scikit-learn's
+  `sort_results`, which was ignored, is honored.
+
+### Performance
+
+On an RTX 4060 with 1,048,576 uniform float32 points, queries and results on
+the GPU, through the public calls on the same data:
+
+- k-NN is 1.6-1.9x faster than 0.3 in 3D. In 6D, `k = 1` is 1.1-1.2x faster
+  and `k = 16` is level.
+- Radius searches are slower than the warp searches of 0.3: 1.3x in 3D and
+  3.2-3.5x in 6D (for example 3.5 to 12.3 ms for 16,384 queries in 6D).
+  Bringing a warp search back is the next step of the rework.
+- Against cudaKDTree compiled with nvcc on its own tree, gputree takes
+  0.72-0.97x its time on most of the cases in `TRAVERSAL_PLAN.md` and up to
+  1.11x on a few. Against numba-kdtree on 24 CPU threads, with NumPy input
+  and output, builds are 10-16x and queries 1.8-10x faster.
+- The search kernels use 26 to 41 registers per thread; the thread searches
+  of 0.3 used 56 to 63.
+
 ## 0.3.0
 
 One tree instead of two. The left-balanced heap (one point per node) and the
