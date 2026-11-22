@@ -181,6 +181,15 @@ from. There is no routing: every k-NN and radius call takes the same path.
   requested, the GPU sorts rows of up to 32 entries in the registers of one
   warp and longer rows with one block, in shared memory up to 2,048 entries.
 
+Two more walks can be selected with `walk=` for tests and experiments, with
+the same result objects and arithmetic: literal ports of cudaKDTree's
+stack-free walk (`traverse_stack_free`), which skips a node on entry when
+its tight box is out of reach, and of closest-corner tracking
+(`traverse_cct`), whose corners are the tight boxes where nodes have them.
+Box and corner distances accumulate with the same per-axis fused
+multiply-add as point distances, so they never exceed the distance of a
+point inside and pruning never drops one.
+
 Only the Euclidean norm is supported: code for other norms (`pow`) cost every
 kernel 8 to 17 registers. Kernels are compiled for each dimension and
 coordinate type, and use 26 to 41 registers per thread. The warp searches,

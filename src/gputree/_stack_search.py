@@ -19,6 +19,12 @@ handed to the result objects as float32, so float64 trees are ranked at
 float32 precision, and equal distances are ordered by row. The one addition
 is that k-NN rows are sorted by distance when the walk ends, unless the
 caller opts out. Searches use the Euclidean norm only.
+
+The batched searches use cudaKDTree's stack walk. :data:`WALKS` also holds
+literal ports of its stack-free walk and of closest-corner tracking (CCT),
+which use the tree's tight boxes where nodes have them (pruning on entry for
+the stack-free walk; tight corners and pruning the close child for CCT). They
+are selected with ``walk=`` for tests and experiments only.
 """
 
 import math
@@ -27,8 +33,12 @@ from functools import cache
 from numba import cuda, float32, from_dtype, int32, int64, uint32
 from numba.cuda import libdevice
 
-from ._arithmetic import coordinate_squared_distance
-from ._box_tree import bucket_depth
+from ._arithmetic import (
+    coordinate_squared_distance,
+    fused_multiply_add_in_type,
+    narrow,
+)
+from ._box_tree import bucket_depth, leaf_count
 from ._device import as_numba, launch_kernel
 
 STACK_DEPTH = 30
@@ -88,12 +98,72 @@ def _make_get_coord(dimensions):
     return get_coord
 
 
+@cache
+def _make_set_coord(dimensions):
+    """Return ``set_coord(vector, axis, value)``, the counterpart of ``get_coord``."""
+    if dimensions <= 4:
+
+        @cuda.jit(device=True, inline=True)
+        def set_coord(vector, axis, value):
+            """Write ``vector[axis]`` without indexing at run time."""
+            for other in range(dimensions):
+                if axis == other:
+                    vector[other] = value
+
+    else:
+
+        @cuda.jit(device=True, inline=True)
+        def set_coord(vector, axis, value):
+            """Write ``vector[axis]``."""
+            vector[axis] = value
+
+    return set_coord
+
+
+# Tight boxes -----------------------------------------------------------------------
+
+
+@cuda.jit(device=True, inline=True)
+def _box_distance(lower, upper, node, point, dimensions):
+    """Return the squared distance from ``point`` to the tight box of ``node``."""
+    total = narrow(lower, point, 0.0)
+    for axis in range(dimensions):
+        if point[axis] < lower[axis, node]:
+            gap = lower[axis, node] - point[axis]
+        elif point[axis] > upper[axis, node]:
+            gap = point[axis] - upper[axis, node]
+        else:
+            gap = narrow(lower, point, 0.0)
+        total = fused_multiply_add_in_type(gap, gap, total)
+    return total
+
+
+@cuda.jit(device=True, inline=True)
+def _project(lower, upper, node, point, corner, dimensions):
+    """Write the point of the tight box of ``node`` closest to ``point``."""
+    for axis in range(dimensions):
+        corner[axis] = min(max(point[axis], lower[axis, node]), upper[axis, node])
+
+
+@cuda.jit(device=True, inline=True)
+def _corner_distance(corner, point, dimensions):
+    """Return the squared distance between ``point`` and ``corner``."""
+    total = narrow(corner, point, 0.0)
+    for axis in range(dimensions):
+        delta = point[axis] - corner[axis]
+        total = fused_multiply_add_in_type(delta, delta, total)
+    return total
+
+
 # Walk ------------------------------------------------------------------------------
 
 
 @cache
-def _make_traversal(dimensions, process):
+def _make_stack_traversal(dimensions, element, process):
     """Return cudaKDTree's ``traverse_default`` around the result object ``process``.
+
+    Every walk factory takes ``(dimensions, element, process)``; this one
+    ignores ``element`` and the tight boxes.
 
     ``process(values, rows, keys, output, ids, row, squared)`` handles one
     point and returns the new cull distance. ``values`` (float32), ``rows``
@@ -107,8 +177,11 @@ def _make_traversal(dimensions, process):
         point,
         points,
         ids,
+        lower,
+        upper,
         split_axes,
         split_values,
+        boxed,
         buckets,
         depth,
         cull,
@@ -152,6 +225,183 @@ def _make_traversal(dimensions, process):
                     break
 
     return traverse
+
+
+@cache
+def _make_stack_free_traversal(dimensions, element, process):
+    """Return cudaKDTree's ``traverse_stack_free`` around ``process``.
+
+    The walk climbs through parents instead of keeping a stack. A node with a
+    tight box is skipped on entry when its box is out of reach.
+    """
+    get_coord = _make_get_coord(dimensions)
+
+    @cuda.jit(device=True, inline=True)
+    def traverse(
+        point,
+        points,
+        ids,
+        lower,
+        upper,
+        split_axes,
+        split_values,
+        boxed,
+        buckets,
+        depth,
+        cull,
+        values,
+        rows,
+        keys,
+        output,
+    ):
+        """Walk from the root, handing every point of every reached bucket on."""
+        n = int64(points.shape[0])
+        if n == 0:
+            return
+        previous = int32(0)
+        node = int32(1)
+        while True:
+            parent = node >> int32(1)
+            if node >= buckets:
+                bucket = int64(node - buckets)
+                start = int32((bucket * n) >> depth)
+                stop = int32(((bucket + int64(1)) * n) >> depth)
+                for row in range(start, stop):
+                    squared = coordinate_squared_distance(
+                        points, row, point, dimensions
+                    )
+                    cull = process(
+                        values, rows, keys, output, ids, row, float32(squared)
+                    )
+                following = parent
+            else:
+                coordinate = get_coord(point, split_axes[node])
+                split = split_values[node]
+                close = int32(2 * node)
+                if not coordinate < split:
+                    close += int32(1)
+                far = close ^ int32(1)
+                if previous == close:
+                    offset = coordinate - split
+                    following = far if offset * offset < cull else parent
+                elif previous == far:
+                    following = parent
+                elif (
+                    node < boxed
+                    and cull < math.inf
+                    and _box_distance(lower, upper, node, point, dimensions) >= cull
+                ):
+                    following = parent
+                else:
+                    following = close
+            if following == 0:
+                return
+            previous = node
+            node = following
+
+    return traverse
+
+
+@cache
+def _make_cct_traversal(dimensions, element, process):
+    """Return cudaKDTree's ``traverse_cct`` around ``process``.
+
+    Every pending child is stacked with the closest point of its region, so a
+    popped child is skipped when that corner is out of reach. Regions are the
+    tight boxes where nodes have them.
+    """
+    get_coord = _make_get_coord(dimensions)
+    set_coord = _make_set_coord(dimensions)
+
+    @cuda.jit(device=True, inline=True)
+    def traverse(
+        point,
+        points,
+        ids,
+        lower,
+        upper,
+        split_axes,
+        split_values,
+        boxed,
+        buckets,
+        depth,
+        cull,
+        values,
+        rows,
+        keys,
+        output,
+    ):
+        """Walk from the root, handing every point of every reached bucket on."""
+        n = int64(points.shape[0])
+        if n == 0:
+            return
+        corner = cuda.local.array(dimensions, element)
+        far_corner = cuda.local.array(dimensions, element)
+        corners = cuda.local.array((STACK_DEPTH, dimensions), element)
+        nodes = cuda.local.array(STACK_DEPTH, int32)
+        _project(lower, upper, 1, point, corner, dimensions)
+        if _corner_distance(corner, point, dimensions) > cull:
+            return
+        top = int32(0)
+        node = int32(1)
+        while True:
+            if node >= buckets:
+                bucket = int64(node - buckets)
+                start = int32((bucket * n) >> depth)
+                stop = int32(((bucket + int64(1)) * n) >> depth)
+                for row in range(start, stop):
+                    squared = coordinate_squared_distance(
+                        points, row, point, dimensions
+                    )
+                    cull = process(
+                        values, rows, keys, output, ids, row, float32(squared)
+                    )
+                node = int32(0)
+            if node == 0:
+                while True:
+                    if top == 0:
+                        return
+                    top -= int32(1)
+                    for axis in range(dimensions):
+                        corner[axis] = corners[top, axis]
+                    if _corner_distance(corner, point, dimensions) >= cull:
+                        continue
+                    node = nodes[top]
+                    break
+                continue
+            axis = split_axes[node]
+            coordinate = get_coord(point, axis)
+            split = split_values[node]
+            close = int32(2 * node)
+            if not coordinate < split:
+                close += int32(1)
+            far = close ^ int32(1)
+            if far < boxed:
+                _project(lower, upper, far, point, far_corner, dimensions)
+            else:
+                for other in range(dimensions):
+                    far_corner[other] = corner[other]
+                set_coord(far_corner, axis, split)
+            if _corner_distance(far_corner, point, dimensions) < cull:
+                for other in range(dimensions):
+                    corners[top, other] = far_corner[other]
+                nodes[top] = far
+                top += int32(1)
+            node = close
+            if close < boxed:
+                _project(lower, upper, close, point, corner, dimensions)
+                if _corner_distance(corner, point, dimensions) >= cull:
+                    node = int32(0)
+
+    return traverse
+
+
+WALKS = {
+    "stack": _make_stack_traversal,
+    "stack_free": _make_stack_free_traversal,
+    "cct": _make_cct_traversal,
+}
+"""The tree walks by name, each a factory of ``(dimensions, element, process)``."""
 
 
 # Result objects --------------------------------------------------------------------
@@ -264,18 +514,21 @@ def _sort_heap(keys, k):
 
 
 @cache
-def _closest_kernel(dimensions, dtype):
-    """Return the nearest-point kernel for one dimension and dtype."""
+def _closest_kernel(dimensions, dtype, walk):
+    """Return the nearest-point kernel for one dimension, dtype and walk."""
     element = from_dtype(dtype)
-    traverse = _make_traversal(dimensions, _closest_process)
+    traverse = WALKS[walk](dimensions, element, _closest_process)
 
     @cuda.jit(cache=True)
     def search(
         queries,
         points,
         ids,
+        lower,
+        upper,
         split_axes,
         split_values,
+        boxed,
         buckets,
         depth,
         bound,
@@ -298,8 +551,11 @@ def _closest_kernel(dimensions, dtype):
             point,
             points,
             ids,
+            lower,
+            upper,
             split_axes,
             split_values,
+            boxed,
             buckets,
             depth,
             values[0],
@@ -317,19 +573,22 @@ def _closest_kernel(dimensions, dtype):
 
 
 @cache
-def _k_nearest_kernel(dimensions, dtype, slots, sort):
-    """Return the k-NN kernel for one dimension, dtype, heap capacity and order."""
+def _k_nearest_kernel(dimensions, dtype, slots, sort, walk):
+    """Return the k-NN kernel for one dimension, dtype, heap size, order and walk."""
     element = from_dtype(dtype)
     local_slots = max(slots, 1)
-    traverse = _make_traversal(dimensions, _heap_process)
+    traverse = WALKS[walk](dimensions, element, _heap_process)
 
     @cuda.jit(cache=True)
     def search(
         queries,
         points,
         ids,
+        lower,
+        upper,
         split_axes,
         split_values,
+        boxed,
         buckets,
         depth,
         k,
@@ -359,8 +618,11 @@ def _k_nearest_kernel(dimensions, dtype, slots, sort):
             point,
             points,
             ids,
+            lower,
+            upper,
             split_axes,
             split_values,
+            boxed,
             buckets,
             depth,
             _decode_squared(keys[0]),
@@ -390,14 +652,25 @@ def _k_nearest_kernel(dimensions, dtype, slots, sort):
 
 
 @cache
-def _count_kernel(dimensions, dtype):
-    """Return the radius-count kernel for one dimension and dtype."""
+def _count_kernel(dimensions, dtype, walk):
+    """Return the radius-count kernel for one dimension, dtype and walk."""
     element = from_dtype(dtype)
-    traverse = _make_traversal(dimensions, _count_process)
+    traverse = WALKS[walk](dimensions, element, _count_process)
 
     @cuda.jit(cache=True)
     def search(
-        queries, points, ids, split_axes, split_values, buckets, depth, radii, counts
+        queries,
+        points,
+        ids,
+        lower,
+        upper,
+        split_axes,
+        split_values,
+        boxed,
+        buckets,
+        depth,
+        radii,
+        counts,
     ):
         """Count the points within the radius of every query, one thread each."""
         query = cuda.grid(1)
@@ -416,8 +689,11 @@ def _count_kernel(dimensions, dtype):
             point,
             points,
             ids,
+            lower,
+            upper,
             split_axes,
             split_values,
+            boxed,
             buckets,
             depth,
             values[1],
@@ -432,18 +708,21 @@ def _count_kernel(dimensions, dtype):
 
 
 @cache
-def _fill_kernel(dimensions, dtype):
-    """Return the radius-list kernel for one dimension and dtype."""
+def _fill_kernel(dimensions, dtype, walk):
+    """Return the radius-list kernel for one dimension, dtype and walk."""
     element = from_dtype(dtype)
-    traverse = _make_traversal(dimensions, _fill_process)
+    traverse = WALKS[walk](dimensions, element, _fill_process)
 
     @cuda.jit(cache=True)
     def search(
         queries,
         points,
         ids,
+        lower,
+        upper,
         split_axes,
         split_values,
+        boxed,
         buckets,
         depth,
         radii,
@@ -467,8 +746,11 @@ def _fill_kernel(dimensions, dtype):
             point,
             points,
             ids,
+            lower,
+            upper,
             split_axes,
             split_values,
+            boxed,
             buckets,
             depth,
             values[1],
@@ -486,11 +768,12 @@ def _fill_kernel(dimensions, dtype):
 
 def _tree_arguments(index):
     """Return the kernel arguments of a :class:`~gputree._box_tree.BoxTree`."""
-    points, ids, _, _, _, split_axes, split_values = index.views
+    points, ids, _, lower, upper, split_axes, split_values = index.views
     if ids.shape[0] > MAX_POINTS:
         raise OverflowError(f"searches support trees of up to {MAX_POINTS} points")
     depth = bucket_depth(ids.shape[0])
-    return points, ids, split_axes, split_values, 1 << depth, depth
+    boxed = 2 * leaf_count(ids.shape[0])
+    return points, ids, lower, upper, split_axes, split_values, boxed, 1 << depth, depth
 
 
 def _blocks(n_queries):
@@ -498,20 +781,32 @@ def _blocks(n_queries):
     return (n_queries + THREADS - 1) // THREADS
 
 
-def nearest(index, queries, k, bound, distances, indices, counts, stream, sort=True):
+def nearest(
+    index,
+    queries,
+    k,
+    bound,
+    distances,
+    indices,
+    counts,
+    stream,
+    sort=True,
+    walk="stack",
+):
     """Find the ``k`` nearest neighbors of every query with one thread each.
 
     ``distances`` must have the tree's dtype. Rows are sorted by distance when
-    ``sort``; otherwise their order is unspecified.
+    ``sort``; otherwise their order is unspecified. ``walk`` names one of
+    :data:`WALKS`.
     """
     if not len(queries):
         return
     dimensions, dtype = queries.shape[1], queries.dtype
     if k == 1:
-        kernel = _closest_kernel(dimensions, dtype)
+        kernel = _closest_kernel(dimensions, dtype, walk)
         options = (float(bound),)
     else:
-        kernel = _k_nearest_kernel(dimensions, dtype, _capacity(k), sort)
+        kernel = _k_nearest_kernel(dimensions, dtype, _capacity(k), sort, walk)
         options = (int(k), float(bound))
     launch_kernel(
         kernel,
@@ -525,12 +820,12 @@ def nearest(index, queries, k, bound, distances, indices, counts, stream, sort=T
     )
 
 
-def count(index, queries, radii, counts, stream):
-    """Count the points within ``radii[i]`` of every query ``i``."""
+def count(index, queries, radii, counts, stream, walk="stack"):
+    """Count the points within ``radii[i]`` of every query ``i`` with ``walk``."""
     if not len(queries):
         return
     launch_kernel(
-        _count_kernel(queries.shape[1], queries.dtype),
+        _count_kernel(queries.shape[1], queries.dtype, walk),
         _blocks(len(queries)),
         THREADS,
         stream,
@@ -540,15 +835,16 @@ def count(index, queries, radii, counts, stream):
     )
 
 
-def fill(index, queries, radii, offsets, output, stream):
+def fill(index, queries, radii, offsets, output, stream, walk="stack"):
     """Write the matches of every query ``i`` to ``output[offsets[i]:offsets[i + 1]]``.
 
     Nothing is written when ``offsets[-1]`` exceeds the size of ``output``.
+    ``walk`` names one of :data:`WALKS`.
     """
     if not len(queries):
         return
     launch_kernel(
-        _fill_kernel(queries.shape[1], queries.dtype),
+        _fill_kernel(queries.shape[1], queries.dtype, walk),
         _blocks(len(queries)),
         THREADS,
         stream,
