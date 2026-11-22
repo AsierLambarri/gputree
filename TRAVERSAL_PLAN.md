@@ -239,3 +239,46 @@ stack-free and CCT 1 each.
   (1.2-1.5x); and k = 16 on 1M points in 3D (1.1-1.2x).
 - The stack walk keeps `k = 1` with large batches on 1M points and 10M x 3D:
   one thread per query has less to coordinate for a single neighbor.
+
+### Warp walk: ideas for later
+
+The warp walk is fast enough for now; these are recorded, not planned.
+
+Leaner (fewer registers, no local memory):
+
+1. Drop the `far_corner` copy: the far corner differs from the current one
+   in the split coordinate only, so its distance can be summed on the fly
+   with that axis's term taken from the split value, in the same order and
+   with the same fused multiply-adds (the bound stays safe). Saves m
+   registers and a copy loop per node.
+2. Select coordinates up to 8 dimensions: above 4 the query and corners are
+   indexed at run time and go to local memory (48 B per thread in 6D).
+   Select chains, as in 3D, keep them in registers.
+3. A plane-only warp walk (cudaKDTree's stack walk in a warp): a stack entry
+   is (node, plane distance), 2 registers instead of m + 1. Threads showed
+   CCT wins in 6D and the plane walk in 3D; the warp could follow the same
+   split, chosen at compile time by dimension.
+
+Faster where the warp loses (`k = 1` with large batches, up to 3.3x slower
+than the stack walk):
+
+4. `k = 1` as a warp minimum: a 5-step shuffle reduction instead of the
+   insert loop.
+5. Teams smaller than a warp: 8 or 16 lanes per query, so one warp serves 2
+   to 4 queries. With little work per query (`k = 1`, 3D) most of 32 lanes
+   idle; a smaller team scans a leaf in 4 to 8 passes and keeps the GPU
+   full. A compile-time team size.
+
+Faster k-NN:
+
+6. Fill the list in bulk: the first (home) leaf inserts up to k candidates
+   one at a time (about 10 warp instructions each). A warp sort network on
+   its 32 candidates and one merge would replace about 16 to 25 serial
+   inserts per query (0.3 did this).
+7. Prune inside leaves: late in a k-NN search the cutoff is small but whole
+   leaves of 32 to 63 points are scanned; testing the corner at the leaf's
+   first split could skip half a leaf at a time.
+
+Cross-cutting, already planned: query sorting, and a single-pass radius
+search (the warp could reserve output space once per leaf with one atomic
+instead of walking twice).
