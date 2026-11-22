@@ -15,7 +15,7 @@ from _support import (
 )
 from gputree import _stack_search
 
-WALKS = ("stack", "stack_free", "cct")
+WALKS = ("stack", "stack_free", "cct", "warp")
 SIZES = (0, 1, 5, 65, 1000, 4097)
 
 
@@ -41,7 +41,7 @@ class Walks(unittest.TestCase):
                     for m in (1, 3, 6):
                         data, queries, index, stream = build(rng, n, m, dtype)
                         queries_d = cuda.to_device(queries)
-                        for k in (1, 5, 70):
+                        for k in (1, 5, 70) if walk != "warp" else (1, 5, 32):
                             for bound in (np.inf, 0.3) if k == 5 else (np.inf,):
                                 with self.subTest(
                                     walk=walk, dtype=dtype, n=n, m=m, k=k, bound=bound
@@ -103,3 +103,25 @@ class Walks(unittest.TestCase):
         want = brute_radius(data, queries, 0.15)
         for query in range(count):
             self.assertEqual(got[query].tolist(), want[query].tolist())
+
+
+@require_gpu
+class WarpLimits(unittest.TestCase):
+    def test_warp_walk_refuses_more_than_32_neighbors(self):
+        rng = np.random.default_rng(7)
+        data, queries, index, stream = build(rng, 100, 3, np.float32)
+        outputs = (
+            cuda.device_array((len(queries), 33), np.float32),
+            cuda.device_array((len(queries), 33), np.int64),
+            cuda.device_array(len(queries), np.int64),
+        )
+        with self.assertRaisesRegex(ValueError, "k <= 32"):
+            _stack_search.nearest(
+                index,
+                cuda.to_device(queries),
+                33,
+                np.inf,
+                *outputs,
+                stream,
+                walk="warp",
+            )

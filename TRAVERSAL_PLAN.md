@@ -186,3 +186,56 @@ gputree stack-free 2, cudaKDTree stack 1, cudaKDTree stack-free 1.
 - A first CCT that projected the query onto every child's tight box was
   slower than the stack walk everywhere (about 24 scattered reads per node
   in 6D); the literal port fixed it.
+
+### Warp walk (2026-11-22)
+
+A fourth walk, designed from scratch with the lessons of the first CCT: one
+warp per query runs CCT in step down to the leaves (corners in registers,
+the stack spread over the lanes, each split plane one broadcast read), scans
+a leaf 32 consecutive points at a time, keeps the k-NN list (`k <= 32`)
+sorted across the lanes and counts and writes radius matches with ballots.
+Same matrix and data; at 10M points its results equal the stack walk's.
+
+| Case | gputree stack / stack-free / CCT / warp | cudaKDTree stack / stack-free / CCT |
+| --- | ---: | ---: |
+| 1M 3D 16K k=1 | 0.091 / 0.163 / 0.157 / 0.197 | **0.087** / 0.088 / 0.107 |
+| 1M 3D 16K k=16 | 0.462 / 0.645 / 0.576 / **0.390** | 0.514 / 0.497 / 0.447 |
+| 1M 3D 16K radius | 0.741 / 1.222 / 0.834 / 0.737 | 0.663 / 0.697 / **0.635** |
+| 1M 3D 262K k=1 | **0.848** / 1.228 / 1.464 / 2.826 | 0.884 / 0.881 / 1.385 |
+| 1M 3D 262K k=16 | 6.687 / 7.609 / 7.817 / **5.835** | 7.329 / 7.086 / 7.083 |
+| 1M 3D 262K radius | **8.521** / 13.9 / 9.242 / 8.754 | 9.147 / 11.7 / 9.352 |
+| 1M 3D self k=16 | 23.0 / 28.6 / 28.3 / **20.6** | 28.2 / 27.6 / 26.6 |
+| 1M 3D self radius | **33.4** / 54.6 / 36.0 / 34.7 | 35.3 / 46.3 / 37.6 |
+| 1M 6D 16K k=1 | **1.038** / 2.048 / 1.357 / 1.326 | 1.403 / 1.557 / 1.736 |
+| 1M 6D 16K k=16 | 4.835 / 7.378 / 4.960 / **3.146** | 6.398 / 5.700 / 6.532 |
+| 1M 6D 16K radius | 12.0 / 15.3 / 9.842 / **7.617** | 14.6 / 14.5 / 14.9 |
+| 1M 6D 262K k=1 | **10.9** / 16.1 / 19.9 / 20.5 | 15.9 / 13.8 / 26.1 |
+| 1M 6D 262K k=16 | 73.0 / 72.7 / 80.3 / **50.1** | 96.8 / 80.3 / 124.5 |
+| 1M 6D 262K radius | 143.5 / 150.6 / 149.0 / **120.3** | 198.2 / 184.8 / 232.9 |
+| 1M 6D self k=16 | 276.9 / 265.6 / 298.0 / **195.1** | 362.0 / 305.6 / 471.9 |
+| 1M 6D self radius | 563.2 / 577.1 / 577.1 / **483.8** | 772.0 / 696.1 / 925.9 |
+| 10M 3D 16K k=1 | 0.138 / 0.260 / 0.214 / 0.206 | 0.167 / **0.135** / 0.178 |
+| 10M 3D 16K k=16 | 0.696 / 1.007 / 0.780 / **0.408** | 0.929 / 0.877 / 0.783 |
+| 10M 3D 16K radius | 1.654 / 2.468 / 1.514 / **0.797** | 2.063 / 2.028 / 1.579 |
+| 10M 3D 262K k=1 | **2.459** / 2.873 / 3.379 / 2.983 | 3.102 / 2.529 / 3.624 |
+| 10M 3D 262K k=16 | 16.3 / 20.2 / 18.1 / **6.266** | 18.1 / 18.6 / 17.9 |
+| 10M 3D 262K radius | 29.3 / 42.4 / 25.0 / **11.2** | 35.7 / 37.2 / 27.6 |
+| 10M 3D self k=16 | 593.3 / 732.6 / 665.1 / **237.6** | 660.8 / 665.3 / 657.6 |
+| 10M 3D self radius | 1,105 / 1,576 / 928.5 / **424.0** | 1,352 / 1,376 / 1,056 |
+| 10M 6D 16K k=1 | 2.727 / 4.822 / 2.319 / **1.634** | 3.710 / 3.735 / 2.344 |
+| 10M 6D 16K k=16 | 17.0 / 21.3 / 9.156 / **4.008** | 17.6 / 18.6 / 8.800 |
+| 10M 6D 16K radius | 37.9 / 43.9 / 17.9 / **9.929** | 43.5 / 44.8 / 19.2 |
+| 10M 6D 262K k=1 | 42.9 / 65.6 / 51.1 / **25.0** | 51.3 / 47.5 / 50.7 |
+| 10M 6D 262K k=16 | 306.6 / 376.5 / 207.3 / **65.9** | 294.9 / 317.5 / 220.4 |
+| 10M 6D 262K radius | 663.4 / 770.5 / 384.8 / **154.3** | 706.3 / 731.7 / 400.9 |
+| 10M 6D self k=16 | 10,787 / 13,626 / 7,426 / **2,412** | 10,435 / 11,129 / 8,150 |
+| 10M 6D self radius | 24,247 / 28,971 / 14,300 / **5,934** | 26,405 / 26,580 / 15,138 |
+
+Wins over the 32 cases: gputree warp 23, gputree stack 6, cudaKDTree stack,
+stack-free and CCT 1 each.
+
+- The warp walk wins every case on 10M points except `k = 1` in 3D, by
+  1.4-3.1x over the next best method; k = 16 and radius on 1M points in 6D
+  (1.2-1.5x); and k = 16 on 1M points in 3D (1.1-1.2x).
+- The stack walk keeps `k = 1` with large batches on 1M points and 10M x 3D:
+  one thread per query has less to coordinate for a single neighbor.

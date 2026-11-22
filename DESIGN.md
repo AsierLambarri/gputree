@@ -193,6 +193,15 @@ little more.) Box and corner distances accumulate with the same per-axis
 fused multiply-add as point distances, so they never exceed the distance of
 a point inside and pruning never drops one.
 
+A fourth walk, `walk="warp"`, is gputree's own: one warp answers one query.
+All lanes run CCT in step down to the leaves, so each split plane is one
+broadcast read and the corners stay in registers; lane `t` holds stack entry
+`t`, and a pop fetches it with shuffles. A leaf is scanned 32 consecutive
+points at a time. The k-NN list (`k <= 32`) is sorted across the lanes (lane
+`j` holds the `j`-th best key) and a point enters with a ballot, a count and
+a shift; radius matches are counted and written with ballots and prefix bit
+counts.
+
 Only the Euclidean norm is supported: code for other norms (`pow`) cost every
 kernel 8 to 17 registers. Kernels are compiled for each dimension and
 coordinate type, and use 26 to 41 registers per thread. The warp searches,
