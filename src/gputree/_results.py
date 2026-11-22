@@ -7,7 +7,7 @@ Host results are wrapped in Numba typed lists, as numba-kdtree returns them.
 import math
 
 import numpy as np
-from numba import cuda, int64, njit, prange, types
+from numba import cuda, float32, int64, njit, prange, types
 from numba.typed import List
 
 from ._arithmetic import coordinate_squared_distance
@@ -114,7 +114,7 @@ def _distances_kernel(points, queries, offsets, indices, distances):
             squared = coordinate_squared_distance(
                 points, indices[slot], point, points.shape[1]
             )
-            distances[slot] = math.sqrt(squared)
+            distances[slot] = math.sqrt(float32(squared))
 
 
 def match_distances(points, queries, offsets, indices, distances, stream):

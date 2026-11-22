@@ -12,7 +12,7 @@ import numpy as np
 from numba.typed import List
 
 import gputree
-from _support import brute_nearest, require_gpu
+from _support import check_neighbors, require_gpu
 from gputree.kd_tree import KDTreeType
 
 try:
@@ -179,14 +179,13 @@ class Pickling(unittest.TestCase):
 
 
 @require_gpu
-class ExactRanking(unittest.TestCase):
-    def test_ties_are_ordered_by_index(self):
+class Ties(unittest.TestCase):
+    def test_tied_neighbors_are_valid(self):
         data = np.zeros((70, 2), dtype=np.float32)
         data[::2] = 1
-        expected = brute_nearest(data.astype(np.float64), np.zeros((1, 2)), 40)
-        np.testing.assert_array_equal(
-            gputree.KDTree(data).query(np.zeros(2, np.float32), 40)[1], expected[1]
-        )
+        queries = np.zeros((1, 2), np.float32)
+        result = gputree.KDTree(data).query(queries, 40)
+        check_neighbors(self, data, queries, result, 40)
 
 
 if __name__ == "__main__":

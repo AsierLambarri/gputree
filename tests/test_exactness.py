@@ -1,4 +1,4 @@
-"""Every search must return the exact oracle results."""
+"""Every search must return the oracle's results (see tests/_support.py)."""
 
 import unittest
 
@@ -6,8 +6,8 @@ import numpy as np
 
 import gputree
 from _support import (
-    brute_nearest,
     brute_radius,
+    check_neighbors,
     query_points,
     require_gpu,
     tricky_points,
@@ -17,19 +17,24 @@ from gputree import cuda as gpu
 SIZES = (1, 5, 63, 64, 65, 1000, 4097)
 
 
+def sort_rows(result):
+    """Return a k-NN result with every row sorted by distance, then index."""
+    distances, indices, counts = result
+    order = np.lexsort((indices, distances))
+    return (
+        np.take_along_axis(distances, order, 1),
+        np.take_along_axis(indices, order, 1),
+        counts,
+    )
+
+
 @require_gpu
 class NearestNeighbors(unittest.TestCase):
     def check(self, data, queries, k, bound=np.inf):
-        expected = brute_nearest(data, queries, k, bound=bound)
         tree = gputree.KDTree(data)
         with self.subTest(n=len(data), m=data.shape[1], k=k, bound=bound):
-            distances, indices, counts = tree.query(
-                queries, k=k, distance_upper_bound=bound
-            )
-            self.assertEqual(distances.dtype, data.dtype)
-            np.testing.assert_array_equal(indices, expected[1])
-            np.testing.assert_array_equal(counts, expected[2])
-            np.testing.assert_array_equal(distances, expected[0])
+            result = tree.query(queries, k=k, distance_upper_bound=bound)
+            check_neighbors(self, data, queries, result, k, bound)
 
     def test_sizes_dimensions_and_ranks(self):
         rng = np.random.default_rng(7)
@@ -56,19 +61,14 @@ class NearestNeighbors(unittest.TestCase):
             queries = query_points(rng, data, 40)
             tree = gputree.KDTree(data)
             for k in (5, 70):
-                expected = brute_nearest(data, queries, k)
                 with self.subTest(dtype=dtype, k=k):
-                    distances, indices, counts = tree.query(
-                        queries, k, return_sorted=False
-                    )
-                    order = np.lexsort((indices, distances))
-                    np.testing.assert_array_equal(
-                        np.take_along_axis(indices, order, 1), expected[1]
-                    )
-                    np.testing.assert_array_equal(
-                        np.take_along_axis(distances, order, 1), expected[0]
-                    )
-                    np.testing.assert_array_equal(counts, expected[2])
+                    unsorted = tree.query(queries, k, return_sorted=False)
+                    check_neighbors(self, data, queries, sort_rows(unsorted), k)
+                    sorted_rows = tree.query(queries, k)
+                    for got, want in zip(
+                        sort_rows(unsorted), sort_rows(sorted_rows), strict=True
+                    ):
+                        np.testing.assert_array_equal(got, want)
 
     def test_other_norms_are_not_supported_yet(self):
         rng = np.random.default_rng(11)
