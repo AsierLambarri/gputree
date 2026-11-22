@@ -1,7 +1,7 @@
-"""Time gputree self-queries, other norms, float64 and clustered data.
+"""Time gputree self-queries, large k, float64 and clustered data.
 
 The script measures self-queries of every point (radius and k-NN with
-``k = 16``), searches with other norms and ``k = 100``, k-NN and
+``k = 16``), k-NN with ``k = 100``, k-NN and
 radius searches on a float64 tree, and searches and a build on clustered data.
 Data are drawn from a fixed seed, and queries and results stay on the GPU. It
 prints one JSON object that maps each case to its warmed median in milliseconds.
@@ -67,15 +67,11 @@ def main():
         out[f"self_knn16_{n}_{m}"] = ms(
             lambda tree=tree, device=device: gpu.device_query(tree, device, k=16)
         )
-    # Other norms and k > 64.
+    # k > 64: the heap lives in the output row.
     data = rng.random((1 << 20, 6)).astype(np.float32)
     tree = gputree.KDTree(cuda.to_device(data))
     queries = cuda.to_device(rng.random((16384, 6)).astype(np.float32))
-    out["thread_knn_p1_1M_6"] = ms(lambda: gpu.device_query(tree, queries, k=8, p=1.0))
     out["thread_knn_k100_1M_6"] = ms(lambda: gpu.device_query(tree, queries, k=100))
-    out["thread_radius_pinf_1M_6"] = ms(
-        lambda: gpu.device_query_radius(tree, queries, 0.15, p=np.inf)
-    )
     # Float64 tree and queries.
     data64 = rng.random((1 << 20, 6))
     tree64 = gputree.KDTree(cuda.to_device(data64))
