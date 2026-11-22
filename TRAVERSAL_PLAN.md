@@ -22,8 +22,13 @@ sorting, the CPU route) is recovered from it with
   `ValueError` (scikit-learn: metrics other than Euclidean). Code for other
   norms (`pow`) cost every kernel 8-17 registers, Euclidean ones included.
   The public device functions of `_traversal.py` keep every norm.
-- **Exactness.** Final distances in float64, equal distances ordered by
-  original index, and results that do not depend on the batch size.
+- **Results.** Like numba-kdtree and cudaKDTree, searches rank points by
+  their squared distance in the coordinate precision (float32 trees in
+  float32), then by original index; distances are the square roots. Results
+  equal a brute-force search with the same arithmetic
+  (`coordinate_squared_distance`) and do not depend on the batch size. Exact
+  float64 results were dropped for speed: Khulud needs raw speed and sorted
+  output, which "as good as numba-kdtree or cudaKDTree" provides.
 - **The test reference.** Results are checked against brute force
   (`tests/_support.py`) and against the public device functions of
   `_traversal.py`, which stay untouched.
