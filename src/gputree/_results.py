@@ -4,11 +4,13 @@ Rows are sorted and distances computed on the GPU by small Numba kernels.
 Host results are wrapped in Numba typed lists, as numba-kdtree returns them.
 """
 
+import math
+
 import numpy as np
 from numba import cuda, int64, njit, prange, types
 from numba.typed import List
 
-from ._arithmetic import distance
+from ._arithmetic import coordinate_squared_distance
 from ._device import as_numba, launch_kernel
 
 SORT_TILE = 2048
@@ -104,18 +106,22 @@ def sort_rows(offsets, indices, stream):
 
 @cuda.jit(cache=True)
 def _distances_kernel(points, queries, offsets, indices, distances):
-    """Compute the exact Euclidean distance of every match of one query per thread."""
+    """Compute the Euclidean distance of every match of one query per thread."""
     query = cuda.grid(1)
     if query < queries.shape[0]:
         point = queries[query]
         for slot in range(offsets[query], offsets[query + 1]):
-            distances[slot] = distance(points, indices[slot], point, 2.0)
+            squared = coordinate_squared_distance(
+                points, indices[slot], point, points.shape[1]
+            )
+            distances[slot] = math.sqrt(squared)
 
 
 def match_distances(points, queries, offsets, indices, distances, stream):
     """Write the Euclidean distance of every CSR match to its query into ``distances``.
 
-    ``points`` holds the coordinates in their original order.
+    ``points`` holds the coordinates in their original order. Distances use
+    the arithmetic of the searches (see :mod:`gputree._stack_search`).
     """
     if len(queries):
         launch_kernel(

@@ -66,6 +66,40 @@ def _fused_multiply_add_cuda(a, b, c):
     return lambda a, b, c: libdevice.fma(float64(a), float64(b), float64(c))
 
 
+def fused_multiply_add_in_type(a, b, c):
+    """Return ``a * b + c`` rounded once in the type of ``c``, float32 or float64."""
+    return a * b + c
+
+
+@intrinsic
+def _llvm_fma_in_type(typing_context, a, b, c):
+    """Lower ``a * b + c`` to the LLVM fused multiply-add of ``c``'s type."""
+    signature = c(c, c, c)
+
+    def codegen(context, builder, signature, arguments):
+        """Emit the ``llvm.fma`` call."""
+        value_type = context.get_value_type(signature.return_type)
+        function = builder.module.declare_intrinsic("llvm.fma", [value_type] * 3)
+        return builder.call(function, arguments)
+
+    return signature, codegen
+
+
+@overload(fused_multiply_add_in_type, target="cpu")
+def _fused_multiply_add_in_type_cpu(a, b, c):
+    """Fused multiply-add in float32 or float64 on the CPU."""
+    kind = float32 if c == types.float32 else float64
+    return lambda a, b, c: _llvm_fma_in_type(kind(a), kind(b), kind(c))
+
+
+@overload(fused_multiply_add_in_type, target="cuda")
+def _fused_multiply_add_in_type_cuda(a, b, c):
+    """Fused multiply-add in float32 or float64 on the GPU."""
+    if c == types.float32:
+        return lambda a, b, c: libdevice.fmaf(float32(a), float32(b), float32(c))
+    return lambda a, b, c: libdevice.fma(float64(a), float64(b), float64(c))
+
+
 def order_key(distance):
     """Return an int64 that orders like the nonnegative float64 ``distance``.
 
@@ -153,6 +187,23 @@ def squared_distance(points, row, point):
     for axis in range(points.shape[1]):
         delta = float64(points[row, axis]) - float64(point[axis])
         total = fused_multiply_add(delta, delta, total)
+    return total
+
+
+@jitable
+def coordinate_squared_distance(points, row, point, dimensions):
+    """Return the squared Euclidean distance in the coordinate precision.
+
+    The batched searches rank points by this value, as numba-kdtree and
+    cudaKDTree do: float32 trees are searched in float32. Every axis adds its
+    squared difference with one fused multiply-add, in axis order, so the
+    value is the same on the CPU and the GPU and a CPU reference reproduces
+    the searches exactly.
+    """
+    total = narrow(points, point, 0.0)
+    for axis in range(dimensions):
+        delta = point[axis] - points[row, axis]
+        total = fused_multiply_add_in_type(delta, delta, total)
     return total
 
 

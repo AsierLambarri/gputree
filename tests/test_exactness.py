@@ -20,9 +20,7 @@ SIZES = (1, 5, 63, 64, 65, 1000, 4097)
 @require_gpu
 class NearestNeighbors(unittest.TestCase):
     def check(self, data, queries, k, bound=np.inf):
-        expected = brute_nearest(
-            data.astype(np.float64), queries.astype(np.float64), k, bound=bound
-        )
+        expected = brute_nearest(data, queries, k, bound=bound)
         tree = gputree.KDTree(data)
         with self.subTest(n=len(data), m=data.shape[1], k=k, bound=bound):
             distances, indices, counts = tree.query(
@@ -31,7 +29,7 @@ class NearestNeighbors(unittest.TestCase):
             self.assertEqual(distances.dtype, data.dtype)
             np.testing.assert_array_equal(indices, expected[1])
             np.testing.assert_array_equal(counts, expected[2])
-            np.testing.assert_array_equal(distances, expected[0].astype(data.dtype))
+            np.testing.assert_array_equal(distances, expected[0])
 
     def test_sizes_dimensions_and_ranks(self):
         rng = np.random.default_rng(7)
@@ -89,9 +87,7 @@ class NearestNeighbors(unittest.TestCase):
 @require_gpu
 class RadiusSearches(unittest.TestCase):
     def check(self, data, queries, radii):
-        expected = brute_radius(
-            data.astype(np.float64), queries.astype(np.float64), np.abs(radii)
-        )
+        expected = brute_radius(data, queries, np.abs(radii))
         tree = gputree.KDTree(data)
         with self.subTest(n=len(data), m=data.shape[1]):
             rows = tree.query_radius(queries, radii, return_sorted=True)
@@ -134,9 +130,7 @@ class RadiusSearches(unittest.TestCase):
         rng = np.random.default_rng(23)
         data = tricky_points(rng, 5000, 6, np.float32)
         queries = query_points(rng, data, 64)
-        expected = brute_radius(
-            data.astype(np.float64), queries.astype(np.float64), 0.3
-        )
+        expected = brute_radius(data, queries, 0.3)
         tree = gputree.KDTree(data)
         offsets, indices = gpu.device_query_radius(
             tree, cp.asarray(queries), 0.3, sort=True

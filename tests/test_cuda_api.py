@@ -108,8 +108,8 @@ class DeviceFunctions(unittest.TestCase):
         )
         _fused[(n + 63) // 64, 64](self.tree, cp.asarray(self.queries), *outputs)
         data, queries = self.data.astype(np.float64), self.queries.astype(np.float64)
-        expected_k = brute_nearest(data, queries, K)[1]
-        expected_rows = brute_radius(data, queries, 0.3)
+        expected_k = brute_nearest(data, queries, K, exact=True)[1]
+        expected_rows = brute_radius(data, queries, 0.3, exact=True)
         np.testing.assert_array_equal(outputs[0].get(), expected_k[:, 0])
         np.testing.assert_array_equal(outputs[1].get(), expected_k)
         np.testing.assert_array_equal(
@@ -140,7 +140,7 @@ class DeviceFunctions(unittest.TestCase):
         data, query = self.data.astype(np.float64), self.queries[:1].astype(np.float64)
         self.assertEqual(index, brute_nearest(data, query, 1, p=1.0)[1][0, 0])
         np.testing.assert_array_equal(
-            indices, brute_nearest(data, query, 3, bound=0.5)[1][0]
+            indices, brute_nearest(data, query, 3, bound=0.5, exact=True)[1][0]
         )
         self.assertEqual(count, len(brute_radius(data, query, 0.3, p=np.inf)[0]))
 

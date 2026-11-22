@@ -114,14 +114,13 @@ class RadiusSearchMixin:
     def radius_distances(self, queries, offsets, indices):
         """Return the Euclidean distance of every CSR match to its query, on the host.
 
-        Distances are computed exactly in float64 and returned in the tree's
-        dtype.
+        Distances have the tree's dtype and the arithmetic of the searches.
         """
         stream = self.use_stream()
         device_offsets = ensure_device(offsets, stream)
         device_indices = ensure_device(indices, stream)
         device_queries = ensure_device(queries, stream)
-        distances = empty(len(device_indices), np.float64, stream=stream)
+        distances = empty(len(device_indices), self.dtype, stream=stream)
         match_distances(
             self.original_points(stream),
             device_queries,
@@ -132,7 +131,7 @@ class RadiusSearchMixin:
         )
         distances = to_host(distances, stream)
         self.retain(stream, device_offsets, device_indices, device_queries)
-        return distances.astype(self.dtype, copy=False)
+        return distances
 
 
 def _total(offsets, stream):

@@ -21,7 +21,6 @@ from ._build import bounding_box, build_tree, device_view, make_box_tree
 from ._device import (
     as_host,
     check_device,
-    copy,
     current_device,
     default_stream,
     empty,
@@ -185,15 +184,16 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         distances, indices, counts = self._nearest_outputs(
             len(queries), k, out, device_queries, stream
         )
-        # Rank in float64 when the heap lives in the output row (k > 64).
-        work = distances
-        if _stack_search.ranks_in_output(k) and distances.dtype != np.float64:
-            work = empty(distances.shape, np.float64, stream=stream)
         _stack_search.nearest(
-            self.box_tree(), device_queries, k, bound, work, indices, counts, stream
+            self.box_tree(),
+            device_queries,
+            k,
+            bound,
+            distances,
+            indices,
+            counts,
+            stream,
         )
-        if work is not distances:
-            copy(work.reshape(-1), distances.reshape(-1), stream)
         self.retain(stream, queries, device_queries, distances, indices, counts)
         if isinstance(queries, np.ndarray):
             return tuple(
