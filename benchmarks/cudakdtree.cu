@@ -14,6 +14,7 @@
 #include "cukd/knn.h"
 #include "cukd/traverse-cct.h"
 #include "cukd/traverse-default-stack-based.h"
+#include "cukd/traverse-stack-free.h"
 #include <thrust/device_ptr.h>
 #include <thrust/scan.h>
 #include <algorithm>
@@ -51,8 +52,9 @@ __global__ void k_fcp(const PID<P> *tree, int n, const box_t<P> *bounds, const P
   int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= nq) return;
   P qp = q[t];
-  int i = MODE == 0 ? stackBased::fcp<PID<P>, PID_traits<P>>(qp, tree, n)
-                    : cct::fcp<PID<P>, PID_traits<P>>(qp, *bounds, tree, n);
+  int i = MODE == 0   ? stackBased::fcp<PID<P>, PID_traits<P>>(qp, tree, n)
+          : MODE == 1 ? cct::fcp<PID<P>, PID_traits<P>>(qp, *bounds, tree, n)
+                      : stackFree::fcp<PID<P>, PID_traits<P>>(qp, tree, n, FcpSearchParams{});
   ids[t] = i < 0 ? -1 : tree[i].id;
   dist[t] = i < 0 ? INFINITY : sqrtf(sqrDistance(tree[i].p, qp));
 }
@@ -65,7 +67,8 @@ __global__ void k_knn(const PID<P> *tree, int n, const box_t<P> *bounds, const P
   P qp = q[t];
   CL result(INFINITY);
   if (MODE == 0) stackBased::knn<CL, PID<P>, PID_traits<P>>(result, qp, tree, n);
-  else cct::knn<CL, PID<P>, PID_traits<P>>(result, qp, *bounds, tree, n);
+  else if (MODE == 1) cct::knn<CL, PID<P>, PID_traits<P>>(result, qp, *bounds, tree, n);
+  else stackFree::knn<CL, PID<P>, PID_traits<P>>(result, qp, tree, n);
   for (int i = 0; i < CL::num_k; i++) {
     int j = result.get_pointID(i);
     ids[(size_t)t * CL::num_k + i] = j < 0 ? -1 : tree[j].id;
@@ -95,7 +98,8 @@ template <typename P> struct FillResult {
 template <typename P, typename R, int MODE>
 __device__ void walk(R &r, const PID<P> *tree, int n, const box_t<P> *bounds, P qp) {
   if (MODE == 0) traverse_default<R, PID<P>, PID_traits<P>>(r, qp, tree, n);
-  else traverse_cct<R, PID<P>, PID_traits<P>>(r, qp, *bounds, tree, n);
+  else if (MODE == 1) traverse_cct<R, PID<P>, PID_traits<P>>(r, qp, *bounds, tree, n);
+  else traverse_stack_free<R, PID<P>, PID_traits<P>>(r, qp, tree, n);
 }
 
 template <typename P, int MODE>
@@ -218,7 +222,8 @@ template <typename P> struct Bench {
   }
 
   void queries(const std::string &tag, const std::vector<float> &qhost, int nq, const int *ks, int nks,
-               float radius, int repeat, bool fixed16 = true, bool cct = true) {
+               float radius, int repeat, bool fixed16 = true, bool cct = true,
+               bool stackfree = false) {
     P *q;
     CK(cudaMalloc(&q, (size_t)nq * sizeof(P)));
     CK(cudaMemcpy(q, qhost.data(), (size_t)nq * sizeof(P), cudaMemcpyHostToDevice));
@@ -236,6 +241,7 @@ template <typename P> struct Bench {
       if (k == 1) {
         run("fcp_stack", k_fcp<P, 0>);
         if (cct) run("fcp_cct", k_fcp<P, 1>);
+        if (stackfree) run("fcp_stackfree", k_fcp<P, 2>);
       } else if (k == 16) {
         if (fixed16) {
           run("fixed_stack", k_knn<P, FixedCandidateList<16>, 0>);
@@ -243,6 +249,7 @@ template <typename P> struct Bench {
         }
         run("heap_stack", k_knn<P, HeapCandidateList<16>, 0>);
         if (cct) run("heap_cct", k_knn<P, HeapCandidateList<16>, 1>);
+        if (stackfree) run("heap_stackfree", k_knn<P, HeapCandidateList<16>, 2>);
       } else if (k == 64) {
         run("heap_stack", k_knn<P, HeapCandidateList<64>, 0>);
         run("heap_cct", k_knn<P, HeapCandidateList<64>, 1>);
@@ -279,6 +286,7 @@ template <typename P> struct Bench {
       };
       lists("stack", k_count<P, 0>, k_fill<P, 0>);
       if (cct) lists("cct", k_count<P, 1>, k_fill<P, 1>);
+      if (stackfree) lists("stackfree", k_count<P, 2>, k_fill<P, 2>);
       cudaFree(counts); cudaFree(offsets);
     }
     cudaFree(q);
@@ -320,7 +328,8 @@ template <typename P> void self_cases(std::mt19937 &rng, int n, float radius) {
 
 // The point 5 matrix of TRAVERSAL_PLAN.md: 1M and 10M points, 16K and 262K
 // queries and self-queries of every point, k = 1 and 16 (heap list only),
-// and radius searches with about 32 matches per query; stack walk only.
+// and radius searches with about 32 matches per query; stack, CCT and
+// stack-free walks.
 template <typename P> void traversal_cases(std::mt19937 &rng, int n, float radius) {
   Bench<P> b;
   b.setup(rng, n);
@@ -331,11 +340,11 @@ template <typename P> void traversal_cases(std::mt19937 &rng, int n, float radiu
   for (int nq : {16384, 262144}) {
     auto qh = uniform(rng, (size_t)nq * Bench<P>::D);
     b.queries(size + "_" + std::to_string((int)Bench<P>::D) + "_" + std::to_string(nq), qh, nq, ks, 2,
-              radius, 9, false, false);
+              radius, 9, false, true, true);
   }
   const int self_k[1] = {16};
   b.queries("self_" + size + "_" + std::to_string((int)Bench<P>::D), b.host, n, self_k, 1, radius,
-            n > (1 << 20) ? 1 : 3, false, false);
+            n > (1 << 20) ? 1 : 3, false, true, true);
   b.release();
 }
 
