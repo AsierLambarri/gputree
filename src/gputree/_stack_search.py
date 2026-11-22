@@ -21,10 +21,10 @@ is that k-NN rows are sorted by distance when the walk ends, unless the
 caller opts out. Searches use the Euclidean norm only.
 
 The batched searches use cudaKDTree's stack walk. :data:`WALKS` also holds
-literal ports of its stack-free walk and of closest-corner tracking (CCT),
-which use the tree's tight boxes where nodes have them (pruning on entry for
-the stack-free walk; tight corners and pruning the close child for CCT). They
-are selected with ``walk=`` for tests and experiments only.
+literal ports of its stack-free walk, which also skips a node on entry when
+its tight box is out of reach, and of closest-corner tracking (CCT), which
+starts from the root's tight box. They are selected with ``walk=`` for tests
+and experiments only.
 """
 
 import math
@@ -307,8 +307,10 @@ def _make_cct_traversal(dimensions, element, process):
     """Return cudaKDTree's ``traverse_cct`` around ``process``.
 
     Every pending child is stacked with the closest point of its region, so a
-    popped child is skipped when that corner is out of reach. Regions are the
-    tight boxes where nodes have them.
+    popped child is skipped when that corner is out of reach. The root's region
+    is its tight box (the data's bounding box, cudaKDTree's world bounds), and
+    every split plane cuts a child's region from its parent's; the walk ignores
+    the other tight boxes.
     """
     get_coord = _make_get_coord(dimensions)
     set_coord = _make_set_coord(dimensions)
@@ -376,22 +378,17 @@ def _make_cct_traversal(dimensions, element, process):
             if not coordinate < split:
                 close += int32(1)
             far = close ^ int32(1)
-            if far < boxed:
-                _project(lower, upper, far, point, far_corner, dimensions)
-            else:
-                for other in range(dimensions):
-                    far_corner[other] = corner[other]
-                set_coord(far_corner, axis, split)
+            # The far child's region is the current one cut at the split
+            # plane, so its closest point differs only in the split coordinate.
+            for other in range(dimensions):
+                far_corner[other] = corner[other]
+            set_coord(far_corner, axis, split)
             if _corner_distance(far_corner, point, dimensions) < cull:
                 for other in range(dimensions):
                     corners[top, other] = far_corner[other]
                 nodes[top] = far
                 top += int32(1)
             node = close
-            if close < boxed:
-                _project(lower, upper, close, point, corner, dimensions)
-                if _corner_distance(corner, point, dimensions) >= cull:
-                    node = int32(0)
 
     return traverse
 
