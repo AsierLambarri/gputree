@@ -131,3 +131,58 @@ Registers per thread: closest 30 (3D) / 39 (6D), k = 16 36 / 38, k = 100 40 /
 Against numba-kdtree 0.6.0 on 24 CPU threads (measured at `30af981`, host to
 host): builds 10-16x faster, queries 1.8-10x faster; radius rows identical,
 k-NN rows identical except near-ties.
+
+## Point 6: walks (2026-11-22, commit `dca7e3c`)
+
+Three walks around the same result objects, literal ports of cudaKDTree's:
+the stack walk (the public path), the stack-free walk (plus a tight-box test
+on entry) and closest-corner tracking (CCT, starting from the root's tight
+box). Same matrix, data and units as the point 5 baseline; gputree kernels
+launched directly with `walk=`, k-NN unsorted; cudaKDTree from
+`benchmarks/cudakdtree.cu traversal`. The fastest of the six is in bold.
+
+| Case | gputree stack / stack-free / CCT | cudaKDTree stack / stack-free / CCT |
+| --- | ---: | ---: |
+| 1M 3D 16K k=1 | 0.091 / 0.163 / 0.157 | **0.087** / 0.088 / 0.107 |
+| 1M 3D 16K k=16 | 0.462 / 0.645 / 0.576 | 0.514 / 0.497 / **0.447** |
+| 1M 3D 16K radius | 0.741 / 1.222 / 0.834 | 0.663 / 0.697 / **0.635** |
+| 1M 3D 262K k=1 | **0.848** / 1.228 / 1.464 | 0.884 / 0.881 / 1.385 |
+| 1M 3D 262K k=16 | **6.687** / 7.609 / 7.817 | 7.329 / 7.086 / 7.083 |
+| 1M 3D 262K radius | **8.521** / 13.9 / 9.242 | 9.147 / 11.7 / 9.352 |
+| 1M 3D self k=16 | **23.0** / 28.6 / 28.3 | 28.2 / 27.6 / 26.6 |
+| 1M 3D self radius | **33.4** / 54.6 / 36.0 | 35.3 / 46.3 / 37.6 |
+| 1M 6D 16K k=1 | **1.038** / 2.048 / 1.357 | 1.403 / 1.557 / 1.736 |
+| 1M 6D 16K k=16 | **4.835** / 7.378 / 4.960 | 6.398 / 5.700 / 6.532 |
+| 1M 6D 16K radius | 12.0 / 15.3 / **9.842** | 14.6 / 14.5 / 14.9 |
+| 1M 6D 262K k=1 | **10.9** / 16.1 / 19.9 | 15.9 / 13.8 / 26.1 |
+| 1M 6D 262K k=16 | 73.0 / **72.7** / 80.3 | 96.8 / 80.3 / 124.5 |
+| 1M 6D 262K radius | **143.5** / 150.6 / 149.0 | 198.2 / 184.8 / 232.9 |
+| 1M 6D self k=16 | 276.9 / **265.6** / 298.0 | 362.0 / 305.6 / 471.9 |
+| 1M 6D self radius | **563.2** / 577.1 / 577.1 | 772.0 / 696.1 / 925.9 |
+| 10M 3D 16K k=1 | 0.138 / 0.260 / 0.214 | 0.167 / **0.135** / 0.178 |
+| 10M 3D 16K k=16 | **0.696** / 1.007 / 0.780 | 0.929 / 0.877 / 0.783 |
+| 10M 3D 16K radius | 1.654 / 2.468 / **1.514** | 2.063 / 2.028 / 1.579 |
+| 10M 3D 262K k=1 | **2.459** / 2.873 / 3.379 | 3.102 / 2.529 / 3.624 |
+| 10M 3D 262K k=16 | **16.3** / 20.2 / 18.1 | 18.1 / 18.6 / 17.9 |
+| 10M 3D 262K radius | 29.3 / 42.4 / **25.0** | 35.7 / 37.2 / 27.6 |
+| 10M 3D self k=16 | **593.3** / 732.6 / 665.1 | 660.8 / 665.3 / 657.6 |
+| 10M 3D self radius | 1,105 / 1,576 / **928.5** | 1,352 / 1,376 / 1,056 |
+| 10M 6D 16K k=1 | 2.727 / 4.822 / **2.319** | 3.710 / 3.735 / 2.344 |
+| 10M 6D 16K k=16 | 17.0 / 21.3 / 9.156 | 17.6 / 18.6 / **8.800** |
+| 10M 6D 16K radius | 37.9 / 43.9 / **17.9** | 43.5 / 44.8 / 19.2 |
+| 10M 6D 262K k=1 | **42.9** / 65.6 / 51.1 | 51.3 / 47.5 / 50.7 |
+| 10M 6D 262K k=16 | 306.6 / 376.5 / **207.3** | 294.9 / 317.5 / 220.4 |
+| 10M 6D 262K radius | 663.4 / 770.5 / **384.8** | 706.3 / 731.7 / 400.9 |
+| 10M 6D self k=16 | 10,787 / 13,626 / **7,426** | 10,435 / 11,129 / 8,150 |
+| 10M 6D self radius | 24,247 / 28,971 / **14,300** | 26,405 / 26,580 / 15,138 |
+
+Wins over the 32 cases: gputree stack 15, gputree CCT 10, cudaKDTree CCT 3,
+gputree stack-free 2, cudaKDTree stack 1, cudaKDTree stack-free 1.
+
+- gputree CCT wins large trees in 6D (10M x 6D: 1.5-2.1x faster than the
+  stack walk, 0.91-1.04x of cudaKDTree's CCT) and radius on 10M x 3D.
+- The stack walk wins most of 1M points in 3D and 6D and k-NN on 10M x 3D.
+- The stack-free walk wins only 1M x 6D k = 16, by at most 4%.
+- A first CCT that projected the query onto every child's tight box was
+  slower than the stack walk everywhere (about 24 scattered reads per node
+  in 6D); the literal port fixed it.

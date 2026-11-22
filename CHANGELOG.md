@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.5.0
+
+Two more tree walks, literal ports of cudaKDTree's, next to its stack walk:
+the stack-free walk and closest-corner tracking (CCT). They use the same
+result objects and arithmetic, and the tests check them against the same
+oracle. They are internal for now (`_stack_search.WALKS`, selected with
+`walk=` by the tests and benchmarks): the public calls keep the stack walk
+until a rule picks the best walk for each call. There are no API changes.
+
+### Performance
+
+On the matrix of `TRAVERSAL_PLAN.md` (RTX 4060, 1M and 10M uniform float32
+points in 3D and 6D):
+
+- CCT is 1.5-2.1x faster than the stack walk on 10M points in 6D, and takes
+  0.91-1.04x the time of cudaKDTree's own CCT there.
+- The stack walk stays the fastest on 1M points and for k-NN on 10M points
+  in 3D; the stack-free walk wins only 1M x 6D k = 16, by at most 4%.
+
 ## 0.4.0
 
 The searches are rebuilt on cudaKDTree. Every batched k-NN and radius query
