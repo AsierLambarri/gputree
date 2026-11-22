@@ -89,3 +89,37 @@ From the recorded table in `benchmarks/RESULTS.md`, gputree 0.3 beats cudaKDTree
 5. **Cheap float32 check before the exact float64 distance**, which keeps exactness affordable.
 
 So the order would be: lean thread kernel first, which should close the 3D gap. Then bring back the warp variant (idea 1) as the 6D, large-k and radius path, and add ideas 2–4 only where the benchmark shows they win.
+
+## Point 5 baseline (2026-11-22, commit `30af981`)
+
+RTX 4060, uniform float32 data, warmed medians in ms. Every GPU column runs
+cudaKDTree's stack walk: closest point for k = 1, a heap for k = 16, and
+count, scan, total and fill for radius searches (about 32 matches per
+query). gputree k-NN is timed as the bare kernel; the public call adds about
+0.07 ms. The Numba port is `benchmarks/cukd_numba.py`; cudaKDTree is
+`benchmarks/cudakdtree.cu traversal` (nvcc, its own tree).
+
+| Case | gputree | Numba port | cudaKDTree | gputree ÷ port | gputree ÷ cudaKDTree |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1M 3D 16K k=1 / k=16 / radius | 0.081 / 0.517 / 0.749 | 0.092 / 0.425 / 0.787 | 0.097 / 0.569 / 0.733 | 0.88 / 1.22 / 0.95 | 0.83 / 0.91 / 1.02 |
+| 1M 3D 262K k=1 / k=16 / radius | 0.812 / 7.61 / 9.01 | 0.768 / 6.00 / 8.68 | 0.979 / 8.10 / 8.65 | 1.06 / 1.27 / 1.04 | 0.83 / 0.94 / 1.04 |
+| 1M 6D 16K k=1 / k=16 / radius | 1.09 / 5.11 / 12.1 | 1.05 / 4.99 / 12.3 | 1.39 / 6.36 / 14.4 | 1.03 / 1.02 / 0.99 | 0.78 / 0.80 / 0.84 |
+| 1M 6D 262K k=1 / k=16 / radius | 11.3 / 76.9 / 146 | 10.9 / 73.3 / 147 | 15.8 / 96.3 / 193 | 1.04 / 1.05 / 1.00 | 0.71 / 0.80 / 0.76 |
+| 10M 3D 16K k=1 / k=16 / radius | 0.166 / 0.820 / 1.73 | 0.148 / 0.722 / 1.75 | 0.166 / 0.924 / 2.06 | 1.12 / 1.14 / 0.99 | 1.00 / 0.89 / 0.84 |
+| 10M 3D 262K k=1 / k=16 / radius | 2.62 / 16.3 / 29.8 | 2.46 / 16.2 / 29.5 | 3.10 / 18.1 / 35.7 | 1.06 / 1.01 / 1.01 | 0.85 / 0.90 / 0.83 |
+| 10M 6D 16K k=1 / k=16 / radius | 2.96 / 17.2 / 37.3 | 2.73 / 17.3 / 36.0 | 3.70 / 17.6 / 43.4 | 1.09 / 1.00 / 1.04 | 0.80 / 0.98 / 0.86 |
+| 10M 6D 262K k=1 / k=16 / radius | 45.6 / 315 / 651 | 43.0 / 308 / 635 | 51.3 / 295 / 706 | 1.06 / 1.02 / 1.03 | 0.89 / 1.07 / 0.92 |
+
+Registers per thread: closest 40, k = 16 37, k > 64 44-48, count 40, fill
+36-37 (3D and 6D).
+
+Against numba-kdtree 0.6.0 on 24 CPU threads, host to host: builds 10-16x
+faster, queries 1.8-10x faster (radius gains are smallest because building
+the host lists of rows dominates). Radius rows are identical; k-NN index rows
+are identical except near-ties in 3 and 5 of 262,144 rows, and distances
+differ by at most 3e-8.
+
+Open at k = 16 against the port (up to 1.27x in 3D): the heap keeps two
+arrays and two compares instead of one packed uint64, reads `ids` for every
+accepted candidate (ties by original index), grows instead of starting full,
+and is sorted when the walk ends.

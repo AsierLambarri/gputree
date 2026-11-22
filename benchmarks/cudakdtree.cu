@@ -6,7 +6,7 @@
 // Build and run:
 //
 //   nvcc -O3 -std=c++17 -arch=sm_89 --expt-relaxed-constexpr -I/path/to/cudaKDTree cudakdtree.cu -o cudakdtree
-//   ./cudakdtree [all|build|query|self]
+//   ./cudakdtree [all|build|query|self|traversal]
 //
 // The program prints one JSON object per line.
 #include "cukd/builder.h"
@@ -318,6 +318,24 @@ template <typename P> void self_cases(std::mt19937 &rng, int n, float radius) {
   b.release();
 }
 
+// The point 5 matrix of TRAVERSAL_PLAN.md: 1M and 10M points, 16K and 262K
+// queries, k = 1 and 16 (heap list only), and radius searches with about 32
+// matches per query.
+template <typename P> void traversal_cases(std::mt19937 &rng, int n, float radius) {
+  Bench<P> b;
+  b.setup(rng, n);
+  b.build();
+  CK(cudaDeviceSynchronize());
+  const int ks[2] = {1, 16};
+  std::string size = n == (1 << 20) ? "1M" : std::to_string(n / 1000000) + "M";
+  for (int nq : {16384, 262144}) {
+    auto qh = uniform(rng, (size_t)nq * Bench<P>::D);
+    b.queries(size + "_" + std::to_string((int)Bench<P>::D) + "_" + std::to_string(nq), qh, nq, ks, 2,
+              radius, 9, false);
+  }
+  b.release();
+}
+
 int main(int argc, char **argv) {
   std::string part = argc > 1 ? argv[1] : "all";
   std::mt19937 rng(22);
@@ -333,6 +351,12 @@ int main(int argc, char **argv) {
     query_cases<P6>(rng, 65536, 0.18f);
     query_cases<P6>(rng, 1 << 20, 0.18f);
     query_cases<float3>(rng, 65536, 0.03f);
+  }
+  if (part == "traversal") {
+    traversal_cases<float3>(rng, 1 << 20, 0.02f);
+    traversal_cases<P6>(rng, 1 << 20, 0.14f);
+    traversal_cases<float3>(rng, 10000000, 0.0093f);
+    traversal_cases<P6>(rng, 10000000, 0.095f);
   }
   if (part == "all" || part == "self") {
     self_cases<float3>(rng, 1 << 20, 0.01f);
