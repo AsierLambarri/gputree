@@ -218,7 +218,7 @@ template <typename P> struct Bench {
   }
 
   void queries(const std::string &tag, const std::vector<float> &qhost, int nq, const int *ks, int nks,
-               float radius, int repeat, bool fixed16 = true) {
+               float radius, int repeat, bool fixed16 = true, bool cct = true) {
     P *q;
     CK(cudaMalloc(&q, (size_t)nq * sizeof(P)));
     CK(cudaMemcpy(q, qhost.data(), (size_t)nq * sizeof(P), cudaMemcpyHostToDevice));
@@ -235,14 +235,14 @@ template <typename P> struct Bench {
       };
       if (k == 1) {
         run("fcp_stack", k_fcp<P, 0>);
-        run("fcp_cct", k_fcp<P, 1>);
+        if (cct) run("fcp_cct", k_fcp<P, 1>);
       } else if (k == 16) {
         if (fixed16) {
           run("fixed_stack", k_knn<P, FixedCandidateList<16>, 0>);
           run("fixed_cct", k_knn<P, FixedCandidateList<16>, 1>);
         }
         run("heap_stack", k_knn<P, HeapCandidateList<16>, 0>);
-        run("heap_cct", k_knn<P, HeapCandidateList<16>, 1>);
+        if (cct) run("heap_cct", k_knn<P, HeapCandidateList<16>, 1>);
       } else if (k == 64) {
         run("heap_stack", k_knn<P, HeapCandidateList<64>, 0>);
         run("heap_cct", k_knn<P, HeapCandidateList<64>, 1>);
@@ -278,7 +278,7 @@ template <typename P> struct Bench {
         cudaFree(out);
       };
       lists("stack", k_count<P, 0>, k_fill<P, 0>);
-      lists("cct", k_count<P, 1>, k_fill<P, 1>);
+      if (cct) lists("cct", k_count<P, 1>, k_fill<P, 1>);
       cudaFree(counts); cudaFree(offsets);
     }
     cudaFree(q);
@@ -319,8 +319,8 @@ template <typename P> void self_cases(std::mt19937 &rng, int n, float radius) {
 }
 
 // The point 5 matrix of TRAVERSAL_PLAN.md: 1M and 10M points, 16K and 262K
-// queries, k = 1 and 16 (heap list only), and radius searches with about 32
-// matches per query.
+// queries and self-queries of every point, k = 1 and 16 (heap list only),
+// and radius searches with about 32 matches per query; stack walk only.
 template <typename P> void traversal_cases(std::mt19937 &rng, int n, float radius) {
   Bench<P> b;
   b.setup(rng, n);
@@ -331,8 +331,11 @@ template <typename P> void traversal_cases(std::mt19937 &rng, int n, float radiu
   for (int nq : {16384, 262144}) {
     auto qh = uniform(rng, (size_t)nq * Bench<P>::D);
     b.queries(size + "_" + std::to_string((int)Bench<P>::D) + "_" + std::to_string(nq), qh, nq, ks, 2,
-              radius, 9, false);
+              radius, 9, false, false);
   }
+  const int self_k[1] = {16};
+  b.queries("self_" + size + "_" + std::to_string((int)Bench<P>::D), b.host, n, self_k, 1, radius,
+            n > (1 << 20) ? 1 : 3, false, false);
   b.release();
 }
 

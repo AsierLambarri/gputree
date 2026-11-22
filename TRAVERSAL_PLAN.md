@@ -91,36 +91,43 @@ From the recorded table in `benchmarks/RESULTS.md`, gputree 0.3 beats cudaKDTree
 
 So the order would be: lean thread kernel first, which should close the 3D gap. Then bring back the warp variant (idea 1) as the 6D, large-k and radius path, and add ideas 2–4 only where the benchmark shows they win.
 
-## Point 5 baseline (2026-11-22, commit `30af981`)
+## Point 5 baseline (2026-11-22, commit `8f62f40`)
 
-RTX 4060, uniform float32 data, warmed medians in ms. Every GPU column runs
-cudaKDTree's stack walk: closest point for k = 1, a heap for k = 16, and
-count, scan, total and fill for radius searches (about 32 matches per
-query). gputree k-NN is timed as the bare kernel; the public call adds about
-0.07 ms. The Numba port is `benchmarks/cukd_numba.py`; cudaKDTree is
-`benchmarks/cudakdtree.cu traversal` (nvcc, its own tree).
+gputree's searches are a literal port of cudaKDTree's stack walk and result
+objects (see "Results" above). RTX 4060, uniform float32 data, queries and
+results on the GPU, warmed medians in ms (self-queries of 10M points: one
+call). Every column runs the stack walk: closest point for k = 1, a heap for
+k = 16, and count, scan, total and fill for radius searches (about 32 matches
+per query). gputree k = 16 is unsorted, like the others; sorting adds up to
+8% on 1M points in 3D and nothing measurable elsewhere. The Numba port is
+`benchmarks/cukd_numba.py`; cudaKDTree is `benchmarks/cudakdtree.cu
+traversal` (nvcc, its own tree).
 
-| Case | gputree | Numba port | cudaKDTree | gputree ÷ port | gputree ÷ cudaKDTree |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 1M 3D 16K k=1 / k=16 / radius | 0.081 / 0.517 / 0.749 | 0.092 / 0.425 / 0.787 | 0.097 / 0.569 / 0.733 | 0.88 / 1.22 / 0.95 | 0.83 / 0.91 / 1.02 |
-| 1M 3D 262K k=1 / k=16 / radius | 0.812 / 7.61 / 9.01 | 0.768 / 6.00 / 8.68 | 0.979 / 8.10 / 8.65 | 1.06 / 1.27 / 1.04 | 0.83 / 0.94 / 1.04 |
-| 1M 6D 16K k=1 / k=16 / radius | 1.09 / 5.11 / 12.1 | 1.05 / 4.99 / 12.3 | 1.39 / 6.36 / 14.4 | 1.03 / 1.02 / 0.99 | 0.78 / 0.80 / 0.84 |
-| 1M 6D 262K k=1 / k=16 / radius | 11.3 / 76.9 / 146 | 10.9 / 73.3 / 147 | 15.8 / 96.3 / 193 | 1.04 / 1.05 / 1.00 | 0.71 / 0.80 / 0.76 |
-| 10M 3D 16K k=1 / k=16 / radius | 0.166 / 0.820 / 1.73 | 0.148 / 0.722 / 1.75 | 0.166 / 0.924 / 2.06 | 1.12 / 1.14 / 0.99 | 1.00 / 0.89 / 0.84 |
-| 10M 3D 262K k=1 / k=16 / radius | 2.62 / 16.3 / 29.8 | 2.46 / 16.2 / 29.5 | 3.10 / 18.1 / 35.7 | 1.06 / 1.01 / 1.01 | 0.85 / 0.90 / 0.83 |
-| 10M 6D 16K k=1 / k=16 / radius | 2.96 / 17.2 / 37.3 | 2.73 / 17.3 / 36.0 | 3.70 / 17.6 / 43.4 | 1.09 / 1.00 / 1.04 | 0.80 / 0.98 / 0.86 |
-| 10M 6D 262K k=1 / k=16 / radius | 45.6 / 315 / 651 | 43.0 / 308 / 635 | 51.3 / 295 / 706 | 1.06 / 1.02 / 1.03 | 0.89 / 1.07 / 0.92 |
+| Case (k = 1 / k = 16 / radius) | gputree | Numba port | cudaKDTree |
+| --- | ---: | ---: | ---: |
+| 1M 3D 16K | 0.079 / 0.459 / 0.822 | 0.092 / 0.426 / 0.790 | 0.097 / 0.570 / 0.738 |
+| 1M 3D 262K | 0.764 / 6.68 / 8.97 | 0.772 / 6.03 / 8.71 | 0.986 / 7.51 / 8.65 |
+| 1M 3D self (k = 16 / radius) | 22.6 / 35.2 | 23.1 / 34.5 | 27.3 / 34.4 |
+| 1M 6D 16K | 1.04 / 4.82 / 12.3 | 1.06 / 5.00 / 12.4 | 1.39 / 6.35 / 14.3 |
+| 1M 6D 262K | 11.3 / 72.7 / 151 | 11.2 / 73.3 / 147 | 15.7 / 96.3 / 194 |
+| 1M 6D self (k = 16 / radius) | 276 / 578 | 278 / 576 | 360 / 752 |
+| 10M 3D 16K | 0.136 / 0.708 / 1.73 | 0.148 / 0.717 / 1.78 | 0.165 / 0.928 / 2.07 |
+| 10M 3D 262K | 2.46 / 16.2 / 29.7 | 2.46 / 16.2 / 29.5 | 3.11 / 18.1 / 35.7 |
+| 10M 3D self (k = 16 / radius) | 594 / 1,131 | 592 / 1,118 | 658 / 1,351 |
+| 10M 6D 16K | 2.73 / 17.0 / 38.1 | 2.74 / 17.3 / 36.0 | 3.70 / 17.6 / 43.4 |
+| 10M 6D 262K | 43.0 / 306 / 665 | 43.0 / 308 / 635 | 51.2 / 295 / 706 |
+| 10M 6D self (k = 16 / radius) | 10,787 / 24,289 | 10,786 / 22,882 | 10,429 / 26,390 |
 
-Registers per thread: closest 40, k = 16 37, k > 64 44-48, count 40, fill
-36-37 (3D and 6D).
+gputree is level with the port (0.96-1.06x) except k = 16 batches on 1M
+points in 3D (1.08-1.11x), where k as a run-time value and the readout loop
+(counts, -1 padding, the strict bound) show; both are needed by the API.
+Radius times include gputree's public call. Against cudaKDTree gputree is
+0.72-0.97x in most cases and 1.02-1.11x in a few: 1M 3D radius and 10M 6D
+k = 16.
 
-Against numba-kdtree 0.6.0 on 24 CPU threads, host to host: builds 10-16x
-faster, queries 1.8-10x faster (radius gains are smallest because building
-the host lists of rows dominates). Radius rows are identical; k-NN index rows
-are identical except near-ties in 3 and 5 of 262,144 rows, and distances
-differ by at most 3e-8.
+Registers per thread: closest 30 (3D) / 39 (6D), k = 16 36 / 38, k = 100 40 /
+41, count 38 / 40, fill 26 / 32.
 
-Open at k = 16 against the port (up to 1.27x in 3D): the heap keeps two
-arrays and two compares instead of one packed uint64, reads `ids` for every
-accepted candidate (ties by original index), grows instead of starting full,
-and is sorted when the walk ends.
+Against numba-kdtree 0.6.0 on 24 CPU threads (measured at `30af981`, host to
+host): builds 10-16x faster, queries 1.8-10x faster; radius rows identical,
+k-NN rows identical except near-ties.
