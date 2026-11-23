@@ -282,3 +282,36 @@ Faster k-NN:
 Cross-cutting, already planned: query sorting, and a single-pass radius
 search (the warp could reserve output space once per leaf with one atomic
 instead of walking twice).
+
+
+## Walk selection (2026-11-23)
+
+Stack, CCT and warp walks on 1K to 10M points (new runs at 1K, 10K, 100K,
+2M, 4M and 8M; 1M and 10M from the tables above), 3D and 6D, `k` = 1, 4, 8,
+16, 32 and radius searches with about 32 matches. CCT was the fastest once
+in 102 cases (by 1%), so the choice is stack or warp. Warp time / stack
+time, 262,144 queries (16,384 queries give the same picture):
+
+| N | 3D k=1 | 3D k=4 | 3D k=8 | 3D k=16 | 3D k=32 | 3D radius | 6D k=1 | 6D k=4 | 6D k=8 | 6D k=16 | 6D k=32 | 6D radius |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1K | 4.56 | 2.39 | - | 0.90 | 0.57 | 1.49 | 1.53 | 0.99 | - | 0.88 | 0.72 | 0.87 |
+| 10K | 4.40 | 2.14 | - | 0.89 | 0.59 | 1.47 | 1.85 | 1.11 | - | 0.73 | 0.58 | 0.85 |
+| 100K | 4.16 | 1.94 | - | 0.87 | 0.57 | 1.13 | 1.80 | 1.11 | - | 0.67 | 0.53 | 0.74 |
+| 1M | 3.33 | - | - | 0.87 | - | 1.03 | 1.87 | - | - | 0.69 | - | 0.84 |
+| 2M | 2.55 | 1.33 | 1.01 | 0.77 | 0.47 | 0.78 | 1.26 | 0.62 | 0.48 | 0.39 | 0.30 | 0.49 |
+| 4M | 1.93 | 0.99 | 0.77 | 0.55 | 0.33 | 0.55 | 0.94 | 0.47 | 0.37 | 0.29 | 0.22 | 0.36 |
+| 8M | 1.34 | 0.70 | 0.53 | 0.38 | 0.25 | 0.38 | 0.71 | 0.37 | 0.30 | 0.23 | 0.17 | 0.28 |
+| 10M | 1.21 | - | - | 0.39 | - | 0.38 | 0.58 | - | - | 0.21 | - | 0.23 |
+
+The warp walk wins when a query has much work: more neighbors, more
+dimensions, and trees whose points outgrow the 24 MB L2 (3D float32 at 2M
+points). The rule of `walk="auto"` (`_stack_search.select_walk`):
+
+1. `k = 1`: stack.
+2. Heavy trees (`dimensions >= 5` or `n >= 2**21`): warp (stack for
+   `k > 32`, which the warp walk does not serve).
+3. Light trees: warp for `16 <= k <= 32`, stack otherwise, radius included.
+
+`walk="warp"` with `k > 32` raises `ValueError`. Measured losses of the
+rule: 6D `k = 4` with large batches on 10K-100K points (11%), and `k = 1` on
+6D trees of 4M points or more (the warp walk is up to 1.7x faster there).

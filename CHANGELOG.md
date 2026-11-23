@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- `walk` on `gputree.KDTree(data, walk="auto")`, also in `@njit` code, and
+  on `gputree.sklearn.KDTree(X, metric="minkowski", walk="auto")`, with a
+  `walk` attribute: `"stack"` (one thread per query), `"warp"` (one warp
+  per query, `k <= 32`; a larger `k` raises `ValueError`), `"cct"`, or
+  `"auto"`, which picks the stack or the warp walk for each call from the
+  tree's size and dimension and from `k`. Pickles restore `"auto"`.
+
+### Performance
+
+The public calls used the stack walk in 0.5. With `"auto"`, heavy work
+moves to the warp walk: on an RTX 4060, k-NN with `k = 16` and radius
+searches are 1.1-4.7x faster on trees in 6D and on 3D trees of 2M points or
+more (for example 307 to 66 ms for 262,144 queries with `k = 16` on 10M
+points in 6D). The measured cases where the rule picks the slower walk lose
+at most 11% (6D, `k = 4`, 262,144 queries on 10K-100K points), except `k = 1`
+on 6D trees of 4M points or more, which keeps the stack walk although the
+warp walk is up to 1.7x faster.
+
 ## 0.5.0
 
 Two more tree walks, literal ports of cudaKDTree's, next to its stack walk:

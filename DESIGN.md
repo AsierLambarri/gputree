@@ -202,6 +202,18 @@ points at a time. The k-NN list (`k <= 32`) is sorted across the lanes (lane
 a shift; radius matches are counted and written with ballots and prefix bit
 counts.
 
+The public calls choose the walk per call with
+`_stack_search.select_walk` from the tree's `walk` (`KDTree(data, walk=...)`,
+`"auto"` by default). The boundaries of `"auto"` were measured on an RTX 4060
+for 1K to 10M points, 3D and 6D, `k` from 1 to 32 and radius searches
+(`TRAVERSAL_PLAN.md`): the warp walk wins when a query has much work (many
+neighbors, many dimensions, or a tree whose points outgrow the 24 MB L2, from
+about 2M points in 3D), and the stack walk when it has little. So `k = 1`
+takes the stack walk; heavy trees (`dimensions >= 5` or `n >= 2**21`) the warp
+walk; light trees the warp walk for `16 <= k <= 32` and the stack walk
+otherwise, radius searches included. The warp walk never takes `k > 32`,
+and forcing it with a larger `k` raises `ValueError`.
+
 Only the Euclidean norm is supported: code for other norms (`pow`) cost every
 kernel 8 to 17 registers. Kernels are compiled for each dimension and
 coordinate type, and use 26 to 41 registers per thread. The warp searches,
