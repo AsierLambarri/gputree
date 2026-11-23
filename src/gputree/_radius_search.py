@@ -2,7 +2,8 @@
 
 :class:`RadiusSearchMixin` is mixed into :class:`gputree._engine.Engine` and
 relies on its ``n``, ``m``, ``dtype``, ``walk``, ``use_stream``, ``retain``,
-``box_tree`` and ``original_points`` members. Every result is counted, then listed, on the GPU.
+``box_tree`` and ``original_points`` members. Every result is counted, then
+listed, on the GPU.
 """
 
 import numpy as np
