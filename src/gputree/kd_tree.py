@@ -3,9 +3,7 @@
 from math import inf
 
 from ._adapter import TreeAdapter
-from ._device import as_host
 from ._engine import Engine
-from ._results import counts_to_list
 from ._validation import (
     as_queries,
     as_radii,
@@ -147,6 +145,7 @@ class KDTree(TreeAdapter):
         return_sorted=False,
         return_length=False,
         walk="auto",
+        return_distance=False,
     ):
         """Find every point within distance ``r`` of each query point.
 
@@ -170,23 +169,38 @@ class KDTree(TreeAdapter):
             How the search walks the tree: one thread per query (``"stack"``)
             or one warp per query (``"warp"``). ``"auto"`` picks one from the
             tree's size and dimension (see the README).
+        return_distance : bool, default=False
+            Also return the distance of every match.
 
         Returns
         -------
-        numba.typed.List of ndarray of int32
-            The original indices within the radius of every query, or a
-            one-element array with their number if ``return_length``. The
-            arrays are views of one array per call: writing to one changes
-            only that one, and keeping any of them keeps the whole result.
+        indices : gputree.Rows of int32
+            An ``(n,)`` sequence with one 1-D array per query: the original
+            indices within the radius. ``indices[i]`` is a view of one flat
+            array (``indices.values``) cut at ``indices.offsets``.
+        distances : gputree.Rows of float32
+            The distances of the matches, in the same order. Returned after
+            ``indices`` when ``return_distance``.
+        counts : ndarray of int32, shape (n,)
+            The number of matches of every query; returned alone when
+            ``return_length``.
         """
+        if return_length and return_distance:
+            raise ValueError("return_length and return_distance cannot both be true")
         p = check_p(p)
         check_eps(eps)
         queries, batch_shape = as_queries(X, self._engine.m, flatten=True)
         radii = as_radii(r, batch_shape, p, device=is_device_array(queries))
         if return_length:
-            counts = as_host(self._engine.radius_counts(queries, radii, walk=walk))
-            return counts_to_list(counts)
-        return self._engine.radius_rows(queries, radii, sort=return_sorted, walk=walk)
+            counts = self._engine.radius_counts(queries, radii, walk=walk)
+            return self._host_result(counts)[0]
+        return self._engine.radius_rows(
+            queries,
+            radii,
+            sort=return_sorted,
+            walk=walk,
+            distances=bool(return_distance),
+        )
 
     def query_radius_parallel(
         self,
@@ -197,9 +211,12 @@ class KDTree(TreeAdapter):
         return_sorted=False,
         return_length=False,
         walk="auto",
+        return_distance=False,
     ):
         """Same as :meth:`query_radius`; every query runs in parallel."""
-        return self.query_radius(X, r, p, eps, return_sorted, return_length, walk)
+        return self.query_radius(
+            X, r, p, eps, return_sorted, return_length, walk, return_distance
+        )
 
 
 KDTreeType = KDTree

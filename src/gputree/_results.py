@@ -1,13 +1,11 @@
-"""Radius results: CSR rows sorted by index, match distances and typed lists.
+"""Radius results: CSR rows sorted by index and the distances of matches.
 
 Rows are sorted and distances computed on the GPU by small Numba kernels.
-Host results are wrapped in Numba typed lists, as numba-kdtree returns them.
 """
 
 import math
 
-from numba import cuda, float32, int32, njit, types
-from numba.typed import List
+from numba import cuda, float32, int32
 
 from ._arithmetic import coordinate_squared_distance
 from ._device import as_numba, launch_kernel
@@ -130,29 +128,3 @@ def match_distances(points, queries, offsets, indices, distances, stream):
             stream,
             *as_numba(points, queries, offsets, indices, distances),
         )
-
-
-@njit(cache=True)
-def rows_to_list(flat, offsets):
-    """Split CSR rows into a Numba typed list of int32 views of ``flat``.
-
-    Rows do not overlap, so writing to one never changes another. Every row
-    keeps ``flat`` alive, which must not be reused while any row lives.
-    """
-    n_rows = len(offsets) - 1
-    rows = List.empty_list(types.int32[::1], allocated=n_rows)
-    for query in range(n_rows):
-        rows.append(flat[offsets[query] : offsets[query + 1]])
-    return rows
-
-
-@njit(cache=True)
-def counts_to_list(counts):
-    """Wrap every count in a one-element int32 view of ``counts``, as numba-kdtree.
-
-    ``counts`` is kept alive by the rows and must not be reused.
-    """
-    rows = List.empty_list(types.int32[::1], allocated=len(counts))
-    for query in range(len(counts)):
-        rows.append(counts[query : query + 1])
-    return rows

@@ -1,6 +1,6 @@
 """Behavior shared by the public tree classes."""
 
-from ._device import as_host
+from ._device import download, is_device_array
 from ._engine import Engine
 
 
@@ -31,5 +31,10 @@ class TreeAdapter:
         return f"{name}(n={engine.n}, m={engine.m}, dtype={engine.dtype})"
 
     def _host_result(self, *arrays):
-        """Copy device results to the host; NumPy results pass through."""
-        return tuple(as_host(array) for array in arrays)
+        """Copy device results to the host; NumPy results pass through.
+
+        Device results are downloaded into pinned memory when the pool allows.
+        """
+        return tuple(
+            download(array) if is_device_array(array) else array for array in arrays
+        )

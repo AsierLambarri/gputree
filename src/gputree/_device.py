@@ -424,6 +424,15 @@ class PinnedPool:
 _pinned_pool = PinnedPool()
 
 
+def host_empty(shape, dtype):
+    """Return a new host array for downloads, pinned if possible, and its copy list.
+
+    See :meth:`PinnedPool.empty`: append an event recorded after every copy
+    into the array to the list.
+    """
+    return _pinned_pool.empty(shape, dtype)
+
+
 def download(array, stream=None):
     """Copy a C-contiguous device array into a new host array, pinned if possible.
 

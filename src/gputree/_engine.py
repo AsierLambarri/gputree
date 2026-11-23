@@ -26,11 +26,13 @@ from ._device import (
     empty,
     empty_like,
     ensure_device,
+    host_empty,
     record,
     scatter_rows,
     to_device,
     to_host,
 )
+from ._pipeline import Pipeline
 from ._radius_search import RadiusSearchMixin
 from ._streams import StreamOrderingMixin
 from ._validation import FLOAT, INDEX, as_points, check_disjoint, check_output
@@ -162,8 +164,9 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         Parameters
         ----------
         queries : numpy.ndarray or numba device array, shape (q, m)
-            Validated float32 queries. NumPy input returns NumPy
-            output; device input returns Numba device arrays.
+            Validated float32 queries. NumPy input returns NumPy output and
+            runs as a pipeline (:mod:`gputree._pipeline`); device input
+            returns Numba device arrays.
         k : int
             Number of neighbors.
         bound : float
@@ -174,7 +177,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
             How the search walks the tree
             (:func:`gputree._stack_search.select_walk`).
         stream : optional
-            Stream for device work; the legacy default stream by default.
+            Stream for device queries; the legacy default stream by default.
         out : tuple of three CUDA arrays, optional
             Caller-owned ``(distances, indices, counts)`` for device queries.
 
@@ -185,6 +188,9 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
             Missing neighbors have distance ``inf`` and index ``-1``.
         counts : array of int32, shape (q,)
         """
+        walk = _stack_search.select_walk(walk, self.n, self.m, k)
+        if isinstance(queries, np.ndarray) and stream is None and out is None:
+            return self._nearest_host(queries, k, bound, sort, walk)
         stream = self.use_stream(stream)
         device_queries = ensure_device(queries, stream)
         distances, indices, counts = self._nearest_outputs(
@@ -200,7 +206,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
             counts,
             stream,
             sort=sort,
-            walk=_stack_search.select_walk(walk, self.n, self.m, k),
+            walk=walk,
         )
         self.retain(
             stream, queries, device_queries, distances, indices, counts, scratch
@@ -210,6 +216,46 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
                 to_host(array, stream) for array in (distances, indices, counts)
             )
         return distances, indices, counts
+
+    def _nearest_host(self, queries, k, bound, sort, walk):
+        """Find the ``k`` nearest neighbors of host queries as a pipeline.
+
+        Every chunk uploads its queries and runs its search before any chunk
+        downloads, so downloads overlap the searches of later chunks. The
+        results land in host arrays from the pinned pool.
+        """
+        n_queries = len(queries)
+        shapes = ((n_queries, k), (n_queries, k), (n_queries,))
+        dtypes = (FLOAT, INDEX, INDEX)
+        outputs = [
+            host_empty(shape, dtype)
+            for shape, dtype in zip(shapes, dtypes, strict=True)
+        ]
+        staged = []
+        with Pipeline(self, n_queries) as pipeline:
+            for chunk in pipeline.chunks:
+                device_queries = to_device(chunk.rows(queries), chunk.stream)
+                results = tuple(
+                    empty((len(chunk), *shape[1:]), dtype, stream=chunk.stream)
+                    for shape, dtype in zip(shapes, dtypes, strict=True)
+                )
+                scratch = _stack_search.nearest(
+                    self.box_tree(),
+                    device_queries,
+                    k,
+                    bound,
+                    *results,
+                    chunk.stream,
+                    sort=sort,
+                    walk=walk,
+                )
+                chunk.hold(device_queries, *results, scratch)
+                staged.append((chunk, results))
+            for chunk, results in staged:
+                for (host, copies), device in zip(outputs, results, strict=True):
+                    to_host(device, chunk.stream, out=chunk.rows(host), sync=False)
+                    copies.append(record(chunk.stream))
+        return tuple(host for host, _ in outputs)
 
     def _nearest_outputs(self, n_queries, k, out, queries, stream):
         """Allocate or validate the ``(distances, indices, counts)`` k-NN outputs."""

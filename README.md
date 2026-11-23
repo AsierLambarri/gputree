@@ -67,7 +67,11 @@ to 16 times faster and queries 1.8 to 10 times faster.
 
 Trees are built on the GPU without a global sort, and every search runs on
 the GPU. With host input and output a call also pays the copies to and from
-the GPU, about 0.15 ms even for a single query.
+the GPU, about 0.15 ms even for a single query. Large host batches are split
+into up to 8 chunks on their own streams, so the copies of one chunk overlap
+the search of another: with 1,048,576 queries on 1,048,576 points in 3D,
+`query(k=16)` takes 22 ms from NumPy to NumPy against 21 ms of GPU search,
+and `query_radius` 34 ms against 32 ms.
 
 The first call in a fresh environment compiles CUDA kernels, which takes a
 few seconds. Every kernel, including those of the GPU build and of sorted
@@ -149,12 +153,21 @@ tree, rows = neighbors(points, 0.01)
 - `query(X, k=1, p=2.0, eps=0.0, distance_upper_bound=inf, return_sorted=True)`
   returns `(distances, indices, counts)` with shapes `(q, k)`, `(q, k)` and
   `(q,)`. Missing neighbors are `inf` and `-1`.
-- `query_radius(X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False)`
-  returns a Numba typed list of int32 arrays. `return_length` gives
-  one-element arrays with the counts. Without `return_sorted=True`, the order
-  within a row is unspecified. The rows are views of one array per call:
-  writing to a row changes only that row, and any row you keep keeps the
-  whole call's result in memory (copy it to keep it alone).
+- `query_radius(X, r, p=2.0, eps=0.0, return_sorted=False,
+  return_length=False, walk="auto", return_distance=False)` returns the
+  matches of every query as `gputree.Rows`: an `(n,)` sequence of 1-D int32
+  arrays, the same rows as numba-kdtree's list. With `return_distance=True`
+  it returns `(indices, distances)`, the float32 distances row by row in the
+  same order; with `return_length=True`, an `(n,)` int32 array of counts.
+  Without `return_sorted=True`, the order within a row is unspecified.
+
+  `Rows` holds one flat array (`rows.values`) cut at `rows.offsets`, so no
+  per-query object is built: `rows[i]` returns a NumPy view when you read
+  it, and `rows.counts` the row lengths. Writing to a row changes only that
+  row, and any row you keep keeps the whole result in memory (copy it to
+  keep it alone). `Rows` also works in `@njit` code, where `rows[i]` and
+  `len(rows)` cost a slice and a subtraction; there `return_length` and
+  `return_distance` must be constants.
 - `query_parallel` and `query_radius_parallel` are aliases, since every query
   already runs in parallel.
 - Attributes: `data`, `idx`, `size`.

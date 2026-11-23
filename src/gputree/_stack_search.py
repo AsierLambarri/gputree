@@ -489,6 +489,32 @@ def _fill_process(values, rows, keys, output, ids, row, squared):
 
 
 @cuda.jit(device=True, inline=True)
+def _fill_distance_process(values, rows, keys, output, ids, row, squared):
+    """List the points within the radius and their distances.
+
+    ``output`` is the pair ``(indices, distances)``.
+    """
+    if squared <= values[0]:
+        indices, distances = output
+        indices[keys[0]] = ids[row]
+        distances[keys[0]] = math.sqrt(squared)
+        keys[0] += 1
+    return values[1]
+
+
+@cuda.jit(device=True, inline=True)
+def _indices_only(indices, distances):
+    """Return the fill output of a search without distances."""
+    return indices
+
+
+@cuda.jit(device=True, inline=True)
+def _indices_and_distances(indices, distances):
+    """Return the fill output of a search with distances."""
+    return indices, distances
+
+
+@cuda.jit(device=True, inline=True)
 def _sift_down(keys, size, key):
     """Put ``key`` at the root of a max-heap of ``size`` keys and sift it down."""
     slot = 0
@@ -713,10 +739,15 @@ def _count_kernel(dimensions, dtype, walk):
 
 
 @cache
-def _fill_kernel(dimensions, dtype, walk):
-    """Return the radius-list kernel for one dimension, dtype and walk."""
+def _fill_kernel(dimensions, dtype, walk, with_distances=False):
+    """Return the radius-list kernel for one dimension, dtype and walk.
+
+    With ``with_distances``, it also writes the distance of every match.
+    """
     element = from_dtype(dtype)
-    traverse = WALKS[walk](dimensions, element, _fill_process)
+    process = _fill_distance_process if with_distances else _fill_process
+    traverse = WALKS[walk](dimensions, element, process)
+    pack = _indices_and_distances if with_distances else _indices_only
 
     @cuda.jit(cache=True)
     def search(
@@ -733,6 +764,7 @@ def _fill_kernel(dimensions, dtype, walk):
         radii,
         offsets,
         output,
+        distances,
     ):
         """List the points within the radius of every query; nothing on overflow."""
         query = cuda.grid(1)
@@ -762,7 +794,7 @@ def _fill_kernel(dimensions, dtype, walk):
             values,
             rows,
             keys,
-            output,
+            pack(output, distances),
         )
 
     return search
@@ -971,6 +1003,42 @@ def _fill_leaf(
     return slot, cull
 
 
+@cuda.jit(device=True, inline=True)
+def _fill_leaf_distances(
+    points,
+    ids,
+    point,
+    dimensions,
+    lane,
+    start,
+    stop,
+    slot,
+    squared_radius,
+    cull,
+    output,
+):
+    """As :func:`_fill_leaf`, also writing distances; ``output`` is the pair
+    ``(indices, distances)``."""
+    indices, distances = output
+    below = (uint32(1) << uint32(lane)) - uint32(1)
+    for base in range(start, stop, WARP):
+        row = base + lane
+        hit = False
+        squared = float32(0)
+        if row < stop:
+            squared = float32(
+                coordinate_squared_distance(points, row, point, dimensions)
+            )
+            hit = squared <= squared_radius
+        hits = _ballot(hit)
+        if hit:
+            target = slot + cuda.popc(hits & below)
+            indices[target] = ids[row]
+            distances[target] = math.sqrt(squared)
+        slot += cuda.popc(hits)
+    return slot, cull
+
+
 @cache
 def _warp_nearest_kernel(dimensions, dtype):
     """Return the warp k-NN kernel (``k <= 32``) for one dimension and dtype."""
@@ -1087,10 +1155,15 @@ def _warp_count_kernel(dimensions, dtype):
 
 
 @cache
-def _warp_fill_kernel(dimensions, dtype):
-    """Return the warp radius-list kernel for one dimension and dtype."""
+def _warp_fill_kernel(dimensions, dtype, with_distances=False):
+    """Return the warp radius-list kernel for one dimension and dtype.
+
+    With ``with_distances``, it also writes the distance of every match.
+    """
     element = from_dtype(dtype)
-    walk = _make_warp_walk(dimensions, element, _fill_leaf)
+    visit = _fill_leaf_distances if with_distances else _fill_leaf
+    walk = _make_warp_walk(dimensions, element, visit)
+    pack = _indices_and_distances if with_distances else _indices_only
 
     @cuda.jit(cache=True)
     def search(
@@ -1106,6 +1179,7 @@ def _warp_fill_kernel(dimensions, dtype):
         radii,
         offsets,
         output,
+        distances,
     ):
         """List the points within the radius of every query; nothing on overflow."""
         thread = cuda.grid(1)
@@ -1131,7 +1205,7 @@ def _warp_fill_kernel(dimensions, dtype):
             libdevice.nextafterf(squared_radius, float32(math.inf)),
             offsets[query],
             squared_radius,
-            output,
+            pack(output, distances),
         )
 
     return search
@@ -1179,6 +1253,35 @@ def select_walk(walk, n_points, dimensions, k=None):
 
 
 # Host entry points -----------------------------------------------------------------
+
+
+_unused_scratch = {}
+
+
+def _no_distances():
+    """Return the distances argument of fill kernels that write none (never used)."""
+    device = cuda.get_current_device().id
+    unused = _unused_distances.get(device)
+    if unused is None:
+        unused = _unused_distances[device] = cuda.device_array(1, np.float32)
+    return unused
+
+
+_unused_distances = {}
+
+
+def _no_scratch():
+    """Return the scratch argument of k-NN kernels whose heaps fit in registers.
+
+    Those kernels never touch it (the heap size is a compile-time constant),
+    so one small array per device serves every call and stream; allocating
+    one per call would cost more than a small search.
+    """
+    device = cuda.get_current_device().id
+    scratch = _unused_scratch.get(device)
+    if scratch is None:
+        scratch = _unused_scratch[device] = cuda.device_array((1, 1), np.int64)
+    return scratch
 
 
 def _warp_tree_arguments(index):
@@ -1268,9 +1371,9 @@ def nearest(
         kernel = _k_nearest_kernel(dimensions, dtype, slots, sort, walk)
         # Heaps of more than 64 keys do not fit in registers: they get int64
         # rows in global memory, which the int32 indices cannot hold.
-        shape = (len(queries), k) if slots == 0 else (1, 1)
-        scratch = empty(shape, np.int64, stream=stream)
-        options = (int(k), float(bound), scratch)
+        if slots == 0:
+            scratch = empty((len(queries), k), np.int64, stream=stream)
+        options = (int(k), float(bound), _no_scratch() if scratch is None else scratch)
     launch_kernel(
         kernel,
         _blocks(len(queries)),
@@ -1310,31 +1413,36 @@ def count(index, queries, radii, counts, stream, walk="stack"):
     )
 
 
-def fill(index, queries, radii, offsets, output, stream, walk="stack"):
+def fill(index, queries, radii, offsets, output, stream, walk="stack", distances=None):
     """Write the matches of every query ``i`` to ``output[offsets[i]:offsets[i + 1]]``.
 
-    Nothing is written when ``offsets[-1]`` exceeds the size of ``output``.
-    ``walk`` names one of :data:`WALKS`, or is ``"warp"``.
+    With ``distances``, a float32 array like ``output``, also writes the
+    distance of every match there. Nothing is written when ``offsets[-1]``
+    exceeds the size of ``output``. ``walk`` names one of :data:`WALKS`, or is
+    ``"warp"``.
     """
     if not len(queries):
         return
+    with_distances = distances is not None
+    if not with_distances:
+        distances = _no_distances()
     if walk == "warp":
         launch_kernel(
-            _warp_fill_kernel(queries.shape[1], queries.dtype),
+            _warp_fill_kernel(queries.shape[1], queries.dtype, with_distances),
             _warp_blocks(len(queries)),
             THREADS,
             stream,
             *as_numba(queries),
             *_warp_tree_arguments(index),
-            *as_numba(radii, offsets, output),
+            *as_numba(radii, offsets, output, distances),
         )
         return
     launch_kernel(
-        _fill_kernel(queries.shape[1], queries.dtype, walk),
+        _fill_kernel(queries.shape[1], queries.dtype, walk, with_distances),
         _blocks(len(queries)),
         THREADS,
         stream,
         *as_numba(queries),
         *_tree_arguments(index),
-        *as_numba(radii, offsets, output),
+        *as_numba(radii, offsets, output, distances),
     )

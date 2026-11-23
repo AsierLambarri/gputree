@@ -19,19 +19,46 @@
   Python, `@njit`, scikit-learn and `gputree.cuda`. Device output buffers
   passed with `out=`, `offsets=` or `indices=` must be int32 where they were
   int64. Pickled float64 trees are converted on load.
-- The arrays of the typed lists returned by `query_radius` (rows and
-  `return_length`) are views of one array per call instead of copies.
-  Writing to a row changes only that row; a row you keep keeps the call's
-  whole result alive.
+- `KDTree.query_radius` returns NumPy instead of Numba typed lists: the
+  matches as `gputree.Rows`, an `(n,)` sequence of 1-D int32 arrays that are
+  views of one flat array (`rows.values`, cut at `rows.offsets`), created only
+  when read; `return_length=True` gives an `(n,)` int32 array of counts. The
+  new `return_distance=True` also returns the float32 distances as `Rows` in
+  the same order. `Rows` can be passed to, used in and returned from `@njit`
+  code, where the two flags must be constants.
 
 ### Performance
 
-At 1M points and 1M queries (3D, RTX 4060, host in and out):
-`query(k=16)` takes 41 ms instead of 50, as its results shrink from 200 to
-136 MB. `query_radius` builds its typed list from views of a pinned host
-buffer that a pool reuses once the previous result is freed, instead of
-copying every row: 91 ms instead of 198 with about 33 matches per query, and
-62 ms instead of 132 with `return_length=True`.
+Host calls (NumPy in and out) with 1M queries on 1M points (3D, RTX 4060),
+before and after the changes below:
+
+| Call | Before | Now | GPU search |
+| --- | ---: | ---: | ---: |
+| `query(k=1)` | 6.7 ms | 3.7 ms | 2.9 ms |
+| `query(k=16)` | 50 ms | 22 ms | 21 ms |
+| `query_radius`, about 33 matches per query | 198 ms | 34 ms | 32 ms |
+| `query_radius(return_distance=True)` | | 38 ms | |
+| `query_radius(return_length=True)` | 132 ms | 13 ms | 12 ms |
+
+- Results are float32 and int32, so `k = 16` sends 136 MB instead of 200.
+- Radius results are flat NumPy arrays (`Rows`) instead of one typed-list
+  entry per query, which cost about 35 ns to build and 7 ns to free per
+  query. Large results land in pinned host buffers that a pool reuses once
+  the previous result is freed.
+- Batches of host queries run as a pipeline: up to 8 chunks of at least
+  65,536 queries, each on its own non-blocking stream, so uploads, searches
+  and downloads of different chunks overlap. Radius searches count every
+  chunk, fill each one as soon as its count is read and download every chunk
+  into its slice of one host array.
+- Unsorted radius searches with `return_distance=True` write each distance
+  in the same kernel as its index.
+
+### Fixed
+
+- Temporaries of the CSR prefix sum (and of non-contiguous device radii)
+  could return to the memory pool while their kernels were still queued on
+  a non-blocking stream, which could corrupt radius offsets. They now stay
+  alive until those kernels finish.
 
 The public calls used the stack walk in 0.5. With `"auto"`, heavy work
 moves to the warp walk: on an RTX 4060, k-NN with `k = 16` and radius

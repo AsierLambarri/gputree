@@ -34,8 +34,8 @@ class RadiusRows(unittest.TestCase):
 
     def test_results_use_the_pinned_pool(self):
         rows = self._rows(self.queries[0])
-        total = sum(len(row) for row in rows)
-        self.assertGreaterEqual(4 * total, PINNED_MINIMUM)
+        self.assertGreaterEqual(rows.values.nbytes, PINNED_MINIMUM)
+        self.assertIsNotNone(rows.values.base)
 
     def test_writing_a_row_changes_only_that_row(self):
         rows = self._rows(self.queries[0])
@@ -82,16 +82,13 @@ class RadiusRows(unittest.TestCase):
             gc.collect()
         self.assertLessEqual(pool.pinned_bytes, pinned)
 
-    def test_lengths_are_independent_views(self):
+    def test_lengths_are_an_array(self):
         lengths = self.tree.query_radius(
             self.queries[0], self.radius, return_length=True
         )
         rows = _csr_rows(self.tree, self.queries[0], self.radius)
-        expected = [len(row) for row in rows]
-        self.assertEqual([int(item[0]) for item in lengths], expected)
-        self.assertTrue(all(len(item) == 1 for item in lengths))
-        lengths[0][0] = -1
-        self.assertEqual(int(lengths[1][0]), expected[1])
+        self.assertEqual(lengths.dtype, np.int32)
+        np.testing.assert_array_equal(lengths, [len(row) for row in rows])
 
 
 @require_gpu

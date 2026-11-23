@@ -27,6 +27,7 @@ from numba.extending import (
     unbox,
 )
 
+from ._rows import rows_type
 from .kd_tree import KDTree
 
 
@@ -169,30 +170,100 @@ def _query(
     return implementation
 
 
+def _constant_flag(value, name):
+    """Return the compile-time value of a boolean flag argument.
+
+    The result type of ``query_radius`` depends on its flags, so in ``@njit``
+    code they must be constants (or left out).
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, types.Omitted):
+        return bool(value.value)
+    if isinstance(value, types.BooleanLiteral | types.IntegerLiteral):
+        return bool(value.literal_value)
+    raise TypingError(f"{name} must be a constant True or False in @njit code")
+
+
 @overload_method(KDTreeNumbaType, "query_radius")
 @overload_method(KDTreeNumbaType, "query_radius_parallel")
 def _query_radius(
-    tree, X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False, walk="auto"
+    tree,
+    X,
+    r,
+    p=2.0,
+    eps=0.0,
+    return_sorted=False,
+    return_length=False,
+    walk="auto",
+    return_distance=False,
 ):
     """Compile ``tree.query_radius`` for ``@njit`` callers as an object-mode call."""
     _require_coordinates(X, "queries")
     _require_radii(r)
-    rows_type = types.ListType(types.Array(types.int32, 1, "C"))
+    length = _constant_flag(return_length, "return_length")
+    distance = _constant_flag(return_distance, "return_distance")
+    if length and distance:
+        raise TypingError("return_length and return_distance cannot both be true")
+    index_rows = rows_type(types.int32)
+    distance_rows = rows_type(types.float32)
+    count_type = types.Array(types.int32, 1, "C")
 
-    def implementation(
-        tree,
-        X,
-        r,
-        p=2.0,
-        eps=0.0,
-        return_sorted=False,
-        return_length=False,
-        walk="auto",
-    ):
-        """Search with the Python tree in object mode."""
-        with objmode(rows=rows_type):
-            rows = tree.query_radius(X, r, p, eps, return_sorted, return_length, walk)
-        return rows  # noqa: RET504  (objmode needs a named result)
+    if length:
+
+        def implementation(
+            tree,
+            X,
+            r,
+            p=2.0,
+            eps=0.0,
+            return_sorted=False,
+            return_length=False,
+            walk="auto",
+            return_distance=False,
+        ):
+            """Count with the Python tree in object mode."""
+            with objmode(counts=count_type):
+                counts = tree.query_radius(X, r, p, eps, return_sorted, True, walk)
+            return counts  # noqa: RET504  (objmode needs a named result)
+
+    elif distance:
+
+        def implementation(
+            tree,
+            X,
+            r,
+            p=2.0,
+            eps=0.0,
+            return_sorted=False,
+            return_length=False,
+            walk="auto",
+            return_distance=False,
+        ):
+            """List matches and distances with the Python tree in object mode."""
+            with objmode(indices=index_rows, distances=distance_rows):
+                indices, distances = tree.query_radius(
+                    X, r, p, eps, return_sorted, False, walk, True
+                )
+            return indices, distances
+
+    else:
+
+        def implementation(
+            tree,
+            X,
+            r,
+            p=2.0,
+            eps=0.0,
+            return_sorted=False,
+            return_length=False,
+            walk="auto",
+            return_distance=False,
+        ):
+            """List matches with the Python tree in object mode."""
+            with objmode(indices=index_rows):
+                indices = tree.query_radius(X, r, p, eps, return_sorted, False, walk)
+            return indices  # noqa: RET504  (objmode needs a named result)
 
     return implementation
 

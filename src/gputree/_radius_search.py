@@ -1,10 +1,12 @@
-"""Radius searches of the engine: counts, lists and CSR results.
+"""Radius searches of the engine: counts, rows and CSR results.
 
 :class:`RadiusSearchMixin` is mixed into :class:`gputree._engine.Engine` and
 relies on its ``n``, ``m``, ``dtype``, ``use_stream``, ``retain``, ``box_tree``
 and ``original_points`` members. Every result is counted, then listed, on the
 GPU, with the walk that ``walk`` selects
-(:func:`gputree._stack_search.select_walk`).
+(:func:`gputree._stack_search.select_walk`). Host queries run as a pipeline
+(:mod:`gputree._pipeline`); host results are :class:`~gputree._rows.Rows`,
+flat arrays with row offsets, so no per-query object is built.
 """
 
 import numpy as np
@@ -16,15 +18,20 @@ from ._device import (
     empty,
     ensure_device,
     exclusive_offsets,
+    host_empty,
     last_item,
+    record,
+    to_device,
     to_host,
 )
-from ._results import match_distances, rows_to_list, sort_rows
-from ._validation import INDEX, INDEX_MAX, check_disjoint, check_output
+from ._pipeline import Pipeline
+from ._results import match_distances, sort_rows
+from ._rows import Rows
+from ._validation import FLOAT, INDEX, INDEX_MAX, check_disjoint, check_output
 
 
 class RadiusSearchMixin:
-    """Radius counts, lists and CSR results for a tree engine."""
+    """Radius counts, rows and CSR results for a tree engine."""
 
     def radius_counts(self, queries, radii, *, walk="auto", stream=None):
         """Count the points within ``radii[i]`` of every query ``i``.
@@ -32,6 +39,8 @@ class RadiusSearchMixin:
         NumPy queries and radii give a NumPy result, device ones a Numba
         device array.
         """
+        if isinstance(queries, np.ndarray) and stream is None:
+            return self._counts_host(queries, radii, walk)
         stream = self.use_stream(stream)
         device_queries = ensure_device(queries, stream)
         device_radii = ensure_device(radii, stream)
@@ -39,6 +48,24 @@ class RadiusSearchMixin:
         self.retain(stream, queries, radii, device_queries, device_radii, counts)
         if isinstance(queries, np.ndarray):
             return to_host(counts, stream)
+        return counts
+
+    def _counts_host(self, queries, radii, walk):
+        """Count the radius matches of host queries as a pipeline."""
+        counts, copies = host_empty((len(queries),), INDEX)
+        with Pipeline(self, len(queries)) as pipeline:
+            staged = []
+            for chunk in pipeline.chunks:
+                device_queries = to_device(chunk.rows(queries), chunk.stream)
+                device_radii = to_device(chunk.rows(radii), chunk.stream)
+                device_counts = self._count_device(
+                    device_queries, device_radii, chunk.stream, walk
+                )
+                chunk.hold(device_queries, device_radii, device_counts)
+                staged.append((chunk, device_counts))
+            for chunk, device_counts in staged:
+                to_host(device_counts, chunk.stream, out=chunk.rows(counts), sync=False)
+                copies.append(record(chunk.stream))
         return counts
 
     def _count_device(self, queries, radii, stream, walk):
@@ -62,18 +89,120 @@ class RadiusSearchMixin:
         stream = as_stream()
         return to_host(offsets, stream, sync=False), to_host(indices, stream)
 
-    def radius_rows(self, queries, radii, *, sort=False, walk="auto"):
-        """List radius matches as a Numba typed list of int32 arrays on the host.
+    def radius_rows(self, queries, radii, *, sort=False, walk="auto", distances=False):
+        """List radius matches on the host as :class:`~gputree._rows.Rows`.
 
-        The rows are views of one host array per call, which they keep alive.
+        Returns the rows of original indices (int32), or with ``distances``
+        the pair ``(indices, distances)`` whose distance rows (float32) follow
+        the index rows entry by entry. Rows are sorted by index when ``sort``.
+        Both share one offsets array.
         """
+        if isinstance(queries, np.ndarray):
+            return self._rows_host(queries, radii, sort, walk, distances)
         device_offsets, device_indices = self.radius_csr(
             queries, radii, sort=sort, walk=walk
         )
         stream = as_stream()
-        offsets = to_host(device_offsets, stream, sync=False)
-        indices = download(device_indices, stream)
-        return rows_to_list(indices, offsets)
+        offsets = to_host(device_offsets, stream)
+        indices = Rows(download(device_indices, stream), offsets)
+        if not distances:
+            return indices
+        device_distances = empty(len(device_indices), FLOAT, stream=stream)
+        device_queries = ensure_device(queries, stream)
+        match_distances(
+            self.original_points(stream),
+            device_queries,
+            device_offsets,
+            device_indices,
+            device_distances,
+            stream,
+        )
+        self.retain(stream, device_queries, device_offsets, device_indices)
+        return indices, Rows(download(device_distances, stream), offsets)
+
+    def _rows_host(self, queries, radii, sort, walk, distances):
+        """List the radius matches of host queries as a pipeline of chunks.
+
+        Every chunk is uploaded, counted and scanned first. Then each chunk's
+        offsets are read, which waits for that chunk only, and its fill is
+        queued at once. Once the grand total is known, every chunk downloads
+        into its slice of one host array, overlapping later fills.
+        """
+        n_queries = len(queries)
+        walk = self._walk(walk)
+        offsets = np.empty(n_queries + 1, INDEX)
+        with Pipeline(self, n_queries) as pipeline:
+            counted = [
+                self._count_chunk(chunk, queries, radii, walk)
+                for chunk in pipeline.chunks
+            ]
+            filled, total = [], 0
+            for chunk, counts in zip(pipeline.chunks, counted, strict=True):
+                local = to_host(counts[2], chunk.stream)
+                matches = _checked_total(local[-1])
+                if total + matches >= INDEX_MAX:
+                    raise OverflowError(
+                        f"radius searches return at most {INDEX_MAX - 1} matches"
+                    )
+                offsets[chunk.start : chunk.stop] = local[:-1] + total
+                found = self._fill_chunk(chunk, *counts, matches, sort, walk, distances)
+                filled.append((total, chunk, found))
+                total += matches
+            offsets[n_queries] = total
+            outputs = [host_empty((total,), INDEX)]
+            if distances:
+                outputs.append(host_empty((total,), FLOAT))
+            for start, chunk, found in filled:
+                for (host, copies), device in zip(outputs, found, strict=False):
+                    rows = host[start : start + len(device)]
+                    to_host(device, chunk.stream, out=rows, sync=False)
+                    copies.append(record(chunk.stream))
+        rows = tuple(Rows(host, offsets) for host, _ in outputs)
+        return rows if distances else rows[0]
+
+    def _fill_chunk(
+        self, chunk, queries, radii, offsets, matches, sort, walk, distances
+    ):
+        """Fill a counted chunk on the device: its indices, and distances if asked.
+
+        Unsorted fills write the distances themselves. Sorting reorders the
+        indices only, so sorted rows get their distances afterwards, from
+        the same arithmetic.
+        """
+        stream = chunk.stream
+        indices = empty(matches, INDEX, stream=stream)
+        found = empty(matches, FLOAT, stream=stream) if distances else None
+        _stack_search.fill(
+            self.box_tree(),
+            queries,
+            radii,
+            offsets,
+            indices,
+            stream,
+            walk=walk,
+            distances=None if sort else found,
+        )
+        if sort:
+            sort_rows(offsets, indices, stream)
+            if distances:
+                points = self.original_points(stream)
+                match_distances(points, queries, offsets, indices, found, stream)
+        chunk.hold(indices, found)
+        return (indices,) if found is None else (indices, found)
+
+    def _count_chunk(self, chunk, queries, radii, walk):
+        """Upload a chunk's queries and radii, count its matches and scan them.
+
+        Returns the device queries, radii and CSR offsets of the chunk.
+        """
+        stream = chunk.stream
+        device_queries = to_device(chunk.rows(queries), stream)
+        device_radii = to_device(chunk.rows(radii), stream)
+        counts = self._count_device(device_queries, device_radii, stream, walk)
+        offsets = empty(len(chunk) + 1, INDEX, stream=stream)
+        exclusive_offsets(counts, offsets, stream)
+        chunk.hold(device_queries, device_radii, counts, offsets)
+        return device_queries, device_radii, offsets
 
     def radius_csr(
         self,
@@ -158,7 +287,12 @@ def _total(offsets, stream):
 
     Raises ``OverflowError`` when the offsets saturated.
     """
-    total = int(last_item(offsets, stream))
+    return _checked_total(last_item(offsets, stream))
+
+
+def _checked_total(total):
+    """Return the CSR total ``total`` as an int, raising if the offsets saturated."""
+    total = int(total)
     if total >= INDEX_MAX:
         raise OverflowError(f"radius searches return at most {INDEX_MAX - 1} matches")
     return total

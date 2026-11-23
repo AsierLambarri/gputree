@@ -15,7 +15,9 @@ the device functions for user kernels compute exact float64 distances.
 | `_validation.py` | Conversion and checks of user input. |
 | `_engine.py` | `Engine`: owns the box tree, derived data and the k-NN calls. |
 | `_streams.py` | Stream ordering and buffer lifetimes (a mixin of `Engine`). |
-| `_radius_search.py`, `_results.py` | Radius counts, lists and CSR results (a mixin of `Engine`), plus sorting rows on the GPU, the distances of radius matches and Numba typed lists for host callers. |
+| `_pipeline.py` | Host batches split into chunks on concurrent streams. |
+| `_radius_search.py`, `_results.py` | Radius counts, rows and CSR results (a mixin of `Engine`), plus sorting rows on the GPU and the distances of radius matches. |
+| `_rows.py` | `Rows`, the `(n,)` sequence of variable-length result rows, and its Numba type. |
 | `_stack_search.py` | The batched GPU searches: cudaKDTree's stack walk and result objects, one thread per query. |
 | `_box_tree.py` | The tree layout, its size and row-range helpers, and the CPU builder. |
 | `_build.py` | GPU construction: level kernels, block builds, bucket splits and `build_block`. |
@@ -318,7 +320,36 @@ scan inside the bucket `previous`.
   default is the legacy default stream. Prefix sums, fills, gathers and row
   sorts are small Numba kernels, so no other GPU library is needed.
 - **Lifetimes.** `retain` keeps inputs, outputs and scratch buffers alive until
-  the work recorded on their stream completes.
+  the work recorded on their stream completes. Freed buffers return to the
+  pool ordered on the legacy default stream, which does not wait for
+  non-blocking streams, so temporaries that a helper drops while its kernels
+  are queued (the tile totals of the prefix sum) go through
+  `_device.release_after`, which keeps them until an event recorded after
+  those kernels completes.
+- **Host pipelines.** Searches with NumPy queries (`_pipeline.Pipeline`)
+  split the batch into up to 8 chunks of at least 65,536 queries, each on its
+  own non-blocking stream (cached per thread and device) that waits for the
+  tree's readiness event. Every chunk's uploads and kernels are queued before
+  any download, so a download into ordinary memory, which blocks the host,
+  never holds back later kernels; downloads into pinned memory overlap
+  freely. Each chunk holds its device buffers until the pipeline has
+  synchronized every stream, also on errors; if a synchronization fails, the
+  buffers are kept forever rather than freed under a running kernel. Radius
+  searches count and scan every chunk first, then read each chunk's offsets
+  (waiting for that chunk only) and queue its fill; once the grand total is
+  known, each chunk downloads into its slice of one host array, and the chunk
+  offsets are shifted into one offsets array on the host.
+- **Radius rows.** Host radius results are `_rows.Rows`: a flat array and
+  int32 offsets, with rows created as NumPy views only when read. A Numba
+  extension type unboxes them into a struct of the two arrays, so `rows[i]`
+  and `len(rows)` compile in `@njit` code. Distances are written by the fill
+  kernel itself (`_fill_distance_process`, `_fill_leaf_distances`) unless the
+  rows are sorted; sorting moves indices only, so sorted rows get their
+  distances afterwards from `_results.match_distances`, the same arithmetic.
+- **Host results.** Large host results are lent pinned blocks by
+  `_device.PinnedPool`. A block's owner is the base of the NumPy array and of
+  its views and is held by Numba slices of it, so the block is reused only
+  after the last view is freed and after the events of the copies into it.
 - **Devices.** The engine checks that both `cuda.core` and Numba target the tree's
   device.
 - **Pickling.** Version 2 pickle state is `(2, (points, indices, lower, upper,
