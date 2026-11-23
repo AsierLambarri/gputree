@@ -59,6 +59,8 @@ class KDTree(TreeAdapter):
         One of :attr:`valid_metrics`. Only the Euclidean norm is supported for
         now: ``"euclidean"``, ``"l2"``, or ``"minkowski"`` and ``"p"`` with
         ``p = 2``; the others raise ``ValueError``.
+    walk : {"auto", "stack", "cct", "warp"}, default="auto"
+        How the searches walk the tree, as in :class:`gputree.KDTree`.
     **kwargs
         ``p`` for the Minkowski metric (default 2).
 
@@ -66,6 +68,8 @@ class KDTree(TreeAdapter):
     ----------
     data : ndarray, shape (n_samples, n_features)
         The indexed points.
+    walk : str
+        The ``walk`` given at construction.
     valid_metrics : tuple of str
         Supported metric names.
     """
@@ -82,19 +86,24 @@ class KDTree(TreeAdapter):
         "infinity",
     )
 
-    def __init__(self, X, metric="minkowski", **kwargs):
+    def __init__(self, X, metric="minkowski", walk="auto", **kwargs):
         """Build the tree; see the class docstring for the parameters."""
         p = kwargs.pop("p", 2)
         if kwargs:
             raise TypeError(f"unexpected keyword arguments: {sorted(kwargs)}")
         self.metric = metric
         self.p = _metric_norm(metric, p)
-        self._engine = Engine(X)
+        self._engine = Engine(X, walk)
 
     @property
     def data(self):
         """ndarray, shape (n_samples, n_features): the indexed points."""
         return self._engine.data
+
+    @property
+    def walk(self):
+        """str: the walk of the searches, as given at construction."""
+        return self._engine.walk
 
     def _queries(self, X):
         """Return validated 2-D query points."""

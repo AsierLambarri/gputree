@@ -1,8 +1,8 @@
 """Radius searches of the engine: counts, lists and CSR results.
 
 :class:`RadiusSearchMixin` is mixed into :class:`gputree._engine.Engine` and
-relies on its ``n``, ``dtype``, ``use_stream``, ``retain``, ``box_tree`` and
-``original_points`` members. Every result is counted, then listed, on the GPU.
+relies on its ``n``, ``m``, ``dtype``, ``walk``, ``use_stream``, ``retain``,
+``box_tree`` and ``original_points`` members. Every result is counted, then listed, on the GPU.
 """
 
 import numpy as np
@@ -42,8 +42,14 @@ class RadiusSearchMixin:
     def _count_device(self, queries, radii, stream):
         """Count radius matches of device queries into a new device array."""
         counts = empty(len(queries), np.int64, stream=stream)
-        _stack_search.count(self.box_tree(), queries, radii, counts, stream)
+        _stack_search.count(
+            self.box_tree(), queries, radii, counts, stream, walk=self._radius_walk()
+        )
         return counts
+
+    def _radius_walk(self):
+        """Return the walk of this tree's radius searches."""
+        return _stack_search.select_walk(self.walk, self.n, self.m)
 
     def radius_lists(self, queries, radii, *, sort=False):
         """List radius matches as host ``(offsets, indices)`` arrays.
@@ -93,7 +99,13 @@ class RadiusSearchMixin:
         if indices is None:
             indices = empty(_total(offsets, stream), np.int64, stream=stream)
         _stack_search.fill(
-            self.box_tree(), device_queries, device_radii, offsets, indices, stream
+            self.box_tree(),
+            device_queries,
+            device_radii,
+            offsets,
+            indices,
+            stream,
+            walk=self._radius_walk(),
         )
         if sort:
             required = _total(offsets, stream)

@@ -23,6 +23,12 @@ def _build_and_return(points):
     return tree, tree.size, tree.data.shape[0], tree.idx.shape[0]
 
 
+@njit
+def _build_with_walk(points, walk):
+    tree = gputree.KDTree(points, walk)
+    return tree.query(points[:5], 4)
+
+
 @njit(parallel=True)
 def _parallel_caller(tree, queries):
     rows = tree.query_radius_parallel(queries, 0.2)
@@ -66,6 +72,16 @@ class CompiledCallers(unittest.TestCase):
         np.testing.assert_array_equal(
             tree.query(points[:4], 1)[1].ravel(), np.arange(4)
         )
+
+    def test_construct_with_a_walk(self):
+        points = np.random.default_rng(73).random((3000, 6)).astype(np.float32)
+        expected = gputree.KDTree(points).query(points[:5], 4)
+        for walk in ("stack", "warp"):
+            with self.subTest(walk=walk):
+                for got, want in zip(
+                    _build_with_walk(points, walk), expected, strict=True
+                ):
+                    np.testing.assert_array_equal(got, want)
 
     def test_parallel_caller_and_errors(self):
         rng = np.random.default_rng(71)

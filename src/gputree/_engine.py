@@ -46,10 +46,18 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
     data : array_like or CUDA array, shape (n, m)
         Points to index: finite float32 or float64 coordinates. The tree keeps
         this dtype; queries must have the same one.
+    walk : {"auto", "stack", "cct", "warp"}, default="auto"
+        The walk of the batched searches; ``"auto"`` picks one per call
+        (:func:`gputree._stack_search.select_walk`).
     """
 
-    def __init__(self, data):
+    def __init__(self, data, walk="auto"):
         """Validate the input and build the tree on the GPU."""
+        if walk not in _stack_search.PUBLIC_WALKS:
+            raise ValueError(
+                f"walk must be one of {_stack_search.PUBLIC_WALKS}, got {walk!r}"
+            )
+        self.walk = walk
         source = ensure_device(as_points(data))
         check_device(current_device().device_id)
         stream = default_stream()
@@ -196,6 +204,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
             counts,
             stream,
             sort=sort,
+            walk=_stack_search.select_walk(self.walk, self.n, self.m, k),
         )
         self.retain(stream, queries, device_queries, distances, indices, counts)
         if isinstance(queries, np.ndarray):
@@ -233,8 +242,10 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
 
         The arrays stay on the host until a search needs them. Version 1
         states also hold the construction options and a bounding box, which
-        are ignored.
+        are ignored. Pickles do not keep the walk: restored trees use
+        ``"auto"``.
         """
+        self.walk = "auto"
         version, arrays = state[0], state[-1]
         if version not in (1, PICKLE_VERSION):
             raise ValueError(f"unsupported gputree pickle version {version}")

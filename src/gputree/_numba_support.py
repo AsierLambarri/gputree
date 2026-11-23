@@ -117,15 +117,15 @@ def _require_radii(r):
 
 
 @overload(KDTree)
-def _construct(data):
+def _construct(data, walk="auto"):
     """Compile ``KDTree(...)`` inside ``@njit`` code as an object-mode call."""
     _require_coordinates(data, "data")
     result_type = tree_type(data.dtype)
 
-    def implementation(data):
+    def implementation(data, walk="auto"):
         """Build the tree in object mode."""
         with objmode(tree=result_type):
-            tree = KDTree(data)
+            tree = KDTree(data, walk)
         return tree  # noqa: RET504  (objmode needs a named result)
 
     return implementation

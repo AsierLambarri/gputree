@@ -119,6 +119,22 @@ class DeviceFunctions(unittest.TestCase):
             outputs[3].get(), [row.sum() for row in expected_rows]
         )
 
+    def test_kernels_take_trees_of_every_walk(self):
+        n = len(self.queries)
+        found = []
+        for walk in ("auto", "warp"):
+            tree = gputree.KDTree(self.data, walk=walk)
+            outputs = (
+                cp.empty(n, np.int64),
+                cp.empty((n, K), np.int64),
+                cp.empty(n, np.int64),
+                cp.empty(n, np.int64),
+            )
+            _fused[(n + 63) // 64, 64](tree, cp.asarray(self.queries), *outputs)
+            found.append([output.get() for output in outputs])
+        for got, want in zip(found[1], found[0], strict=True):
+            np.testing.assert_array_equal(got, want)
+
     def test_build_block_into_scratch_for_any_size(self):
         source = cp.asarray(
             np.random.default_rng(57).random((5000, 3)), dtype=cp.float32

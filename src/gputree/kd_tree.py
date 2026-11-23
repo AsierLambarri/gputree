@@ -29,6 +29,12 @@ class KDTree(TreeAdapter):
     data : array_like or CUDA array, shape (n, m)
         Points to index: finite float32 or float64 coordinates. The tree keeps
         this dtype everywhere; other dtypes raise ``TypeError``.
+    walk : {"auto", "stack", "cct", "warp"}, default="auto"
+        How the batched searches walk the tree. ``"auto"`` picks the stack
+        walk (one thread per query) or the warp walk (one warp per query) for
+        each call, from the tree's size and dimension and from ``k``. The
+        warp walk serves ``k <= 32``; forcing it with a larger ``k`` raises
+        ``ValueError``.
 
     See Also
     --------
@@ -52,9 +58,14 @@ class KDTree(TreeAdapter):
     array([[0, 1]])
     """
 
-    def __init__(self, data):
+    def __init__(self, data, walk="auto"):
         """Build the tree; see the class docstring for the parameters."""
-        self._engine = Engine(data)
+        self._engine = Engine(data, walk)
+
+    @property
+    def walk(self):
+        """str: the walk of the batched searches, as given at construction."""
+        return self._engine.walk
 
     @property
     def data(self):

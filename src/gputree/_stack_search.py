@@ -1133,6 +1133,43 @@ def _warp_fill_kernel(dimensions, dtype):
     return search
 
 
+# Walk selection --------------------------------------------------------------------
+
+PUBLIC_WALKS = ("auto", "stack", "cct", "warp")
+"""The walks a tree can be built with; ``"auto"`` applies :func:`select_walk`."""
+
+HEAVY_POINTS = 2**21
+"""Trees of this many points are heavy: in 3D their points outgrow a 24 MB L2."""
+
+HEAVY_DIMENSIONS = 5
+"""Trees in this many dimensions or more are heavy."""
+
+LIGHT_WARP_K = 16
+"""Smallest ``k`` that the warp walk answers on a light tree."""
+
+
+def select_walk(walk, n_points, dimensions, k=None):
+    """Return the walk of one call: ``k`` nearest neighbors, or radius when None.
+
+    A named walk is used as is, except that the warp walk refuses
+    ``k > 32``. ``"auto"`` applies the boundaries measured on an RTX 4060
+    (``TRAVERSAL_PLAN.md``): a single neighbor takes the stack walk; heavy
+    trees (``dimensions >= 5`` or ``n_points >= 2**21``) take the warp walk;
+    light trees take the warp walk for ``16 <= k <= 32`` and the stack walk
+    otherwise, radius searches included. The warp walk never takes
+    ``k > 32``.
+    """
+    if walk == "warp" and k is not None and k > WARP:
+        raise ValueError(f"the warp walk supports k <= {WARP}, got {k}")
+    if walk != "auto":
+        return walk
+    if k is not None and (k == 1 or k > WARP):
+        return "stack"
+    if dimensions >= HEAVY_DIMENSIONS or n_points >= HEAVY_POINTS:
+        return "warp"
+    return "warp" if k is not None and k >= LIGHT_WARP_K else "stack"
+
+
 # Host entry points -----------------------------------------------------------------
 
 

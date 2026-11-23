@@ -14,6 +14,8 @@ from _support import (
     tricky_points,
 )
 from gputree import _stack_search
+from gputree import cuda as gpu
+from gputree.sklearn import KDTree as SklearnKDTree
 
 WALKS = ("stack", "stack_free", "cct", "warp")
 SIZES = (0, 1, 5, 65, 1000, 4097)
@@ -125,3 +127,85 @@ class WarpLimits(unittest.TestCase):
                 stream,
                 walk="warp",
             )
+
+
+class AutoWalk(unittest.TestCase):
+    """The boundaries of walk="auto", measured on an RTX 4060."""
+
+    def test_boundaries(self):
+        cases = (
+            # (points, dimensions, k or None for radius, walk)
+            (1 << 20, 3, 1, "stack"),
+            (10_000_000, 6, 1, "stack"),
+            (1 << 20, 3, 4, "stack"),
+            (1 << 20, 3, 16, "warp"),
+            (1 << 20, 3, 32, "warp"),
+            (1 << 20, 3, 33, "stack"),
+            (1 << 20, 3, None, "stack"),
+            (1 << 21, 3, 4, "warp"),
+            (1 << 21, 3, None, "warp"),
+            (1000, 6, 4, "warp"),
+            (1000, 6, None, "warp"),
+            (1000, 6, 64, "stack"),
+        )
+        for points, dimensions, k, walk in cases:
+            with self.subTest(points=points, dimensions=dimensions, k=k):
+                found = _stack_search.select_walk("auto", points, dimensions, k)
+                self.assertEqual(found, walk)
+
+    def test_named_walks(self):
+        self.assertEqual(_stack_search.select_walk("cct", 10, 3, 1), "cct")
+        self.assertEqual(_stack_search.select_walk("warp", 10, 3, None), "warp")
+        with self.assertRaisesRegex(ValueError, "k <= 32"):
+            _stack_search.select_walk("warp", 10, 3, 33)
+
+
+@require_gpu
+class PublicWalks(unittest.TestCase):
+    """Every walk through the public calls of both interfaces."""
+
+    def test_every_walk_matches_the_oracle(self):
+        rng = np.random.default_rng(13)
+        for m in (3, 6):
+            data = tricky_points(rng, 5000, m, np.float32)
+            queries = query_points(rng, data, 40)
+            expected_rows = brute_radius(data, queries, 0.2)
+            for walk in ("auto", "stack", "cct", "warp"):
+                tree = gputree.KDTree(data, walk=walk)
+                self.assertEqual(tree.walk, walk)
+                for k in (1, 5, 16):
+                    with self.subTest(m=m, walk=walk, k=k):
+                        result = tree.query(queries, k)
+                        check_neighbors(self, data, queries, result, k)
+                with self.subTest(m=m, walk=walk, query="radius"):
+                    rows = tree.query_radius(queries, 0.2, return_sorted=True)
+                    self.assertEqual(
+                        [row.tolist() for row in rows],
+                        [row.tolist() for row in expected_rows],
+                    )
+                    offsets, indices = gpu.device_query_radius(
+                        tree, cuda.to_device(queries), 0.2, sort=True
+                    )
+                    offsets, indices = offsets.copy_to_host(), indices.copy_to_host()
+                    self.assertEqual(
+                        [
+                            indices[offsets[i] : offsets[i + 1]].tolist()
+                            for i in range(len(queries))
+                        ],
+                        [row.tolist() for row in expected_rows],
+                    )
+                with self.subTest(m=m, walk=walk, interface="sklearn"):
+                    sklearn_tree = SklearnKDTree(data, walk=walk)
+                    self.assertEqual(sklearn_tree.walk, walk)
+                    distances, _ = sklearn_tree.query(queries, 5)
+                    expected = tree.query(queries, 5)[0]
+                    np.testing.assert_array_equal(distances, expected)
+
+    def test_invalid_walks(self):
+        data = np.random.default_rng(17).random((100, 3)).astype(np.float32)
+        with self.assertRaisesRegex(ValueError, "walk must be one of"):
+            gputree.KDTree(data, walk="fast")
+        with self.assertRaisesRegex(ValueError, "k <= 32"):
+            gputree.KDTree(data, walk="warp").query(data[:2], 33)
+        # walk="auto" answers k > 32 with the stack walk.
+        self.assertEqual(gputree.KDTree(data).query(data[:2], 33)[2].tolist(), [33, 33])
