@@ -59,8 +59,6 @@ class KDTree(TreeAdapter):
         One of :attr:`valid_metrics`. Only the Euclidean norm is supported for
         now: ``"euclidean"``, ``"l2"``, or ``"minkowski"`` and ``"p"`` with
         ``p = 2``; the others raise ``ValueError``.
-    walk : {"auto", "stack", "cct", "warp"}, default="auto"
-        How the searches walk the tree, as in :class:`gputree.KDTree`.
     **kwargs
         ``p`` for the Minkowski metric (default 2).
 
@@ -68,8 +66,6 @@ class KDTree(TreeAdapter):
     ----------
     data : ndarray, shape (n_samples, n_features)
         The indexed points.
-    walk : str
-        The ``walk`` given at construction.
     valid_metrics : tuple of str
         Supported metric names.
     """
@@ -86,24 +82,19 @@ class KDTree(TreeAdapter):
         "infinity",
     )
 
-    def __init__(self, X, metric="minkowski", walk="auto", **kwargs):
+    def __init__(self, X, metric="minkowski", **kwargs):
         """Build the tree; see the class docstring for the parameters."""
         p = kwargs.pop("p", 2)
         if kwargs:
             raise TypeError(f"unexpected keyword arguments: {sorted(kwargs)}")
         self.metric = metric
         self.p = _metric_norm(metric, p)
-        self._engine = Engine(X, walk)
+        self._engine = Engine(X)
 
     @property
     def data(self):
         """ndarray, shape (n_samples, n_features): the indexed points."""
         return self._engine.data
-
-    @property
-    def walk(self):
-        """str: the walk of the searches, as given at construction."""
-        return self._engine.walk
 
     def _queries(self, X):
         """Return validated 2-D query points."""
@@ -124,6 +115,7 @@ class KDTree(TreeAdapter):
         dualtree=False,
         breadth_first=False,
         sort_results=True,
+        walk="auto",
     ):
         """Query the tree for the ``k`` nearest neighbors.
 
@@ -140,6 +132,8 @@ class KDTree(TreeAdapter):
         sort_results : bool, default=True
             Sort every row by distance, then index. Otherwise the neighbors of
             a row come in an unspecified order, which is faster.
+        walk : {"auto", "stack", "warp"}, default="auto"
+            How the search walks the tree, as in :meth:`gputree.KDTree.query`.
 
         Returns
         -------
@@ -156,13 +150,19 @@ class KDTree(TreeAdapter):
             )
         queries = self._queries(X)
         distances, indices, _ = self._host_result(
-            *self._engine.nearest(queries, k, inf, sort=bool(sort_results))
+            *self._engine.nearest(queries, k, inf, sort=bool(sort_results), walk=walk)
         )
         indices = indices.astype(np.intp, copy=False)
         return (distances, indices) if return_distance else indices
 
     def query_radius(
-        self, X, r, return_distance=False, count_only=False, sort_results=False
+        self,
+        X,
+        r,
+        return_distance=False,
+        count_only=False,
+        sort_results=False,
+        walk="auto",
     ):
         """Find the points within distance ``r`` of each query point.
 
@@ -178,6 +178,9 @@ class KDTree(TreeAdapter):
             Return only the number of matches.
         sort_results : bool, default=False
             Sort each row by distance, then index. Requires ``return_distance``.
+        walk : {"auto", "stack", "warp"}, default="auto"
+            How the search walks the tree, as in
+            :meth:`gputree.KDTree.query_radius`.
 
         Returns
         -------
@@ -202,9 +205,11 @@ class KDTree(TreeAdapter):
             keep_sign=True,
         )
         if count_only:
-            counts = self._engine.radius_counts(queries, radii)
+            counts = self._engine.radius_counts(queries, radii, walk=walk)
             return as_host(counts).astype(np.intp)
-        offsets, indices = self._engine.radius_lists(queries, radii, sort=True)
+        offsets, indices = self._engine.radius_lists(
+            queries, radii, sort=True, walk=walk
+        )
         index_rows = _object_rows(offsets, indices.astype(np.intp, copy=False))
         if not return_distance:
             return index_rows

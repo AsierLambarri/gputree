@@ -132,9 +132,6 @@ class Pickling(unittest.TestCase):
         )
         version, arrays = tree.__getstate__()
         self.assertEqual((version, len(arrays)), (2, 6))
-        # Pickles do not keep the walk.
-        warp_tree = gputree.KDTree(data, walk="warp")
-        self.assertEqual(pickle.loads(pickle.dumps(warp_tree)).walk, "auto")
 
     def test_version_1_state_loads(self):
         rng = np.random.default_rng(33)

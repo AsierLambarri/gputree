@@ -4,12 +4,12 @@
 
 ### New
 
-- `walk` on `gputree.KDTree(data, walk="auto")`, also in `@njit` code, and
-  on `gputree.sklearn.KDTree(X, metric="minkowski", walk="auto")`, with a
-  `walk` attribute: `"stack"` (one thread per query), `"warp"` (one warp
-  per query, `k <= 32`; a larger `k` raises `ValueError`), `"cct"`, or
-  `"auto"`, which picks the stack or the warp walk for each call from the
-  tree's size and dimension and from `k`. Pickles restore `"auto"`.
+- `walk="auto"` on every batched search: `KDTree.query` and `query_radius`
+  (also in `@njit` code), the scikit-learn `query` and `query_radius`, and
+  `gputree.cuda.device_query` and `device_query_radius`. `"stack"` runs one
+  thread per query, `"warp"` one warp per query (`k <= 32`; a larger `k`
+  raises `ValueError`), and `"auto"` picks one from the tree's size and
+  dimension and from `k`.
 
 ### Performance
 

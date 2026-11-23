@@ -24,9 +24,10 @@ def _build_and_return(points):
 
 
 @njit
-def _build_with_walk(points, walk):
-    tree = gputree.KDTree(points, walk)
-    return tree.query(points[:5], 4)
+def _query_with_walk(tree, points, walk):
+    distances, indices, counts = tree.query(points[:5], 4, walk=walk)
+    rows = tree.query_radius(points[:5], 0.3, return_sorted=True, walk=walk)
+    return distances, indices, counts, rows
 
 
 @njit(parallel=True)
@@ -73,15 +74,20 @@ class CompiledCallers(unittest.TestCase):
             tree.query(points[:4], 1)[1].ravel(), np.arange(4)
         )
 
-    def test_construct_with_a_walk(self):
+    def test_queries_with_a_walk(self):
         points = np.random.default_rng(73).random((3000, 6)).astype(np.float32)
-        expected = gputree.KDTree(points).query(points[:5], 4)
-        for walk in ("stack", "warp"):
+        tree = gputree.KDTree(points)
+        expected = tree.query(points[:5], 4)
+        expected_rows = tree.query_radius(points[:5], 0.3, return_sorted=True)
+        for walk in ("auto", "stack", "warp"):
             with self.subTest(walk=walk):
-                for got, want in zip(
-                    _build_with_walk(points, walk), expected, strict=True
-                ):
+                *found, rows = _query_with_walk(tree, points, walk)
+                for got, want in zip(found, expected, strict=True):
                     np.testing.assert_array_equal(got, want)
+                self.assertEqual(
+                    [row.tolist() for row in rows],
+                    [row.tolist() for row in expected_rows],
+                )
 
     def test_parallel_caller_and_errors(self):
         rng = np.random.default_rng(71)

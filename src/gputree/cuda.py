@@ -88,6 +88,7 @@ def device_query(
     stream=None,
     out=None,
     sort=True,
+    walk="auto",
 ):
     """Find the ``k`` nearest neighbors of every query and keep the results on the GPU.
 
@@ -112,6 +113,8 @@ def device_query(
     sort : bool, default=True
         Sort every row by distance, then original index. Otherwise the
         neighbors of a row come in an unspecified order, which is faster.
+    walk : {"auto", "stack", "warp"}, default="auto"
+        As in :meth:`gputree.KDTree.query`.
 
     Returns
     -------
@@ -125,11 +128,23 @@ def device_query(
     bound = check_upper_bound(distance_upper_bound, p)
     stream = engine.use_stream(stream)
     queries = _device_queries(engine, X, stream)
-    return engine.nearest(queries, k, bound, sort=sort, stream=stream, out=out)
+    return engine.nearest(
+        queries, k, bound, sort=sort, walk=walk, stream=stream, out=out
+    )
 
 
 def device_query_radius(
-    tree, X, r, p=2.0, eps=0.0, *, stream=None, offsets=None, indices=None, sort=False
+    tree,
+    X,
+    r,
+    p=2.0,
+    eps=0.0,
+    *,
+    stream=None,
+    offsets=None,
+    indices=None,
+    sort=False,
+    walk="auto",
 ):
     """Find every point within ``r`` of each query and return CSR arrays on the GPU.
 
@@ -154,6 +169,8 @@ def device_query_radius(
     sort : bool, default=False
         Sort each row by original index. Otherwise the order within a row is
         unspecified. Sorting reads the result size on the host.
+    walk : {"auto", "stack", "warp"}, default="auto"
+        As in :meth:`gputree.KDTree.query_radius`.
 
     Returns
     -------
@@ -170,5 +187,11 @@ def device_query_radius(
     queries = _device_queries(engine, X, stream)
     radii = as_radii(r, (len(queries),), p, device=True, stream=stream)
     return engine.radius_csr(
-        queries, radii, sort=sort, stream=stream, offsets=offsets, indices=indices
+        queries,
+        radii,
+        sort=sort,
+        walk=walk,
+        stream=stream,
+        offsets=offsets,
+        indices=indices,
     )

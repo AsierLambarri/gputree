@@ -154,15 +154,19 @@ class AutoWalk(unittest.TestCase):
                 self.assertEqual(found, walk)
 
     def test_named_walks(self):
-        self.assertEqual(_stack_search.select_walk("cct", 10, 3, 1), "cct")
+        self.assertEqual(_stack_search.select_walk("stack", 10, 6, 16), "stack")
         self.assertEqual(_stack_search.select_walk("warp", 10, 3, None), "warp")
         with self.assertRaisesRegex(ValueError, "k <= 32"):
             _stack_search.select_walk("warp", 10, 3, 33)
+        # CCT and stack-free are kept for experiments, not offered publicly.
+        for walk in ("cct", "stack_free", "fast"):
+            with self.assertRaisesRegex(ValueError, "walk must be one of"):
+                _stack_search.select_walk(walk, 10, 3, 1)
 
 
 @require_gpu
 class PublicWalks(unittest.TestCase):
-    """Every walk through the public calls of both interfaces."""
+    """Every public walk through the query calls of both interfaces."""
 
     def test_every_walk_matches_the_oracle(self):
         rng = np.random.default_rng(13)
@@ -170,21 +174,23 @@ class PublicWalks(unittest.TestCase):
             data = tricky_points(rng, 5000, m, np.float32)
             queries = query_points(rng, data, 40)
             expected_rows = brute_radius(data, queries, 0.2)
-            for walk in ("auto", "stack", "cct", "warp"):
-                tree = gputree.KDTree(data, walk=walk)
-                self.assertEqual(tree.walk, walk)
+            tree = gputree.KDTree(data)
+            sklearn_tree = SklearnKDTree(data)
+            for walk in ("auto", "stack", "warp"):
                 for k in (1, 5, 16):
                     with self.subTest(m=m, walk=walk, k=k):
-                        result = tree.query(queries, k)
+                        result = tree.query(queries, k, walk=walk)
                         check_neighbors(self, data, queries, result, k)
                 with self.subTest(m=m, walk=walk, query="radius"):
-                    rows = tree.query_radius(queries, 0.2, return_sorted=True)
+                    rows = tree.query_radius(
+                        queries, 0.2, return_sorted=True, walk=walk
+                    )
                     self.assertEqual(
                         [row.tolist() for row in rows],
                         [row.tolist() for row in expected_rows],
                     )
                     offsets, indices = gpu.device_query_radius(
-                        tree, cuda.to_device(queries), 0.2, sort=True
+                        tree, cuda.to_device(queries), 0.2, sort=True, walk=walk
                     )
                     offsets, indices = offsets.copy_to_host(), indices.copy_to_host()
                     self.assertEqual(
@@ -194,18 +200,30 @@ class PublicWalks(unittest.TestCase):
                         ],
                         [row.tolist() for row in expected_rows],
                     )
+                with self.subTest(m=m, walk=walk, interface="device k-NN"):
+                    distances = gpu.device_query(
+                        tree, cuda.to_device(queries), k=5, walk=walk
+                    )[0].copy_to_host()
+                    np.testing.assert_array_equal(distances, tree.query(queries, 5)[0])
                 with self.subTest(m=m, walk=walk, interface="sklearn"):
-                    sklearn_tree = SklearnKDTree(data, walk=walk)
-                    self.assertEqual(sklearn_tree.walk, walk)
-                    distances, _ = sklearn_tree.query(queries, 5)
-                    expected = tree.query(queries, 5)[0]
-                    np.testing.assert_array_equal(distances, expected)
+                    distances, _ = sklearn_tree.query(queries, 5, walk=walk)
+                    np.testing.assert_array_equal(distances, tree.query(queries, 5)[0])
+                    counts = sklearn_tree.query_radius(
+                        queries, 0.2, count_only=True, walk=walk
+                    )
+                    self.assertEqual(
+                        counts.tolist(), [len(row) for row in expected_rows]
+                    )
 
     def test_invalid_walks(self):
         data = np.random.default_rng(17).random((100, 3)).astype(np.float32)
-        with self.assertRaisesRegex(ValueError, "walk must be one of"):
-            gputree.KDTree(data, walk="fast")
+        tree = gputree.KDTree(data)
+        for walk in ("cct", "stack_free", "fast"):
+            with self.assertRaisesRegex(ValueError, "walk must be one of"):
+                tree.query(data[:2], 3, walk=walk)
+            with self.assertRaisesRegex(ValueError, "walk must be one of"):
+                tree.query_radius(data[:2], 0.1, walk=walk)
         with self.assertRaisesRegex(ValueError, "k <= 32"):
-            gputree.KDTree(data, walk="warp").query(data[:2], 33)
+            tree.query(data[:2], 33, walk="warp")
         # walk="auto" answers k > 32 with the stack walk.
-        self.assertEqual(gputree.KDTree(data).query(data[:2], 33)[2].tolist(), [33, 33])
+        self.assertEqual(tree.query(data[:2], 33)[2].tolist(), [33, 33])

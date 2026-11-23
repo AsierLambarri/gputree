@@ -111,17 +111,14 @@ kernels").
 
 ## How a search walks the tree
 
-`KDTree(data, walk="auto")` (also `gputree.sklearn.KDTree(X, walk=...)`)
-chooses how batched searches walk the tree. All walks return the same
-results:
+Every batched search takes `walk="auto"`: `query`, `query_radius` (also in
+`@njit` code), the scikit-learn methods and `gputree.cuda.device_query` and
+`device_query_radius`. All walks return the same results:
 
 - `"stack"`: one GPU thread per query (cudaKDTree's stack walk);
 - `"warp"`: one warp of 32 threads per query; it serves `k <= 32` and radius
   searches, and raises `ValueError` for larger `k`;
-- `"cct"`: one thread per query with cudaKDTree's closest-corner tracking,
-  kept for experiments;
-- `"auto"` (the default) picks per call, with boundaries measured on an
-  RTX 4060:
+- `"auto"` (the default) picks one with boundaries measured on an RTX 4060:
   - `k = 1` takes the stack walk;
   - heavy trees, in 5 or more dimensions or of 2,097,152 points or more,
     take the warp walk (and the stack walk for `k > 32`);
@@ -130,8 +127,7 @@ results:
 
 The warp walk is up to 4.7 times faster on heavy trees. The stack walk is
 faster for a single neighbor and for little work per query: few neighbors,
-or radius searches, on small 3D trees. `tree.walk` reports the choice made
-at construction; pickles restore `"auto"`.
+or radius searches, on small 3D trees.
 
 ## The numba-kdtree interface
 
@@ -156,7 +152,7 @@ tree, rows = neighbors(points, 0.01)
   within a row is unspecified.
 - `query_parallel` and `query_radius_parallel` are aliases, since every query
   already runs in parallel.
-- Attributes: `data`, `idx`, `size`, and `walk`.
+- Attributes: `data`, `idx`, `size`.
 
 Trees can be passed to, built in and returned from `@njit` functions.
 Inside compiled code, searches call back into Python in object mode and run
@@ -164,9 +160,11 @@ on the GPU.
 
 Differences from numba-kdtree:
 
-- The constructor is `KDTree(data, walk="auto")` (see "How a search walks
-  the tree"): there are no `leafsize`, `compact`, `balanced` or `root_bbox`
-  arguments and no `leafsize` or `root_bbox` attributes.
+- The constructor is `KDTree(data)`: there are no `leafsize`, `compact`,
+  `balanced` or `root_bbox` arguments and no `leafsize` or `root_bbox`
+  attributes.
+- `query` and `query_radius` also take `walk` (see "How a search walks the
+  tree").
   The layout is fixed: leaves of 32 to 63 points split into buckets of 4 to
   7, tight boxes, every node split at the median of its widest axis, and
   equal coordinates broken by original index.

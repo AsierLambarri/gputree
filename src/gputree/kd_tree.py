@@ -29,12 +29,6 @@ class KDTree(TreeAdapter):
     data : array_like or CUDA array, shape (n, m)
         Points to index: finite float32 or float64 coordinates. The tree keeps
         this dtype everywhere; other dtypes raise ``TypeError``.
-    walk : {"auto", "stack", "cct", "warp"}, default="auto"
-        How the batched searches walk the tree. ``"auto"`` picks the stack
-        walk (one thread per query) or the warp walk (one warp per query) for
-        each call, from the tree's size and dimension and from ``k``. The
-        warp walk serves ``k <= 32``; forcing it with a larger ``k`` raises
-        ``ValueError``.
 
     See Also
     --------
@@ -58,14 +52,9 @@ class KDTree(TreeAdapter):
     array([[0, 1]])
     """
 
-    def __init__(self, data, walk="auto"):
+    def __init__(self, data):
         """Build the tree; see the class docstring for the parameters."""
-        self._engine = Engine(data, walk)
-
-    @property
-    def walk(self):
-        """str: the walk of the batched searches, as given at construction."""
-        return self._engine.walk
+        self._engine = Engine(data)
 
     @property
     def data(self):
@@ -83,7 +72,14 @@ class KDTree(TreeAdapter):
         return self._engine.n
 
     def query(
-        self, X, k=1, p=2.0, eps=0.0, distance_upper_bound=inf, return_sorted=True
+        self,
+        X,
+        k=1,
+        p=2.0,
+        eps=0.0,
+        distance_upper_bound=inf,
+        return_sorted=True,
+        walk="auto",
     ):
         """Find the ``k`` nearest neighbors of every query point.
 
@@ -103,6 +99,11 @@ class KDTree(TreeAdapter):
         return_sorted : bool, default=True
             Sort every row by distance, then original index. Otherwise the
             neighbors of a row come in an unspecified order, which is faster.
+        walk : {"auto", "stack", "warp"}, default="auto"
+            How the search walks the tree: one thread per query (``"stack"``)
+            or one warp per query (``"warp"``, which serves ``k <= 32``; a
+            larger ``k`` raises ``ValueError``). ``"auto"`` picks one from the
+            tree's size and dimension and from ``k`` (see the README).
 
         Returns
         -------
@@ -119,17 +120,33 @@ class KDTree(TreeAdapter):
         check_eps(eps)
         bound = check_upper_bound(distance_upper_bound, p)
         queries, _ = as_queries(X, self._engine.m, self._engine.dtype, flatten=True)
-        results = self._engine.nearest(queries, k, bound, sort=bool(return_sorted))
+        results = self._engine.nearest(
+            queries, k, bound, sort=bool(return_sorted), walk=walk
+        )
         return self._host_result(*results)
 
     def query_parallel(
-        self, X, k=1, p=2.0, eps=0.0, distance_upper_bound=inf, return_sorted=True
+        self,
+        X,
+        k=1,
+        p=2.0,
+        eps=0.0,
+        distance_upper_bound=inf,
+        return_sorted=True,
+        walk="auto",
     ):
         """Same as :meth:`query`; every query runs in parallel."""
-        return self.query(X, k, p, eps, distance_upper_bound, return_sorted)
+        return self.query(X, k, p, eps, distance_upper_bound, return_sorted, walk)
 
     def query_radius(
-        self, X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False
+        self,
+        X,
+        r,
+        p=2.0,
+        eps=0.0,
+        return_sorted=False,
+        return_length=False,
+        walk="auto",
     ):
         """Find every point within distance ``r`` of each query point.
 
@@ -149,6 +166,10 @@ class KDTree(TreeAdapter):
             row is unspecified.
         return_length : bool, default=False
             Return only the number of matches.
+        walk : {"auto", "stack", "warp"}, default="auto"
+            How the search walks the tree: one thread per query (``"stack"``)
+            or one warp per query (``"warp"``). ``"auto"`` picks one from the
+            tree's size and dimension (see the README).
 
         Returns
         -------
@@ -163,15 +184,22 @@ class KDTree(TreeAdapter):
         )
         radii = as_radii(r, batch_shape, p, device=is_device_array(queries))
         if return_length:
-            counts = as_host(self._engine.radius_counts(queries, radii))
+            counts = as_host(self._engine.radius_counts(queries, radii, walk=walk))
             return counts_to_list(counts)
-        return self._engine.radius_rows(queries, radii, sort=return_sorted)
+        return self._engine.radius_rows(queries, radii, sort=return_sorted, walk=walk)
 
     def query_radius_parallel(
-        self, X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False
+        self,
+        X,
+        r,
+        p=2.0,
+        eps=0.0,
+        return_sorted=False,
+        return_length=False,
+        walk="auto",
     ):
         """Same as :meth:`query_radius`; every query runs in parallel."""
-        return self.query_radius(X, r, p, eps, return_sorted, return_length)
+        return self.query_radius(X, r, p, eps, return_sorted, return_length, walk)
 
 
 KDTreeType = KDTree

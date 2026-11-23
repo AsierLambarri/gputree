@@ -117,15 +117,15 @@ def _require_radii(r):
 
 
 @overload(KDTree)
-def _construct(data, walk="auto"):
+def _construct(data):
     """Compile ``KDTree(...)`` inside ``@njit`` code as an object-mode call."""
     _require_coordinates(data, "data")
     result_type = tree_type(data.dtype)
 
-    def implementation(data, walk="auto"):
+    def implementation(data):
         """Build the tree in object mode."""
         with objmode(tree=result_type):
-            tree = KDTree(data, walk)
+            tree = KDTree(data)
         return tree  # noqa: RET504  (objmode needs a named result)
 
     return implementation
@@ -134,7 +134,14 @@ def _construct(data, walk="auto"):
 @overload_method(KDTreeNumbaType, "query")
 @overload_method(KDTreeNumbaType, "query_parallel")
 def _query(
-    tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=np.inf, return_sorted=True
+    tree,
+    X,
+    k=1,
+    p=2.0,
+    eps=0.0,
+    distance_upper_bound=np.inf,
+    return_sorted=True,
+    walk="auto",
 ):
     """Compile ``tree.query`` for ``@njit`` callers as an object-mode call."""
     _require_coordinates(X, "queries", tree.dtype)
@@ -143,12 +150,19 @@ def _query(
     count_type = types.Array(types.int64, 1, "C")
 
     def implementation(
-        tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=np.inf, return_sorted=True
+        tree,
+        X,
+        k=1,
+        p=2.0,
+        eps=0.0,
+        distance_upper_bound=np.inf,
+        return_sorted=True,
+        walk="auto",
     ):
         """Search with the Python tree in object mode."""
         with objmode(distances=distance_type, indices=index_type, counts=count_type):
             distances, indices, counts = tree.query(
-                X, k, p, eps, distance_upper_bound, return_sorted
+                X, k, p, eps, distance_upper_bound, return_sorted, walk
             )
         return distances, indices, counts
 
@@ -157,18 +171,27 @@ def _query(
 
 @overload_method(KDTreeNumbaType, "query_radius")
 @overload_method(KDTreeNumbaType, "query_radius_parallel")
-def _query_radius(tree, X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False):
+def _query_radius(
+    tree, X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False, walk="auto"
+):
     """Compile ``tree.query_radius`` for ``@njit`` callers as an object-mode call."""
     _require_coordinates(X, "queries", tree.dtype)
     _require_radii(r)
     rows_type = types.ListType(types.Array(types.int64, 1, "C"))
 
     def implementation(
-        tree, X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False
+        tree,
+        X,
+        r,
+        p=2.0,
+        eps=0.0,
+        return_sorted=False,
+        return_length=False,
+        walk="auto",
     ):
         """Search with the Python tree in object mode."""
         with objmode(rows=rows_type):
-            rows = tree.query_radius(X, r, p, eps, return_sorted, return_length)
+            rows = tree.query_radius(X, r, p, eps, return_sorted, return_length, walk)
         return rows  # noqa: RET504  (objmode needs a named result)
 
     return implementation

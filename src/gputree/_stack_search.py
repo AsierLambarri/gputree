@@ -27,8 +27,9 @@ starts from the root's tight box. A fourth walk, ``"warp"``
 (:func:`_make_warp_walk`), is gputree's own: one warp per query runs CCT in
 step down to the leaves, scans 32 points at a time, keeps the k-NN list
 sorted across its lanes (``k <= 32``) and counts and writes radius matches
-with warp ballots. They are selected with ``walk=`` for tests and
-experiments only.
+with warp ballots. The public calls take ``walk="auto"``, ``"stack"`` or
+``"warp"`` (:func:`select_walk`); the stack-free and CCT walks are kept for
+experiments and reached only through these entry points.
 """
 
 import math
@@ -1135,8 +1136,11 @@ def _warp_fill_kernel(dimensions, dtype):
 
 # Walk selection --------------------------------------------------------------------
 
-PUBLIC_WALKS = ("auto", "stack", "cct", "warp")
-"""The walks a tree can be built with; ``"auto"`` applies :func:`select_walk`."""
+PUBLIC_WALKS = ("auto", "stack", "warp")
+"""The walks the public calls accept; ``"auto"`` applies :func:`select_walk`.
+
+The CCT and stack-free walks stay in :data:`WALKS` for experiments only.
+"""
 
 HEAVY_POINTS = 2**21
 """Trees of this many points are heavy: in 3D their points outgrow a 24 MB L2."""
@@ -1151,14 +1155,15 @@ LIGHT_WARP_K = 16
 def select_walk(walk, n_points, dimensions, k=None):
     """Return the walk of one call: ``k`` nearest neighbors, or radius when None.
 
-    A named walk is used as is, except that the warp walk refuses
-    ``k > 32``. ``"auto"`` applies the boundaries measured on an RTX 4060
-    (``TRAVERSAL_PLAN.md``): a single neighbor takes the stack walk; heavy
-    trees (``dimensions >= 5`` or ``n_points >= 2**21``) take the warp walk;
-    light trees take the warp walk for ``16 <= k <= 32`` and the stack walk
-    otherwise, radius searches included. The warp walk never takes
-    ``k > 32``.
+    ``walk`` must be one of :data:`PUBLIC_WALKS`. A named walk is used as is, except
+    that the warp walk refuses ``k > 32``. ``"auto"`` applies the boundaries measured on
+    an RTX 4060 (``TRAVERSAL_PLAN.md``): a single neighbor takes the stack walk; heavy
+    trees (``dimensions >= 5`` or ``n_points >= 2**21``) take the warp walk; light trees
+    take the warp walk for ``16 <= k <= 32`` and the stack walk otherwise, radius
+    searches included. The warp walk never takes ``k > 32``.
     """
+    if walk not in PUBLIC_WALKS:
+        raise ValueError(f"walk must be one of {PUBLIC_WALKS}, got {walk!r}")
     if walk == "warp" and k is not None and k > WARP:
         raise ValueError(f"the warp walk supports k <= {WARP}, got {k}")
     if walk != "auto":

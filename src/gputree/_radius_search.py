@@ -1,9 +1,10 @@
 """Radius searches of the engine: counts, lists and CSR results.
 
 :class:`RadiusSearchMixin` is mixed into :class:`gputree._engine.Engine` and
-relies on its ``n``, ``m``, ``dtype``, ``walk``, ``use_stream``, ``retain``,
-``box_tree`` and ``original_points`` members. Every result is counted, then
-listed, on the GPU.
+relies on its ``n``, ``m``, ``dtype``, ``use_stream``, ``retain``, ``box_tree``
+and ``original_points`` members. Every result is counted, then listed, on the
+GPU, with the walk that ``walk`` selects
+(:func:`gputree._stack_search.select_walk`).
 """
 
 import numpy as np
@@ -25,7 +26,7 @@ from ._validation import check_disjoint, check_output
 class RadiusSearchMixin:
     """Radius counts, lists and CSR results for a tree engine."""
 
-    def radius_counts(self, queries, radii, *, stream=None):
+    def radius_counts(self, queries, radii, *, walk="auto", stream=None):
         """Count the points within ``radii[i]`` of every query ``i``.
 
         NumPy queries and radii give a NumPy result, device ones a Numba
@@ -34,36 +35,38 @@ class RadiusSearchMixin:
         stream = self.use_stream(stream)
         device_queries = ensure_device(queries, stream)
         device_radii = ensure_device(radii, stream)
-        counts = self._count_device(device_queries, device_radii, stream)
+        counts = self._count_device(device_queries, device_radii, stream, walk)
         self.retain(stream, queries, radii, device_queries, device_radii, counts)
         if isinstance(queries, np.ndarray):
             return to_host(counts, stream)
         return counts
 
-    def _count_device(self, queries, radii, stream):
+    def _count_device(self, queries, radii, stream, walk):
         """Count radius matches of device queries into a new device array."""
         counts = empty(len(queries), np.int64, stream=stream)
         _stack_search.count(
-            self.box_tree(), queries, radii, counts, stream, walk=self._radius_walk()
+            self.box_tree(), queries, radii, counts, stream, walk=self._walk(walk)
         )
         return counts
 
-    def _radius_walk(self):
-        """Return the walk of this tree's radius searches."""
-        return _stack_search.select_walk(self.walk, self.n, self.m)
+    def _walk(self, walk):
+        """Return the walk of a radius search on this tree."""
+        return _stack_search.select_walk(walk, self.n, self.m)
 
-    def radius_lists(self, queries, radii, *, sort=False):
+    def radius_lists(self, queries, radii, *, sort=False, walk="auto"):
         """List radius matches as host ``(offsets, indices)`` arrays.
 
         Queries and radii may live on the host or the device.
         """
-        offsets, indices = self.radius_csr(queries, radii, sort=sort)
+        offsets, indices = self.radius_csr(queries, radii, sort=sort, walk=walk)
         stream = as_stream()
         return to_host(offsets, stream, sync=False), to_host(indices, stream)
 
-    def radius_rows(self, queries, radii, *, sort=False):
+    def radius_rows(self, queries, radii, *, sort=False, walk="auto"):
         """List radius matches as a Numba typed list of int64 arrays on the host."""
-        device_offsets, device_indices = self.radius_csr(queries, radii, sort=sort)
+        device_offsets, device_indices = self.radius_csr(
+            queries, radii, sort=sort, walk=walk
+        )
         stream = as_stream()
         offsets = to_host(device_offsets, stream, sync=False)
         # Rows are copied out below, so one pinned buffer is reused by every call.
@@ -77,6 +80,7 @@ class RadiusSearchMixin:
         radii,
         *,
         sort=False,
+        walk="auto",
         stream=None,
         offsets=None,
         indices=None,
@@ -95,7 +99,7 @@ class RadiusSearchMixin:
         offsets, indices = _csr_outputs(
             n_queries, device_queries, offsets, indices, stream
         )
-        counts = self._count_device(device_queries, device_radii, stream)
+        counts = self._count_device(device_queries, device_radii, stream, walk)
         exclusive_offsets(counts, offsets, stream)
         if indices is None:
             indices = empty(_total(offsets, stream), np.int64, stream=stream)
@@ -106,7 +110,7 @@ class RadiusSearchMixin:
             offsets,
             indices,
             stream,
-            walk=self._radius_walk(),
+            walk=self._walk(walk),
         )
         if sort:
             required = _total(offsets, stream)
