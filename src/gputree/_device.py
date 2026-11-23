@@ -101,6 +101,24 @@ def record(stream):
     return stream.record()
 
 
+_in_flight = []
+_in_flight_lock = threading.Lock()
+
+
+def release_after(stream, *buffers):
+    """Keep ``buffers`` alive until the work queued on ``stream`` so far completes.
+
+    For temporaries that a function drops while its kernels may still use
+    them: freed buffers return to the pool ordered on the legacy default
+    stream, which does not wait for non-blocking streams. Completed entries
+    are forgotten on later calls.
+    """
+    event = record(stream)
+    with _in_flight_lock:
+        _in_flight[:] = [entry for entry in _in_flight if not entry[0].is_done]
+        _in_flight.append((event, buffers))
+
+
 def wait_for(stream, event):
     """Make ``stream`` wait for ``event`` unless the event already completed.
 
@@ -784,6 +802,7 @@ def inclusive_scan(values, out, stream=None, *, shift=0, limit=None):
     if tiles > 1:
         inclusive_scan(totals, totals, stream)
         _add_tile_offsets[tiles - 1, SCAN_THREADS, numba](out, totals, shift, limit)
+    release_after(stream, totals)
 
 
 def exclusive_offsets(counts, offsets, stream=None):

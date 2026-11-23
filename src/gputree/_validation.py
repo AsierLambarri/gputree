@@ -9,12 +9,13 @@ from numba import cuda
 from ._device import (
     as_device_array,
     as_host,
+    as_stream,
     ascontiguous,
-    default_stream,
     empty,
     is_device_array,
     launch,
     pointer,
+    release_after,
     to_device,
 )
 
@@ -205,14 +206,9 @@ def as_radii(r, batch_shape, p, *, device, keep_sign=False, stream=None):
     if device and is_device_array(r) and r.size == int(np.prod(batch_shape)):
         source = ascontiguous(r, stream).reshape(-1)
         radii = empty(source.size, FLOAT, stream=stream)
-        launch(
-            _normalize_radii,
-            source.size,
-            stream or default_stream(),
-            source,
-            mode,
-            radii,
-        )
+        stream = as_stream(stream)
+        launch(_normalize_radii, source.size, stream, source, mode, radii)
+        release_after(stream, source)
         return radii
     if is_device_array(r):
         r = as_host(r)
