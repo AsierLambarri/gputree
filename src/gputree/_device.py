@@ -218,7 +218,7 @@ def zeros(shape, dtype, *, stream=None):
     return full(shape, 0, dtype, stream=stream)
 
 
-def arange(n, dtype=np.int64, *, stream=None):
+def arange(n, dtype=np.int32, *, stream=None):
     """Return the device array ``[0, 1, ..., n - 1]``."""
     result = empty(n, dtype, stream=stream)
     launch(_arange_kernel, n, as_stream(stream), result)
@@ -512,7 +512,7 @@ def fill(array, value, stream=None):
 
 
 def gather(source, ids, stream=None):
-    """Return ``source[ids]`` for a 1-D or 2-D device array and int64 ``ids``."""
+    """Return ``source[ids]`` for a 1-D or 2-D device array and integer ``ids``."""
     stream = as_stream(stream)
     out = empty((len(ids), *source.shape[1:]), source.dtype, stream=stream)
     if source.ndim == 1:
@@ -535,14 +535,22 @@ def copy(source, out, stream=None):
     launch(_copy_1d_kernel, out.size, as_stream(stream), source, out)
 
 
-def ascontiguous(array, stream=None):
-    """Return ``array`` itself if C-contiguous, else a contiguous device copy."""
+def ascontiguous(array, stream=None, dtype=None):
+    """Return ``array`` itself if C-contiguous, else a contiguous device copy.
+
+    With ``dtype``, an array of another dtype is converted into a new one.
+    """
     array = as_device_array(array)
-    if array.is_c_contiguous() or array.size == 0:
+    dtype = array.dtype if dtype is None else np.dtype(dtype)
+    if (array.is_c_contiguous() or array.size == 0) and array.dtype == dtype:
         return array
     stream = as_stream(stream)
-    out = empty(array.shape, array.dtype, stream=stream)
-    if array.ndim == 1:
+    out = empty(array.shape, dtype, stream=stream)
+    if array.size == 0:
+        return out
+    if array.is_c_contiguous():
+        launch(_copy_1d_kernel, array.size, stream, array.reshape(-1), out.reshape(-1))
+    elif array.ndim == 1:
         launch(_copy_1d_kernel, array.size, stream, array, out)
     elif array.ndim == 2:
         launch(_copy_2d_kernel, array.size, stream, array, out)
@@ -555,8 +563,10 @@ def ascontiguous(array, stream=None):
 
 
 @cuda.jit(device=True)
-def _scan_tile(values, out, totals, store_total, shift):
+def _scan_tile(values, out, totals, store_total, shift, limit):
     """Inclusive-scan one tile of ``SCAN_TILE`` items of the calling block.
+
+    Sums stored in ``out`` saturate at ``limit``; tile totals do not.
 
     Every thread scans ``SCAN_ITEMS`` consecutive items in registers, the
     threads' totals are scanned in shared memory, and the tile total goes to
@@ -584,82 +594,87 @@ def _scan_tile(values, out, totals, store_total, shift):
     before = shared[thread] - running
     for item in range(SCAN_ITEMS):
         if first + item < values.size:
-            out[first + item + shift] = local[item] + before
+            out[first + item + shift] = min(local[item] + before, limit)
     if thread == 0 and store_total:
         totals[cuda.blockIdx.x] = shared[SCAN_THREADS - 1]
 
 
 @cuda.jit(cache=True)
-def _scan_tiles(values, out, totals, shift):
+def _scan_tiles(values, out, totals, shift, limit):
     """Inclusive-scan one tile per block into ``out``, storing tile totals.
 
     With ``shift`` of one, ``out`` also gets a leading zero (CSR offsets).
     """
     if shift and cuda.blockIdx.x == 0 and cuda.threadIdx.x == 0:
         out[0] = 0
-    _scan_tile(values, out, totals, True, shift)
+    _scan_tile(values, out, totals, True, shift, limit)
 
 
 @cuda.jit(cache=True)
-def _scan_single_tile(values, out):
+def _scan_single_tile(values, out, limit):
     """Inclusive-scan ``values`` of at most one tile into ``out``."""
-    _scan_tile(values, out, out, False, 0)
+    _scan_tile(values, out, out, False, 0, limit)
 
 
 @cuda.jit(cache=True)
-def _scan_offsets_single_tile(values, offsets):
+def _scan_offsets_single_tile(values, offsets, limit):
     """Write ``offsets[0] = 0`` and the inclusive scan of ``values`` after it."""
     if cuda.threadIdx.x == 0:
         offsets[0] = 0
-    _scan_tile(values, offsets[1:], offsets, False, 0)
+    _scan_tile(values, offsets[1:], offsets, False, 0, limit)
 
 
 @cuda.jit(cache=True)
-def _add_tile_offsets(out, scanned_totals, shift):
+def _add_tile_offsets(out, scanned_totals, shift, limit):
     """Add the scanned total of all previous tiles to every tile after the first."""
     tile = cuda.blockIdx.x + 1
     base = scanned_totals[cuda.blockIdx.x]
     for item in range(cuda.threadIdx.x, SCAN_TILE, cuda.blockDim.x):
         position = tile * SCAN_TILE + item
         if position + shift < out.size:
-            out[position + shift] += base
+            out[position + shift] = min(out[position + shift] + base, limit)
 
 
-def inclusive_scan(values, out, stream=None, *, shift=0):
+def inclusive_scan(values, out, stream=None, *, shift=0, limit=None):
     """Write the inclusive prefix sum of integer ``values`` into ``out``.
 
     Sums are accumulated in int64. ``out`` may alias ``values`` and may be a
     slice, for example ``offsets[1:]`` to build CSR offsets. The scan runs as
     a block scan of tiles, a recursive scan of the tile totals and a
     correction pass. With ``shift=1``, ``out`` must have one more item than
-    ``values``: its first item is set to zero and the sums follow it.
+    ``values``: its first item is set to zero and the sums follow it. Sums
+    written to ``out`` saturate at ``limit``, the largest value of its dtype
+    by default, so an overflow shows as that value.
     """
+    if limit is None:
+        limit = int(np.iinfo(out.dtype).max)
     stream = as_stream(stream)
     n = values.size
     if not n:
         return
     numba = numba_stream(stream)
     if n <= SCAN_TILE and not shift:
-        _scan_single_tile[1, SCAN_THREADS, numba](values, out)
+        _scan_single_tile[1, SCAN_THREADS, numba](values, out, limit)
         return
     tiles = (n + SCAN_TILE - 1) // SCAN_TILE
     totals = empty(tiles, np.int64, stream=stream)
-    _scan_tiles[tiles, SCAN_THREADS, numba](values, out, totals, shift)
+    _scan_tiles[tiles, SCAN_THREADS, numba](values, out, totals, shift, limit)
     if tiles > 1:
         inclusive_scan(totals, totals, stream)
-        _add_tile_offsets[tiles - 1, SCAN_THREADS, numba](out, totals, shift)
+        _add_tile_offsets[tiles - 1, SCAN_THREADS, numba](out, totals, shift, limit)
 
 
 def exclusive_offsets(counts, offsets, stream=None):
     """Write CSR ``offsets`` (length ``len(counts) + 1``) from integer ``counts``.
 
     ``offsets[0]`` is zero and ``offsets[i + 1]`` the sum of ``counts[:i + 1]``.
-    Up to one tile of counts takes a single kernel launch.
+    Up to one tile of counts takes a single kernel launch. Offsets saturate
+    at the largest value of their dtype, which marks an overflow.
     """
     stream = as_stream(stream)
     if 0 < counts.size <= SCAN_TILE:
         _scan_offsets_single_tile[1, SCAN_THREADS, numba_stream(stream)](
-            counts, offsets
+            counts, offsets, int(np.iinfo(offsets.dtype).max)
         )
         return
     inclusive_scan(counts, offsets, stream, shift=1)

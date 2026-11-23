@@ -53,8 +53,8 @@ class KDTree(TreeAdapter):
     Parameters
     ----------
     X : array_like or CUDA array, shape (n_samples, n_features)
-        Points to index: finite float32 or float64 coordinates. The tree keeps
-        this dtype, and queries must have the same one.
+        Points to index: finite real coordinates, stored as float32. Queries
+        and distances are float32 and indices and counts int32.
     metric : str, default="minkowski"
         One of :attr:`valid_metrics`. Only the Euclidean norm is supported for
         now: ``"euclidean"``, ``"l2"``, or ``"minkowski"`` and ``"p"`` with
@@ -98,9 +98,7 @@ class KDTree(TreeAdapter):
 
     def _queries(self, X):
         """Return validated 2-D query points."""
-        queries, batch_shape = as_queries(
-            X, self._engine.m, self._engine.dtype, flatten=False
-        )
+        queries, batch_shape = as_queries(X, self._engine.m, flatten=False)
         if len(batch_shape) != 1:
             raise ValueError(
                 f"X must be a 2-D array of shape (n_queries, {self._engine.m})"
@@ -137,9 +135,9 @@ class KDTree(TreeAdapter):
 
         Returns
         -------
-        distances : ndarray of the tree's dtype, shape (n_queries, k)
+        distances : ndarray of float32, shape (n_queries, k)
             Returned when ``return_distance`` is True.
-        indices : ndarray of intp, shape (n_queries, k)
+        indices : ndarray of int32, shape (n_queries, k)
             Equal distances are ordered by index.
         """
         k = check_positive_int(k, "k")
@@ -152,7 +150,6 @@ class KDTree(TreeAdapter):
         distances, indices, _ = self._host_result(
             *self._engine.nearest(queries, k, inf, sort=bool(sort_results), walk=walk)
         )
-        indices = indices.astype(np.intp, copy=False)
         return (distances, indices) if return_distance else indices
 
     def query_radius(
@@ -184,7 +181,7 @@ class KDTree(TreeAdapter):
 
         Returns
         -------
-        counts : ndarray of intp, shape (n_queries,)
+        counts : ndarray of int32, shape (n_queries,)
             When ``count_only`` is True.
         indices : ndarray of object, shape (n_queries,)
             Arrays of matching indices.
@@ -206,17 +203,17 @@ class KDTree(TreeAdapter):
         )
         if count_only:
             counts = self._engine.radius_counts(queries, radii, walk=walk)
-            return as_host(counts).astype(np.intp)
+            return as_host(counts)
         offsets, indices = self._engine.radius_lists(
             queries, radii, sort=True, walk=walk
         )
-        index_rows = _object_rows(offsets, indices.astype(np.intp, copy=False))
+        index_rows = _object_rows(offsets, indices)
         if not return_distance:
             return index_rows
         distances = self._engine.radius_distances(queries, offsets, indices)
         if sort_results:
             _sort_by_distance(offsets, indices, distances)
-            index_rows = _object_rows(offsets, indices.astype(np.intp, copy=False))
+            index_rows = _object_rows(offsets, indices)
         return index_rows, _object_rows(offsets, distances)
 
 

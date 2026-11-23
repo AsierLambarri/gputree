@@ -73,7 +73,7 @@ def device_view(tree, stream=None):
 
 def _device_queries(engine, X, stream):
     """Return validated queries as a device array."""
-    queries, _ = as_queries(X, engine.m, engine.dtype, flatten=True)
+    queries, _ = as_queries(X, engine.m, flatten=True)
     return ensure_device(queries, stream)
 
 
@@ -97,9 +97,9 @@ def device_query(
     tree : gputree tree
         The tree.
     X : array_like or CUDA array
-        Query points with the tree's dtype, read as rows of ``m`` coordinates.
-        Device coordinates must be finite; they are not checked to avoid a
-        synchronization.
+        Query points, read as rows of ``m`` coordinates and converted to
+        float32. Device coordinates must be finite; they are not checked to
+        avoid a synchronization.
     k, p, eps, distance_upper_bound
         As in :meth:`gputree.KDTree.query`.
     stream : optional
@@ -108,7 +108,7 @@ def device_query(
         default.
     out : tuple of CUDA arrays, optional
         Caller-owned ``(distances, indices, counts)`` of shapes ``(q, k)``,
-        ``(q, k)`` and ``(q,)``, with the tree's dtype, int64 and int64. They
+        ``(q, k)`` and ``(q,)``, of float32, int32 and int32. They
         must be writable, C-contiguous and must not overlap the queries.
     sort : bool, default=True
         Sort every row by distance, then original index. Otherwise the
@@ -153,16 +153,17 @@ def device_query_radius(
     tree : gputree tree
         The tree.
     X : array_like or CUDA array
-        Query points with the tree's dtype, read as rows of ``m`` coordinates.
+        Query points, read as rows of ``m`` coordinates and converted to
+        float32.
     r : float or floating array_like
         Radius, or one radius per query; the magnitude is used for ``p == 2``.
     p, eps
         As in :meth:`gputree.KDTree.query_radius`.
     stream : optional
         Stream for all work.
-    offsets : CUDA array of int64, shape (q + 1,), optional
+    offsets : CUDA array of int32, shape (q + 1,), optional
         Caller-owned offsets.
-    indices : CUDA array of int64, optional
+    indices : CUDA array of int32, optional
         Caller-owned output. Supplying it avoids reading the result size on
         the host. If it is too small, it is left untouched; ``offsets`` stays
         valid, and ``offsets[-1] > indices.size`` signals the overflow.
@@ -174,10 +175,10 @@ def device_query_radius(
 
     Returns
     -------
-    offsets : numba.cuda.devicearray.DeviceNDArray of int64, shape (q + 1,)
+    offsets : numba.cuda.devicearray.DeviceNDArray of int32, shape (q + 1,)
         Matches of query ``i`` are ``indices[offsets[i]:offsets[i + 1]]``;
         ``offsets[-1]`` is the total number of matches.
-    indices : numba.cuda.devicearray.DeviceNDArray of int64
+    indices : numba.cuda.devicearray.DeviceNDArray of int32
         Original indices of the matches.
     """
     engine = tree._engine

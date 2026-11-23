@@ -1213,8 +1213,8 @@ def _split_levels(source, top, depth, arrays, stream):
     totals = empty(chunks, np.int64, stream=stream)
     partials = empty((chunks, 2, source.shape[1], 2), np.uint64, stream=stream)
     buffers = [empty(source.shape, source.dtype, "F", stream=stream) for _ in range(2)]
-    id_buffers = [empty(n, np.int64, stream=stream) for _ in range(2)]
-    points, ids = source, arange(n, stream=stream)
+    id_buffers = [empty(n, np.int32, stream=stream) for _ in range(2)]
+    points, ids = source, arange(n, np.int32, stream=stream)
     launch_kernel(
         _setup_root, 1, 32, stream, *as_numba(lower, upper, split_axes, state), depth, n
     )
@@ -1285,7 +1285,7 @@ def build_tree(source, root_lower, root_upper, stream):
     Parameters
     ----------
     source : numba device array, shape (n, m)
-        Finite float32 or float64 coordinates. Not modified.
+        Finite float32 coordinates. Not modified.
     root_lower, root_upper : ndarray, shape (m,)
         Host bounding box of ``source``.
     stream : cuda.core.Stream
@@ -1334,7 +1334,7 @@ def build_tree(source, root_lower, root_upper, stream):
         )
     else:
         out_points = empty(source.shape, dtype, POINT_ORDER, stream=stream)
-        out_ids = empty(n, np.int64, stream=stream)
+        out_ids = empty(n, np.int32, stream=stream)
         if n:
             launch_kernel(
                 _build_small,

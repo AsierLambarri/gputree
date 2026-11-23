@@ -33,7 +33,7 @@ from ._device import (
 )
 from ._radius_search import RadiusSearchMixin
 from ._streams import StreamOrderingMixin
-from ._validation import as_points, check_disjoint, check_output
+from ._validation import FLOAT, INDEX, as_points, check_disjoint, check_output
 
 PICKLE_VERSION = 2
 
@@ -44,8 +44,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
     Parameters
     ----------
     data : array_like or CUDA array, shape (n, m)
-        Points to index: finite float32 or float64 coordinates. The tree keeps
-        this dtype; queries must have the same one.
+        Points to index: finite real coordinates, stored as float32.
     """
 
     def __init__(self, data):
@@ -107,7 +106,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
 
     @property
     def ids(self):
-        """Numba device array of int64: the original index of every stored point."""
+        """Numba device array of int32: the original index of every stored point."""
         return self.box_tree().ids
 
     @property
@@ -163,7 +162,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         Parameters
         ----------
         queries : numpy.ndarray or numba device array, shape (q, m)
-            Validated queries in the tree's dtype. NumPy input returns NumPy
+            Validated float32 queries. NumPy input returns NumPy
             output; device input returns Numba device arrays.
         k : int
             Number of neighbors.
@@ -181,17 +180,17 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
 
         Returns
         -------
-        distances : array of the tree dtype, shape (q, k)
-        indices : array of int64, shape (q, k)
+        distances : array of float32, shape (q, k)
+        indices : array of int32, shape (q, k)
             Missing neighbors have distance ``inf`` and index ``-1``.
-        counts : array of int64, shape (q,)
+        counts : array of int32, shape (q,)
         """
         stream = self.use_stream(stream)
         device_queries = ensure_device(queries, stream)
         distances, indices, counts = self._nearest_outputs(
             len(queries), k, out, device_queries, stream
         )
-        _stack_search.nearest(
+        scratch = _stack_search.nearest(
             self.box_tree(),
             device_queries,
             k,
@@ -203,7 +202,9 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
             sort=sort,
             walk=_stack_search.select_walk(walk, self.n, self.m, k),
         )
-        self.retain(stream, queries, device_queries, distances, indices, counts)
+        self.retain(
+            stream, queries, device_queries, distances, indices, counts, scratch
+        )
         if isinstance(queries, np.ndarray):
             return tuple(
                 to_host(array, stream) for array in (distances, indices, counts)
@@ -213,7 +214,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
     def _nearest_outputs(self, n_queries, k, out, queries, stream):
         """Allocate or validate the ``(distances, indices, counts)`` k-NN outputs."""
         shapes = ((n_queries, k), (n_queries, k), (n_queries,))
-        dtypes = (self.dtype, np.int64, np.int64)
+        dtypes = (FLOAT, INDEX, INDEX)
         if out is None:
             return tuple(
                 empty(shape, dtype, stream=stream)
@@ -239,18 +240,21 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
 
         The arrays stay on the host until a search needs them. Version 1
         states also hold the construction options and a bounding box, which
-        are ignored.
+        are ignored. Trees pickled with float64 coordinates or int64 indices
+        are converted to float32 and int32.
         """
         version, arrays = state[0], state[-1]
         if version not in (1, PICKLE_VERSION):
             raise ValueError(f"unsupported gputree pickle version {version}")
         arrays = [as_host(array) for array in arrays]
-        if version == 1:
-            # gputree 0.2 stored a heap: rebuild the box tree from its points.
-            points, ids = arrays[:2]
-            data = np.empty(points.shape, points.dtype)
+        points, ids = arrays[:2]
+        if version == 1 or points.dtype != FLOAT:
+            # gputree 0.2 stored a heap, and float64 trees split on float64
+            # values: rebuild the box tree from the float32 points.
+            data = np.empty(points.shape, FLOAT)
             data[ids] = points
             arrays = build_tree_host(data)
+        arrays = [arrays[0], arrays[1].astype(INDEX, copy=False), *arrays[2:]]
         self._install(host=tuple(arrays))
 
 

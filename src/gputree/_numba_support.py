@@ -31,7 +31,7 @@ from .kd_tree import KDTree
 
 
 class KDTreeNumbaType(types.Type):
-    """Numba type of :class:`gputree.KDTree` with float32 or float64 coordinates."""
+    """Numba type of :class:`gputree.KDTree`, whose coordinates are float32."""
 
     def __init__(self, dtype):
         """Create the type for coordinates of Numba type ``dtype``."""
@@ -95,15 +95,15 @@ def _box_tree(typ, value, c):
     return obj
 
 
-def _require_coordinates(value, name, dtype=None):
-    """Raise ``TypingError`` unless ``value`` is an array of float32 or float64.
+def _require_coordinates(value, name):
+    """Raise ``TypingError`` unless ``value`` is an array of real numbers.
 
-    With ``dtype``, the array must have exactly that dtype.
+    The tree converts them to float32.
     """
-    allowed = (types.float32, types.float64) if dtype is None else (dtype,)
-    if not isinstance(value, types.Array) or value.dtype not in allowed:
-        expected = " or ".join(str(item) for item in allowed)
-        raise TypingError(f"{name} must be an array of {expected}, got {value}")
+    if not isinstance(value, types.Array) or not isinstance(
+        value.dtype, types.Float | types.Integer
+    ):
+        raise TypingError(f"{name} must be an array of real numbers, got {value}")
 
 
 def _require_radii(r):
@@ -120,7 +120,7 @@ def _require_radii(r):
 def _construct(data):
     """Compile ``KDTree(...)`` inside ``@njit`` code as an object-mode call."""
     _require_coordinates(data, "data")
-    result_type = tree_type(data.dtype)
+    result_type = tree_type(types.float32)
 
     def implementation(data):
         """Build the tree in object mode."""
@@ -144,10 +144,10 @@ def _query(
     walk="auto",
 ):
     """Compile ``tree.query`` for ``@njit`` callers as an object-mode call."""
-    _require_coordinates(X, "queries", tree.dtype)
-    distance_type = types.Array(tree.dtype, 2, "C")
-    index_type = types.Array(types.int64, 2, "C")
-    count_type = types.Array(types.int64, 1, "C")
+    _require_coordinates(X, "queries")
+    distance_type = types.Array(types.float32, 2, "C")
+    index_type = types.Array(types.int32, 2, "C")
+    count_type = types.Array(types.int32, 1, "C")
 
     def implementation(
         tree,
@@ -175,9 +175,9 @@ def _query_radius(
     tree, X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False, walk="auto"
 ):
     """Compile ``tree.query_radius`` for ``@njit`` callers as an object-mode call."""
-    _require_coordinates(X, "queries", tree.dtype)
+    _require_coordinates(X, "queries")
     _require_radii(r)
-    rows_type = types.ListType(types.Array(types.int64, 1, "C"))
+    rows_type = types.ListType(types.Array(types.int32, 1, "C"))
 
     def implementation(
         tree,
@@ -220,5 +220,5 @@ def _object_mode_attribute(name, result_type):
         return implementation
 
 
-_object_mode_attribute("data", lambda tree: types.Array(tree.dtype, 2, "C"))
-_object_mode_attribute("idx", lambda tree: types.Array(types.int64, 1, "C"))
+_object_mode_attribute("data", lambda tree: types.Array(types.float32, 2, "C"))
+_object_mode_attribute("idx", lambda tree: types.Array(types.int32, 1, "C"))

@@ -35,6 +35,8 @@ experiments and reached only through these entry points.
 import math
 from functools import cache
 
+import numpy as np
+
 from numba import cuda, float32, from_dtype, int32, int64, uint32
 from numba.cuda import libdevice
 
@@ -44,7 +46,7 @@ from ._arithmetic import (
     narrow,
 )
 from ._box_tree import bucket_depth, leaf_count, leaf_depth
-from ._device import as_numba, launch_kernel
+from ._device import as_numba, empty, launch_kernel
 
 STACK_DEPTH = 30
 """Pending children per thread, as in cudaKDTree: enough for 2**30 buckets."""
@@ -59,7 +61,7 @@ LARGEST_KEY = 0x7FFFFFFFFFFFFFFF
 
 
 def _capacity(k):
-    """Return the per-thread heap slots for ``k`` neighbors (0: the output row)."""
+    """Return the per-thread heap slots for ``k`` neighbors (0: a scratch row)."""
     if k <= 16:
         return 16
     return 64 if k <= 64 else 0
@@ -595,6 +597,7 @@ def _k_nearest_kernel(dimensions, dtype, slots, sort, walk):
         depth,
         k,
         bound,
+        scratch,
         distances,
         indices,
         counts,
@@ -608,7 +611,7 @@ def _k_nearest_kernel(dimensions, dtype, slots, sort, walk):
         values = cuda.local.array(2, float32)
         rows = cuda.local.array(2, int32)
         if slots == 0:
-            keys = indices[query]  # the heap lives in the output row
+            keys = scratch[query]  # large heaps live in global memory
         else:
             keys = cuda.local.array(local_slots, int64)
         cutoff = float32(bound) * float32(bound)
@@ -1230,13 +1233,16 @@ def nearest(
 ):
     """Find the ``k`` nearest neighbors of every query with one thread each.
 
-    ``distances`` must have the tree's dtype. Rows are sorted by distance when
-    ``sort``; otherwise their order is unspecified. ``walk`` names one of
-    :data:`WALKS`, or is ``"warp"`` for the warp walk, which supports
-    ``k <= 32`` and always sorts.
+    ``distances`` are float32 and ``indices`` and ``counts`` int32. Rows are
+    sorted by distance when ``sort``; otherwise their order is unspecified.
+    ``walk`` names one of :data:`WALKS`, or is ``"warp"`` for the warp walk,
+    which supports ``k <= 32`` and always sorts.
+
+    Returns the temporary device buffer of the launch, or None; keep it alive
+    until the search finishes.
     """
     if not len(queries):
-        return
+        return None
     dimensions, dtype = queries.shape[1], queries.dtype
     if walk == "warp":
         if k > WARP:
@@ -1252,13 +1258,19 @@ def nearest(
             float(bound),
             *as_numba(distances, indices, counts),
         )
-        return
+        return None
+    scratch = None
     if k == 1:
         kernel = _closest_kernel(dimensions, dtype, walk)
         options = (float(bound),)
     else:
-        kernel = _k_nearest_kernel(dimensions, dtype, _capacity(k), sort, walk)
-        options = (int(k), float(bound))
+        slots = _capacity(k)
+        kernel = _k_nearest_kernel(dimensions, dtype, slots, sort, walk)
+        # Heaps of more than 64 keys do not fit in registers: they get int64
+        # rows in global memory, which the int32 indices cannot hold.
+        shape = (len(queries), k) if slots == 0 else (1, 1)
+        scratch = empty(shape, np.int64, stream=stream)
+        options = (int(k), float(bound), scratch)
     launch_kernel(
         kernel,
         _blocks(len(queries)),
@@ -1269,6 +1281,7 @@ def nearest(
         *options,
         *as_numba(distances, indices, counts),
     )
+    return scratch
 
 
 def count(index, queries, radii, counts, stream, walk="stack"):

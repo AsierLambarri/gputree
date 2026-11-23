@@ -11,7 +11,20 @@
   raises `ValueError`), and `"auto"` picks one from the tree's size and
   dimension and from `k`.
 
+### Changed
+
+- float32 and int32 throughout. Points, queries and radii of any real dtype
+  are converted to float32 (float64 trees are gone); every result is float32
+  (distances, `data`) or int32 (indices, counts, `idx`, radius offsets) in
+  Python, `@njit`, scikit-learn and `gputree.cuda`. Device output buffers
+  passed with `out=`, `offsets=` or `indices=` must be int32 where they were
+  int64. Pickled float64 trees are converted on load.
+
 ### Performance
+
+At 1M points and 1M queries (3D, RTX 4060, host in and out):
+`query(k=16)` takes 41 ms instead of 50, as its results shrink from 200 to
+136 MB.
 
 The public calls used the stack walk in 0.5. With `"auto"`, heavy work
 moves to the warp walk: on an RTX 4060, k-NN with `k = 16` and radius

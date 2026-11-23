@@ -7,7 +7,7 @@ Host results are wrapped in Numba typed lists, as numba-kdtree returns them.
 import math
 
 import numpy as np
-from numba import cuda, float32, int64, njit, prange, types
+from numba import cuda, float32, int32, njit, prange, types
 from numba.typed import List
 
 from ._arithmetic import coordinate_squared_distance
@@ -17,7 +17,7 @@ SORT_TILE = 2048
 """Longest row sorted in shared memory; longer rows are sorted in place."""
 
 SORT_THREADS = 256
-LARGEST = 0x7FFFFFFFFFFFFFFF
+LARGEST = 0x7FFFFFFF
 
 
 @cuda.jit(cache=True)
@@ -32,7 +32,7 @@ def _sort_short_rows(offsets, indices):
     length = offsets[row + 1] - start
     if length <= 1 or length > 32:
         return
-    value = indices[start + lane] if lane < length else int64(LARGEST)
+    value = indices[start + lane] if lane < length else int32(LARGEST)
     width = 2
     while width <= 32:
         stride = width // 2
@@ -77,7 +77,7 @@ def _sort_in_place(values, length):
 @cuda.jit(cache=True)
 def _sort_long_rows(offsets, indices):
     """Sort every row of more than 32 entries with one block."""
-    tile = cuda.shared.array(SORT_TILE, int64)
+    tile = cuda.shared.array(SORT_TILE, int32)
     row = cuda.blockIdx.x
     start = offsets[row]
     length = offsets[row + 1] - start
@@ -135,10 +135,10 @@ def match_distances(points, queries, offsets, indices, distances, stream):
 
 @njit(parallel=True, cache=True)
 def rows_to_list(flat, offsets):
-    """Split CSR rows into a Numba typed list of int64 arrays."""
+    """Split CSR rows into a Numba typed list of int32 arrays."""
     n_rows = len(offsets) - 1
-    rows = List.empty_list(types.int64[::1], allocated=n_rows)
-    empty = np.empty(0, dtype=np.int64)
+    rows = List.empty_list(types.int32[::1], allocated=n_rows)
+    empty = np.empty(0, dtype=np.int32)
     for _ in range(n_rows):
         rows.append(empty)
     for query in prange(n_rows):
@@ -148,8 +148,8 @@ def rows_to_list(flat, offsets):
 
 @njit(cache=True)
 def counts_to_list(counts):
-    """Wrap every count in a one-element int64 array, as numba-kdtree does."""
-    rows = List.empty_list(types.int64[::1])
+    """Wrap every count in a one-element int32 array, as numba-kdtree does."""
+    rows = List.empty_list(types.int32[::1])
     for count in counts:
-        rows.append(np.array([count], dtype=np.int64))
+        rows.append(np.array([count], dtype=np.int32))
     return rows

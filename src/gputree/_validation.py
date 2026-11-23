@@ -64,15 +64,24 @@ def check_upper_bound(distance_upper_bound, p):
     return abs(bound) if p == 2.0 else bound
 
 
-COORDINATE_DTYPES = (np.dtype(np.float32), np.dtype(np.float64))
-"""The coordinate types a tree supports; its dtype is kept everywhere."""
+FLOAT = np.dtype(np.float32)
+"""The type of every coordinate, radius and distance gputree stores or returns."""
+
+INDEX = np.dtype(np.int32)
+"""The type of every index, count and offset gputree stores or returns."""
+
+INDEX_MAX = int(np.iinfo(INDEX).max)
+"""Largest index, count or offset: trees and results are limited to it."""
 
 
 def check_coordinate_dtype(dtype, name):
-    """Return ``dtype`` if it is float32 or float64, else raise ``TypeError``."""
+    """Raise ``TypeError`` unless ``dtype`` is a real (float or integer) type.
+
+    Such coordinates are converted to float32.
+    """
     dtype = np.dtype(dtype)
-    if dtype not in COORDINATE_DTYPES:
-        raise TypeError(f"{name} must be float32 or float64, got {dtype}")
+    if dtype.kind not in "fiu":
+        raise TypeError(f"{name} must hold real numbers, got {dtype}")
     return dtype
 
 
@@ -87,15 +96,16 @@ def _as_array(values):
 
 
 def as_points(data):
-    """Return source coordinates as a C-contiguous array of their own dtype.
+    """Return source coordinates as a C-contiguous float32 array.
 
     NumPy input gives a NumPy array and CUDA input a Numba device array. Finiteness
-    is checked during construction, together with the bounding box.
+    is checked during construction, together with the bounding box; values too
+    large for float32 become infinite and fail that check.
 
     Raises
     ------
     TypeError
-        If the coordinates are not float32 or float64.
+        If the coordinates are not real numbers.
     ValueError
         If the array is not two-dimensional with at least one column.
     """
@@ -103,11 +113,16 @@ def as_points(data):
     check_coordinate_dtype(array.dtype, "data")
     if array.ndim != 2 or array.shape[1] == 0:
         raise ValueError(f"data must have shape (n, m) with m > 0, got {array.shape}")
-    return ascontiguous(array) if device else np.ascontiguousarray(array)
+    if array.shape[0] > INDEX_MAX:
+        raise OverflowError(f"trees hold at most {INDEX_MAX} points")
+    if device:
+        return ascontiguous(array, dtype=FLOAT)
+    with np.errstate(over="ignore"):
+        return np.ascontiguousarray(array, dtype=FLOAT)
 
 
-def as_queries(X, dimensions, dtype, *, flatten):
-    """Return query points as a 2-D array that stays where it was.
+def as_queries(X, dimensions, dtype=FLOAT, *, flatten):
+    """Return query points as a 2-D float32 array that stays where it was.
 
     Parameters
     ----------
@@ -115,9 +130,9 @@ def as_queries(X, dimensions, dtype, *, flatten):
         Query coordinates.
     dimensions : int
         Number of coordinates per point.
-    dtype : numpy.dtype
-        Coordinate type of the tree. The queries must have exactly this
-        dtype; they are never converted.
+    dtype : numpy.dtype, default=float32
+        Coordinate type of the tree. Real queries of any other type are
+        converted to it.
     flatten : bool
         If True, reshape any array whose size is a multiple of
         ``dimensions`` into rows, as numba-kdtree does. Otherwise the last
@@ -133,10 +148,7 @@ def as_queries(X, dimensions, dtype, *, flatten):
         Shape of the input without its last axis.
     """
     device, array = _as_array(X)
-    if array.dtype != dtype:
-        raise TypeError(
-            f"queries must have the tree's dtype {dtype}, got {array.dtype}"
-        )
+    check_coordinate_dtype(array.dtype, "queries")
     if flatten:
         if array.size % dimensions:
             raise ValueError(
@@ -152,9 +164,10 @@ def as_queries(X, dimensions, dtype, *, flatten):
             )
         batch_shape = array.shape[:-1]
     if device:
-        queries = ascontiguous(array).reshape(-1, dimensions)
+        queries = ascontiguous(array, dtype=dtype).reshape(-1, dimensions)
     else:
-        queries = np.ascontiguousarray(array).reshape(-1, dimensions)
+        with np.errstate(over="ignore"):
+            queries = np.ascontiguousarray(array, dtype=dtype).reshape(-1, dimensions)
     if not device and not np.isfinite(queries).all():
         raise ValueError("queries must contain only finite coordinates")
     return queries, batch_shape
@@ -162,7 +175,7 @@ def as_queries(X, dimensions, dtype, *, flatten):
 
 @cuda.jit(cache=True)
 def _normalize_radii(source, mode, out):
-    """Convert radii to float64: absolute values (1), NaN for negatives (2) or as is."""
+    """Convert radii to float32: absolute values (1), NaN for negatives (2) or as is."""
     for position in range(cuda.grid(1), out.size, cuda.gridsize(1)):
         value = float(source[position])
         if mode == 1:
@@ -173,13 +186,13 @@ def _normalize_radii(source, mode, out):
 
 
 def as_radii(r, batch_shape, p, *, device, keep_sign=False, stream=None):
-    """Broadcast radii to the query batch as float64 values on the host or device.
+    """Broadcast radii to the query batch as float32 values on the host or device.
 
-    Radii may be Python numbers or floating arrays of any precision; float32
-    values convert to float64 exactly. Integer, boolean and complex arrays
-    are rejected. The magnitude is used for the Euclidean norm, like
-    numba-kdtree. With ``keep_sign``, negative radii match nothing instead,
-    like scikit-learn; they become NaN, which every search treats as empty.
+    Radii may be Python numbers or floating arrays of any precision. Integer,
+    boolean and complex arrays are rejected. The magnitude is used for the
+    Euclidean norm, like numba-kdtree. With ``keep_sign``, negative radii match
+    nothing instead, like scikit-learn; they become NaN, which every search
+    treats as empty.
     Device radii of the batch's size stay on the device; anything else is
     prepared on the host and uploaded on ``stream`` when ``device`` is set.
     """
@@ -191,7 +204,7 @@ def as_radii(r, batch_shape, p, *, device, keep_sign=False, stream=None):
     mode = 2 if keep_sign else int(p == 2.0)
     if device and is_device_array(r) and r.size == int(np.prod(batch_shape)):
         source = ascontiguous(r, stream).reshape(-1)
-        radii = empty(source.size, np.float64, stream=stream)
+        radii = empty(source.size, FLOAT, stream=stream)
         launch(
             _normalize_radii,
             source.size,
@@ -203,7 +216,8 @@ def as_radii(r, batch_shape, p, *, device, keep_sign=False, stream=None):
         return radii
     if is_device_array(r):
         r = as_host(r)
-    radii = np.broadcast_to(np.asarray(r, dtype=np.float64), batch_shape)
+    with np.errstate(over="ignore"):
+        radii = np.broadcast_to(np.asarray(r, dtype=FLOAT), batch_shape)
     radii = np.ascontiguousarray(radii).reshape(-1)
     if keep_sign:
         radii = np.where(radii < 0, np.nan, radii)

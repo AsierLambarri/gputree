@@ -27,8 +27,9 @@ class KDTree(TreeAdapter):
     Parameters
     ----------
     data : array_like or CUDA array, shape (n, m)
-        Points to index: finite float32 or float64 coordinates. The tree keeps
-        this dtype everywhere; other dtypes raise ``TypeError``.
+        Points to index: finite real coordinates. They are stored as float32,
+        and every query, radius and distance is float32; indices and counts
+        are int32.
 
     See Also
     --------
@@ -36,10 +37,9 @@ class KDTree(TreeAdapter):
 
     Notes
     -----
-    Results are exact: distances are evaluated in float64 and equal distances
-    are ordered by original index. numba-kdtree evaluates float32 trees in
-    float32, so the two can disagree for points within rounding error of a
-    radius or of a tie.
+    Squared distances are evaluated in float32 with fused multiply-adds and
+    equal distances are ordered by original index, so results can differ from
+    numba-kdtree's for points within rounding error of a radius or of a tie.
 
     Examples
     --------
@@ -63,7 +63,7 @@ class KDTree(TreeAdapter):
 
     @property
     def idx(self):
-        """ndarray of int64, shape (n,): the original index of every stored point."""
+        """ndarray of int32, shape (n,): the original index of every stored point."""
         return self._engine.host_arrays()[1].copy()
 
     @property
@@ -86,7 +86,7 @@ class KDTree(TreeAdapter):
         Parameters
         ----------
         X : array_like or CUDA array
-            Query points with the tree's dtype. Any array whose size is a
+            Query points, converted to float32. Any array whose size is a
             multiple of ``m`` is read as rows of ``m`` coordinates.
         k : int, default=1
             Number of neighbors.
@@ -108,18 +108,18 @@ class KDTree(TreeAdapter):
         Returns
         -------
         distances : ndarray, shape (queries, k)
-            Distances in the tree's dtype; ``inf`` for missing neighbors.
-        indices : ndarray of int64, shape (queries, k)
+            float32 distances; ``inf`` for missing neighbors.
+        indices : ndarray of int32, shape (queries, k)
             Original indices; ``-1`` for missing neighbors. Equal distances are
             ordered by index.
-        counts : ndarray of int64, shape (queries,)
+        counts : ndarray of int32, shape (queries,)
             Number of neighbors found.
         """
         k = check_positive_int(k, "k")
         p = check_p(p)
         check_eps(eps)
         bound = check_upper_bound(distance_upper_bound, p)
-        queries, _ = as_queries(X, self._engine.m, self._engine.dtype, flatten=True)
+        queries, _ = as_queries(X, self._engine.m, flatten=True)
         results = self._engine.nearest(
             queries, k, bound, sort=bool(return_sorted), walk=walk
         )
@@ -153,7 +153,7 @@ class KDTree(TreeAdapter):
         Parameters
         ----------
         X : array_like or CUDA array
-            Query points with the tree's dtype, read as in :meth:`query`.
+            Query points, read and converted as in :meth:`query`.
         r : float or array_like
             Radius, or one radius per query. The magnitude is used for
             ``p == 2``.
@@ -173,15 +173,13 @@ class KDTree(TreeAdapter):
 
         Returns
         -------
-        numba.typed.List of ndarray of int64
+        numba.typed.List of ndarray of int32
             The original indices within the radius of every query, or a
             one-element array with their number if ``return_length``.
         """
         p = check_p(p)
         check_eps(eps)
-        queries, batch_shape = as_queries(
-            X, self._engine.m, self._engine.dtype, flatten=True
-        )
+        queries, batch_shape = as_queries(X, self._engine.m, flatten=True)
         radii = as_radii(r, batch_shape, p, device=is_device_array(queries))
         if return_length:
             counts = as_host(self._engine.radius_counts(queries, radii, walk=walk))

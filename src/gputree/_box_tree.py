@@ -50,7 +50,7 @@ Attributes
 ----------
 points : array, shape (n, m)
     Coordinates in leaf order.
-indices : int64 array, shape (n,)
+indices : int32 array, shape (n,)
     Original index of every stored point.
 lower, upper : arrays, shape (m, >= 2 * leaf_count(n))
     Box corners of every node down to the leaves, numbered from one.
@@ -167,7 +167,7 @@ def build_tree_host(points):
     Returns
     -------
     packed : ndarray, shape (n, m)
-    ids : ndarray of int64, shape (n,)
+    ids : ndarray of int32, shape (n,)
     lower, upper : ndarray, shape (m, 2 * leaves)
     split_axes : ndarray of int32, shape (buckets,)
     split_values : ndarray, shape (buckets,)
@@ -179,7 +179,7 @@ def build_tree_host(points):
     upper = np.full((dimensions, 2 * leaves), -np.inf, dtype=points.dtype)
     split_axes = np.zeros(leaves, dtype=np.int32)
     split_values = np.zeros(leaves, dtype=points.dtype)
-    order = np.arange(n)
+    order = np.arange(n).astype(np.int32)
     for node in range(1, 2 * leaves if n else 1):
         level = node_level(node)
         start, stop = node_rows(node, level, depth, n)

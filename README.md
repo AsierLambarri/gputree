@@ -77,24 +77,27 @@ quickly.
 
 ## Coordinate types
 
-Coordinates must be float32 or float64. Anything else (integers, booleans,
-complex numbers, float16) raises `TypeError`; nothing is converted silently.
-The tree keeps the dtype of its data everywhere:
+gputree works in float32 and int32 throughout. Points and queries may be
+any real (float or integer) arrays, on the host or the device, and are
+converted to float32; radii may be Python numbers or floating arrays of any
+precision and are converted to float32. Values too large for float32 become
+infinite and are rejected as non-finite. Booleans and complex numbers raise
+`TypeError`.
 
-- queries must have the tree's dtype;
-- returned distances and `data` have the tree's dtype;
-- radii may be Python numbers or floating arrays of any precision.
-
-In `@njit` code, a wrong dtype is a compile-time `TypingError`.
+Everything returned is float32 (`data`, distances) or int32 (indices,
+counts, `idx`, radius offsets), on every interface: Python, `@njit`,
+scikit-learn and `gputree.cuda`. Trees hold at most 2**31 - 1 points, and a
+radius search returns at most 2**31 - 2 matches; more raises
+`OverflowError`. Pickles of float64 trees from earlier versions are
+converted on load.
 
 ## Results
 
 The searches are a port of cudaKDTree's stack-based traversal and use its
 arithmetic, as numba-kdtree does for float32 trees:
 
-- Points are ranked by their squared Euclidean distance, computed in the
-  coordinates' precision and rounded to float32, also for float64 trees, as
-  cudaKDTree does with double points. Reported distances are the square
+- Points are ranked by their squared Euclidean distance, computed in
+  float32 with fused multiply-adds. Reported distances are the square
   roots.
 - Equal distances come in tree order. A point exactly at
   `distance_upper_bound` does not count.
@@ -147,7 +150,7 @@ tree, rows = neighbors(points, 0.01)
   returns `(distances, indices, counts)` with shapes `(q, k)`, `(q, k)` and
   `(q,)`. Missing neighbors are `inf` and `-1`.
 - `query_radius(X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False)`
-  returns a Numba typed list of int64 arrays. `return_length` gives
+  returns a Numba typed list of int32 arrays. `return_length` gives
   one-element arrays with the counts. Without `return_sorted=True`, the order
   within a row is unspecified.
 - `query_parallel` and `query_radius_parallel` are aliases, since every query
@@ -181,10 +184,10 @@ from gputree.sklearn import KDTree as SklearnKDTree
 counts = SklearnKDTree(points).query_radius(points[:5], 0.05, count_only=True)
 ```
 
-It keeps the coordinates' dtype and supports `query` (with `sort_results`)
-and `query_radius`, but not kernel density or two-point correlation. Only
-the Euclidean metric is supported for now: `"euclidean"`, `"l2"`, or
-`"minkowski"` and `"p"` with `p = 2`.
+It returns float32 distances and int32 indices and supports `query` (with
+`sort_results`) and `query_radius`, but not kernel density or two-point
+correlation. Only the Euclidean metric is supported for now: `"euclidean"`,
+`"l2"`, or `"minkowski"` and `"p"` with `p = 2`.
 
 ## Device-resident batches
 
@@ -205,7 +208,7 @@ CuPy, PyTorch, ...). Results are Numba device arrays; `cupy.asarray(result)`
 converts one without copying. Without a `stream`, work runs on the legacy default
 stream. Device coordinates are not checked for NaN, to avoid a
 synchronization. Pass `out=(distances, indices, counts)` to reuse buffers.
-Radius results are CSR arrays: int64 `offsets` with one entry per query plus a
+Radius results are CSR arrays: int32 `offsets` with one entry per query plus a
 terminal entry holding the total, and the matching `indices`. If you supply an
 `indices` buffer that is too small, it is left untouched; `offsets` stays
 valid and `offsets[-1] > len(indices)` signals the overflow. k-NN rows are

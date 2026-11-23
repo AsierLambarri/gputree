@@ -20,7 +20,7 @@ from ._device import (
     to_host,
 )
 from ._results import match_distances, rows_to_list, sort_rows
-from ._validation import check_disjoint, check_output
+from ._validation import INDEX, INDEX_MAX, check_disjoint, check_output
 
 
 class RadiusSearchMixin:
@@ -43,7 +43,7 @@ class RadiusSearchMixin:
 
     def _count_device(self, queries, radii, stream, walk):
         """Count radius matches of device queries into a new device array."""
-        counts = empty(len(queries), np.int64, stream=stream)
+        counts = empty(len(queries), INDEX, stream=stream)
         _stack_search.count(
             self.box_tree(), queries, radii, counts, stream, walk=self._walk(walk)
         )
@@ -63,14 +63,14 @@ class RadiusSearchMixin:
         return to_host(offsets, stream, sync=False), to_host(indices, stream)
 
     def radius_rows(self, queries, radii, *, sort=False, walk="auto"):
-        """List radius matches as a Numba typed list of int64 arrays on the host."""
+        """List radius matches as a Numba typed list of int32 arrays on the host."""
         device_offsets, device_indices = self.radius_csr(
             queries, radii, sort=sort, walk=walk
         )
         stream = as_stream()
         offsets = to_host(device_offsets, stream, sync=False)
         # Rows are copied out below, so one pinned buffer is reused by every call.
-        indices = pinned_staging(np.int64, device_indices.size)
+        indices = pinned_staging(INDEX, device_indices.size)
         to_host(device_indices, stream, out=indices)
         return rows_to_list(indices, offsets)
 
@@ -89,10 +89,11 @@ class RadiusSearchMixin:
 
         With a caller-provided ``indices`` buffer, counting, scanning and
         filling run without a host synchronization unless ``sort`` is set.
+        Offsets are int32: more than ``INDEX_MAX - 1`` matches saturate
+        ``offsets[-1]`` at ``INDEX_MAX``, which raises ``OverflowError`` when
+        the total is read and otherwise leaves ``indices`` untouched.
         """
         n_queries = len(queries)
-        if n_queries and self.n > np.iinfo(np.int64).max // n_queries:
-            raise OverflowError("the largest possible result exceeds int64 offsets")
         stream = self.use_stream(stream)
         device_queries = ensure_device(queries, stream)
         device_radii = ensure_device(radii, stream)
@@ -102,7 +103,7 @@ class RadiusSearchMixin:
         counts = self._count_device(device_queries, device_radii, stream, walk)
         exclusive_offsets(counts, offsets, stream)
         if indices is None:
-            indices = empty(_total(offsets, stream), np.int64, stream=stream)
+            indices = empty(_total(offsets, stream), INDEX, stream=stream)
         _stack_search.fill(
             self.box_tree(),
             device_queries,
@@ -152,8 +153,14 @@ class RadiusSearchMixin:
 
 
 def _total(offsets, stream):
-    """Return the last CSR offset, the number of matches, read on the host."""
-    return int(last_item(offsets, stream))
+    """Return the last CSR offset, the number of matches, read on the host.
+
+    Raises ``OverflowError`` when the offsets saturated.
+    """
+    total = int(last_item(offsets, stream))
+    if total >= INDEX_MAX:
+        raise OverflowError(f"radius searches return at most {INDEX_MAX - 1} matches")
+    return total
 
 
 def _csr_outputs(n_queries, queries, offsets, indices, stream):
@@ -164,13 +171,13 @@ def _csr_outputs(n_queries, queries, offsets, indices, stream):
     """
     caller_offsets = offsets is not None
     if caller_offsets:
-        offsets = check_output(offsets, (n_queries + 1,), np.int64)
+        offsets = check_output(offsets, (n_queries + 1,), INDEX)
     else:
-        offsets = empty(n_queries + 1, np.int64, stream=stream)
+        offsets = empty(n_queries + 1, INDEX, stream=stream)
     if indices is not None:
         if not hasattr(indices, "__cuda_array_interface__") or len(indices.shape) != 1:
             raise ValueError("indices must be a one-dimensional CUDA buffer")
-        indices = check_output(indices, indices.shape, np.int64)
+        indices = check_output(indices, indices.shape, INDEX)
         check_disjoint(queries, offsets, indices)
     elif caller_offsets:
         check_disjoint(queries, offsets)
