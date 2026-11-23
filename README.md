@@ -152,7 +152,9 @@ tree, rows = neighbors(points, 0.01)
 - `query_radius(X, r, p=2.0, eps=0.0, return_sorted=False, return_length=False)`
   returns a Numba typed list of int32 arrays. `return_length` gives
   one-element arrays with the counts. Without `return_sorted=True`, the order
-  within a row is unspecified.
+  within a row is unspecified. The rows are views of one array per call:
+  writing to a row changes only that row, and any row you keep keeps the
+  whole call's result in memory (copy it to keep it alone).
 - `query_parallel` and `query_radius_parallel` are aliases, since every query
   already runs in parallel.
 - Attributes: `data`, `idx`, `size`.

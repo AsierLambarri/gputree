@@ -12,11 +12,11 @@ import numpy as np
 from . import _stack_search
 from ._device import (
     as_stream,
+    download,
     empty,
     ensure_device,
     exclusive_offsets,
     last_item,
-    pinned_staging,
     to_host,
 )
 from ._results import match_distances, rows_to_list, sort_rows
@@ -63,15 +63,16 @@ class RadiusSearchMixin:
         return to_host(offsets, stream, sync=False), to_host(indices, stream)
 
     def radius_rows(self, queries, radii, *, sort=False, walk="auto"):
-        """List radius matches as a Numba typed list of int32 arrays on the host."""
+        """List radius matches as a Numba typed list of int32 arrays on the host.
+
+        The rows are views of one host array per call, which they keep alive.
+        """
         device_offsets, device_indices = self.radius_csr(
             queries, radii, sort=sort, walk=walk
         )
         stream = as_stream()
         offsets = to_host(device_offsets, stream, sync=False)
-        # Rows are copied out below, so one pinned buffer is reused by every call.
-        indices = pinned_staging(INDEX, device_indices.size)
-        to_host(device_indices, stream, out=indices)
+        indices = download(device_indices, stream)
         return rows_to_list(indices, offsets)
 
     def radius_csr(

@@ -6,8 +6,7 @@ Host results are wrapped in Numba typed lists, as numba-kdtree returns them.
 
 import math
 
-import numpy as np
-from numba import cuda, float32, int32, njit, prange, types
+from numba import cuda, float32, int32, njit, types
 from numba.typed import List
 
 from ._arithmetic import coordinate_squared_distance
@@ -133,23 +132,27 @@ def match_distances(points, queries, offsets, indices, distances, stream):
         )
 
 
-@njit(parallel=True, cache=True)
+@njit(cache=True)
 def rows_to_list(flat, offsets):
-    """Split CSR rows into a Numba typed list of int32 arrays."""
+    """Split CSR rows into a Numba typed list of int32 views of ``flat``.
+
+    Rows do not overlap, so writing to one never changes another. Every row
+    keeps ``flat`` alive, which must not be reused while any row lives.
+    """
     n_rows = len(offsets) - 1
     rows = List.empty_list(types.int32[::1], allocated=n_rows)
-    empty = np.empty(0, dtype=np.int32)
-    for _ in range(n_rows):
-        rows.append(empty)
-    for query in prange(n_rows):
-        rows[query] = flat[offsets[query] : offsets[query + 1]].copy()
+    for query in range(n_rows):
+        rows.append(flat[offsets[query] : offsets[query + 1]])
     return rows
 
 
 @njit(cache=True)
 def counts_to_list(counts):
-    """Wrap every count in a one-element int32 array, as numba-kdtree does."""
-    rows = List.empty_list(types.int32[::1])
-    for count in counts:
-        rows.append(np.array([count], dtype=np.int32))
+    """Wrap every count in a one-element int32 view of ``counts``, as numba-kdtree.
+
+    ``counts`` is kept alive by the rows and must not be reused.
+    """
+    rows = List.empty_list(types.int32[::1], allocated=len(counts))
+    for query in range(len(counts)):
+        rows.append(counts[query : query + 1])
     return rows

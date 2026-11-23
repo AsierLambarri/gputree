@@ -175,7 +175,9 @@ class KDTree(TreeAdapter):
         -------
         numba.typed.List of ndarray of int32
             The original indices within the radius of every query, or a
-            one-element array with their number if ``return_length``.
+            one-element array with their number if ``return_length``. The
+            arrays are views of one array per call: writing to one changes
+            only that one, and keeping any of them keeps the whole result.
         """
         p = check_p(p)
         check_eps(eps)

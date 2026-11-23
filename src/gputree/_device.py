@@ -8,6 +8,9 @@
   accepts ``None``, Numba, CuPy, PyTorch or ``cuda.core`` streams, objects
   with ``__cuda_stream__`` and raw handles. ``None`` selects the legacy
   default stream (handle 0), which synchronizes with every blocking stream.
+* Host results that are large come in pinned memory lent by a pool
+  (:func:`download`); a block is reused only after every array viewing it
+  has been freed.
 * Everything else (fill, gather, scatter, prefix sum, ...) is a small Numba
   kernel, cached on disk, so no other GPU library is needed. Any object that
   implements the CUDA Array Interface is accepted as input.
@@ -16,6 +19,7 @@
 import contextlib
 import ctypes
 import threading
+import weakref
 
 import cuda.core as core
 import numpy as np
@@ -280,22 +284,141 @@ def ensure_device(array, stream=None):
     return to_device(array, stream)
 
 
-_staging = threading.local()
+# Pinned host memory ------------------------------------------------------------------
+
+PINNED_LIMIT = 1 << 30
+"""Most host memory, in bytes, that results keep pinned, lent and cached together."""
+
+PINNED_MINIMUM = 1 << 20
+"""Results smaller than this many bytes go to ordinary memory."""
 
 
-def pinned_staging(dtype, count):
-    """Return a reusable pinned host array of ``count`` items per thread.
+def _size_class(nbytes):
+    """Round ``nbytes`` up to one of eight sizes per power of two."""
+    step = 1 << max(nbytes.bit_length() - 4, 0)
+    return -(-nbytes // step) * step
 
-    The same memory is handed out on every call, so copy results out before
-    asking for it again.
+
+class _LentBlock:
+    """The owner of a pinned block lent to one host array.
+
+    NumPy makes it the base of the array it backs, every view of that array
+    refers back to the array, and Numba arrays sliced from it hold the array.
+    So the owner, and with it the block, is freed only once nothing can read
+    the block any more.
     """
-    nbytes = max(int(count) * np.dtype(dtype).itemsize, 1)
-    buffer = getattr(_staging, "buffer", None)
-    if buffer is None or buffer.nbytes < nbytes:
-        grown = 0 if buffer is None else 2 * buffer.nbytes
-        buffer = cuda.pinned_array(max(nbytes, grown), np.uint8)
-        _staging.buffer = buffer
-    return buffer[: int(count) * np.dtype(dtype).itemsize].view(dtype)
+
+    __slots__ = ("__array_interface__", "__weakref__")
+
+    def __init__(self, address, shape, dtype):
+        """Describe ``shape`` items of ``dtype`` at the host ``address``."""
+        self.__array_interface__ = {
+            "version": 3,
+            "shape": shape,
+            "typestr": dtype.str,
+            "data": (address, False),
+        }
+
+
+class PinnedPool:
+    """Pinned host blocks that are lent to results and reused once freed.
+
+    A block is lent to exactly one host array and comes back when that array
+    and every view of it have been garbage-collected, after the copy into it
+    has finished; only then can it be lent again. At most ``limit`` bytes are
+    pinned at once, counting lent and cached blocks; past that, results get
+    ordinary memory.
+    """
+
+    def __init__(self, limit=PINNED_LIMIT):
+        """Create an empty pool that pins at most ``limit`` bytes."""
+        self.limit = limit
+        self._free = {}
+        self._pinned = 0
+        # Blocks come back from garbage collection, which may run inside
+        # ``empty`` on the same thread: the lock must be reentrant.
+        self._lock = threading.RLock()
+
+    @property
+    def pinned_bytes(self):
+        """int: bytes pinned now, lent and cached."""
+        return self._pinned
+
+    def empty(self, shape, dtype):
+        """Return an uninitialized C-ordered host array and the list of its copies.
+
+        Append an event recorded after every copy into the array to the
+        list: a pinned block is not lent again before those events complete.
+        Small or oversized requests get an ordinary NumPy array.
+        """
+        dtype = np.dtype(dtype)
+        shape = tuple(int(extent) for extent in shape)
+        nbytes = int(np.prod(shape, dtype=np.int64)) * dtype.itemsize
+        copies = []
+        block = self._lend(nbytes) if nbytes >= PINNED_MINIMUM else None
+        if block is None:
+            return np.empty(shape, dtype), copies
+        owner = _LentBlock(block.ctypes.data, shape, dtype)
+        finalizer = weakref.finalize(owner, self._give_back, block, copies)
+        finalizer.atexit = False
+        return np.asarray(owner), copies
+
+    def _lend(self, nbytes):
+        """Return a cached or new pinned block of at least ``nbytes``, or None."""
+        size = _size_class(nbytes)
+        with self._lock:
+            cached = self._free.get(size)
+            if cached:
+                return cached.pop()
+            while self._pinned + size > self.limit and self._evict():
+                pass
+            if self._pinned + size > self.limit:
+                return None
+            self._pinned += size
+        try:
+            return cuda.pinned_array(size, np.uint8)
+        except Exception:
+            with self._lock:
+                self._pinned -= size
+            return None
+
+    def _evict(self):
+        """Free one cached block, the largest; return False if none is cached."""
+        sizes = [size for size, blocks in self._free.items() if blocks]
+        if not sizes:
+            return False
+        largest = max(sizes)
+        self._free[largest].pop()
+        self._pinned -= largest
+        return True
+
+    def _give_back(self, block, copies):
+        """Cache a block whose array was freed, once the copies into it finished."""
+        try:
+            for event in copies:
+                event.sync()
+        except Exception:  # noqa: BLE001  (shutdown: the block is simply dropped)
+            return
+        with self._lock:
+            self._free.setdefault(block.size, []).append(block)
+
+
+_pinned_pool = PinnedPool()
+
+
+def download(array, stream=None):
+    """Copy a C-contiguous device array into a new host array, pinned if possible.
+
+    The result owns its memory for as long as it or any view of it lives;
+    the pool reuses a pinned block only after that and after the copy.
+    """
+    stream = as_stream(stream)
+    array = as_device_array(array)
+    out, copies = _pinned_pool.empty(array.shape, array.dtype)
+    to_host(array, stream, out=out, sync=False)
+    copies.append(record(stream))
+    stream.sync()
+    return out
 
 
 def to_host(array, stream=None, out=None, *, sync=True):
@@ -306,8 +429,7 @@ def to_host(array, stream=None, out=None, *, sync=True):
     array : CUDA array
     stream : optional
     out : numpy.ndarray, optional
-        Destination of the same shape and dtype, for example from
-        :func:`pinned_staging`; a new array by default.
+        Destination of the same shape and dtype; a new array by default.
     sync : bool, default=True
         Wait for the copy. Otherwise the result is valid once ``stream`` is
         synchronized.
