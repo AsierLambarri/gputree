@@ -822,7 +822,10 @@ def exclusive_offsets(counts, offsets, stream=None):
     at the largest value of their dtype, which marks an overflow.
     """
     stream = as_stream(stream)
-    if 0 < counts.size <= SCAN_TILE:
+    if not counts.size:
+        fill(offsets, 0, stream)
+        return
+    if counts.size <= SCAN_TILE:
         _scan_offsets_single_tile[1, SCAN_THREADS, numba_stream(stream)](
             counts, offsets, int(np.iinfo(offsets.dtype).max)
         )
