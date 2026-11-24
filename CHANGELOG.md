@@ -21,6 +21,9 @@
   int64. Pickled float64 trees are converted on load.
 - `gputree.cuda.device_query` and `device_query_radius` take `return_sorted`
   instead of `sort`, as the tree's `query` and `query_radius` do.
+- `gputree.cuda.device_query_radius(..., return_distance=True)` also returns
+  the float32 distance of every match, `(offsets, indices, distances)`,
+  optionally into a caller's `distances` buffer.
 - `KDTree.query_radius` returns NumPy instead of Numba typed lists: the
   matches as `gputree.Rows`, an `(n,)` sequence of 1-D int32 arrays that are
   views of one flat array (`rows.values`, cut at `rows.offsets`), created only

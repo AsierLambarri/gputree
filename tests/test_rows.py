@@ -3,12 +3,14 @@
 import unittest
 
 import numpy as np
-from numba import njit
+from numba import cuda, njit
 from numba.core.errors import TypingError
 
 import gputree
 from _support import require_gpu
 from gputree import Rows
+from gputree import cuda as gpu
+from gputree._device import pointer
 
 
 def _rows():
@@ -119,6 +121,116 @@ class RadiusResults(unittest.TestCase):
 
         with self.assertRaises(TypingError):
             search(self.tree, self.queries, True)
+
+
+@require_gpu
+class DeviceDistances(unittest.TestCase):
+    def setUp(self):
+        rng = np.random.default_rng(13)
+        self.tree = gputree.KDTree(rng.random((5_000, 3)).astype(np.float32))
+        self.queries = rng.random((700, 3)).astype(np.float32)
+        self.device = cuda.to_device(self.queries)
+
+    def _host(self, sort, walk):
+        return self.tree.query_radius(
+            self.queries,
+            0.08,
+            return_sorted=sort,
+            walk=walk,
+            return_distance=True,
+        )
+
+    def test_device_distances_equal_the_host_ones(self):
+        for walk in ("stack", "warp"):
+            for sort in (False, True):
+                with self.subTest(walk=walk, sort=sort):
+                    offsets, indices, distances = gpu.device_query_radius(
+                        self.tree,
+                        self.device,
+                        0.08,
+                        return_sorted=sort,
+                        walk=walk,
+                        return_distance=True,
+                    )
+                    want_indices, want_distances = self._host(sort, walk)
+                    np.testing.assert_array_equal(
+                        offsets.copy_to_host(), want_indices.offsets
+                    )
+                    np.testing.assert_array_equal(
+                        indices.copy_to_host(), want_indices.values
+                    )
+                    np.testing.assert_array_equal(
+                        distances.copy_to_host(), want_distances.values
+                    )
+
+    def test_caller_buffers(self):
+        want_indices, want_distances = self._host(True, "stack")
+        total = len(want_indices.values)
+        offsets = cuda.device_array(len(self.queries) + 1, np.int32)
+        indices = cuda.device_array(total + 10, np.int32)
+        distances = cuda.device_array(total + 10, np.float32)
+        result = gpu.device_query_radius(
+            self.tree,
+            self.device,
+            0.08,
+            offsets=offsets,
+            indices=indices,
+            distances=distances,
+            return_sorted=True,
+            return_distance=True,
+        )
+        # The results are the caller's buffers.
+        self.assertEqual(
+            [pointer(array) for array in result],
+            [pointer(array) for array in (offsets, indices, distances)],
+        )
+        np.testing.assert_array_equal(
+            indices.copy_to_host()[:total], want_indices.values
+        )
+        np.testing.assert_array_equal(
+            distances.copy_to_host()[:total], want_distances.values
+        )
+
+    def test_too_small_buffers_are_left_untouched(self):
+        total = len(self._host(False, "stack")[0].values)
+        indices = cuda.to_device(np.full(total - 1, -5, np.int32))
+        distances = cuda.to_device(np.full(total - 1, -5.0, np.float32))
+        offsets, _, _ = gpu.device_query_radius(
+            self.tree,
+            self.device,
+            0.08,
+            indices=indices,
+            distances=distances,
+            return_distance=True,
+        )
+        self.assertGreater(offsets.copy_to_host()[-1], total - 1)
+        self.assertTrue((indices.copy_to_host() == -5).all())
+        self.assertTrue((distances.copy_to_host() == -5).all())
+
+    def test_invalid_distance_buffers(self):
+        indices = cuda.device_array(50_000, np.int32)
+        distances = cuda.device_array(50_000, np.float32)
+        with self.assertRaises(ValueError):  # without return_distance
+            gpu.device_query_radius(
+                self.tree, self.device, 0.08, indices=indices, distances=distances
+            )
+        with self.assertRaises(ValueError):  # without an indices buffer
+            gpu.device_query_radius(
+                self.tree,
+                self.device,
+                0.08,
+                distances=distances,
+                return_distance=True,
+            )
+        with self.assertRaises(ValueError):  # another shape
+            gpu.device_query_radius(
+                self.tree,
+                self.device,
+                0.08,
+                indices=indices,
+                distances=cuda.device_array(10, np.float32),
+                return_distance=True,
+            )
 
 
 if __name__ == "__main__":

@@ -146,6 +146,8 @@ def device_query_radius(
     indices=None,
     return_sorted=False,
     walk="auto",
+    return_distance=False,
+    distances=None,
 ):
     """Find every point within ``r`` of each query and return CSR arrays on the GPU.
 
@@ -174,6 +176,12 @@ def device_query_radius(
         is unspecified. Sorting reads the result size on the host.
     walk : {"auto", "stack", "warp"}, default="auto"
         As in :meth:`gputree.KDTree.query_radius`.
+    return_distance : bool, default=False
+        Also return the distance of every match.
+    distances : CUDA array of float32, optional
+        Caller-owned output for the distances, with the shape of
+        ``indices``; requires ``return_distance`` and ``indices``. It is left
+        untouched together with ``indices`` when they are too small.
 
     Returns
     -------
@@ -182,7 +190,12 @@ def device_query_radius(
         ``offsets[-1]`` is the total number of matches.
     indices : numba.cuda.devicearray.DeviceNDArray of int32
         Original indices of the matches.
+    distances : numba.cuda.devicearray.DeviceNDArray of float32
+        The distance of every match, in the order of ``indices``; returned
+        last when ``return_distance``.
     """
+    if distances is not None and not (return_distance and indices is not None):
+        raise ValueError("a distances buffer needs return_distance and indices")
     engine = tree._engine
     p = check_p(p)
     check_eps(eps)
@@ -197,4 +210,6 @@ def device_query_radius(
         stream=stream,
         offsets=offsets,
         indices=indices,
+        distances=distances,
+        with_distances=bool(return_distance),
     )

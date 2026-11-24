@@ -231,7 +231,9 @@ terminal entry holding the total, and the matching `indices`. If you supply an
 `indices` buffer that is too small, it is left untouched; `offsets` stays
 valid and `offsets[-1] > len(indices)` signals the overflow. k-NN rows are
 sorted unless you pass `return_sorted=False`; radius rows only with
-`return_sorted=True`, as on the tree's own methods.
+`return_sorted=True`, as on the tree's own methods. `return_distance=True`
+adds a third array, the float32 distance of every match in the order of
+`indices`; pass a `distances` buffer of the shape of `indices` to reuse one.
 
 ## Inside CUDA kernels
 

@@ -99,26 +99,13 @@ class RadiusSearchMixin:
         """
         if isinstance(queries, np.ndarray):
             return self._rows_host(queries, radii, sort, walk, distances)
-        device_offsets, device_indices = self.radius_csr(
-            queries, radii, sort=sort, walk=walk
+        device_offsets, *found = self.radius_csr(
+            queries, radii, sort=sort, walk=walk, with_distances=distances
         )
         stream = as_stream()
         offsets = to_host(device_offsets, stream)
-        indices = Rows(download(device_indices, stream), offsets)
-        if not distances:
-            return indices
-        device_distances = empty(len(device_indices), FLOAT, stream=stream)
-        device_queries = ensure_device(queries, stream)
-        match_distances(
-            self.original_points(stream),
-            device_queries,
-            device_offsets,
-            device_indices,
-            device_distances,
-            stream,
-        )
-        self.retain(stream, device_queries, device_offsets, device_indices)
-        return indices, Rows(download(device_distances, stream), offsets)
+        rows = tuple(Rows(download(values, stream), offsets) for values in found)
+        return rows if distances else rows[0]
 
     def _rows_host(self, queries, radii, sort, walk, distances):
         """List the radius matches of host queries as a pipeline of chunks.
@@ -214,14 +201,22 @@ class RadiusSearchMixin:
         stream=None,
         offsets=None,
         indices=None,
+        distances=None,
+        with_distances=False,
     ):
         """List radius matches on the device as CSR ``(offsets, indices)`` arrays.
 
-        With a caller-provided ``indices`` buffer, counting, scanning and
-        filling run without a host synchronization unless ``sort`` is set.
-        Offsets are int32: more than ``INDEX_MAX - 1`` matches saturate
-        ``offsets[-1]`` at ``INDEX_MAX``, which raises ``OverflowError`` when
-        the total is read and otherwise leaves ``indices`` untouched.
+        With ``with_distances``, returns ``(offsets, indices, distances)``: the
+        float32 distance of every match, in the order of ``indices``. Unsorted
+        fills write them next to the indices; sorted rows get them after the
+        sort, which moves indices only.
+
+        With a caller-provided ``indices`` buffer (and ``distances`` buffer of
+        the same shape), counting, scanning and filling run without a host
+        synchronization unless ``sort`` is set. Offsets are int32: more than
+        ``INDEX_MAX - 1`` matches saturate ``offsets[-1]`` at ``INDEX_MAX``,
+        which raises ``OverflowError`` when the total is read and otherwise
+        leaves ``indices`` and ``distances`` untouched.
         """
         n_queries = len(queries)
         stream = self.use_stream(stream)
@@ -234,6 +229,10 @@ class RadiusSearchMixin:
         exclusive_offsets(counts, offsets, stream)
         if indices is None:
             indices = empty(_total(offsets, stream), INDEX, stream=stream)
+        if with_distances:
+            distances = _distance_output(
+                distances, indices, device_queries, offsets, stream
+            )
         _stack_search.fill(
             self.box_tree(),
             device_queries,
@@ -242,11 +241,21 @@ class RadiusSearchMixin:
             indices,
             stream,
             walk=self._walk(walk),
+            distances=distances if with_distances and not sort else None,
         )
         if sort:
             required = _total(offsets, stream)
             if required <= indices.size:
                 sort_rows(offsets, indices[:required], stream)
+                if with_distances:
+                    match_distances(
+                        self.original_points(stream),
+                        device_queries,
+                        offsets,
+                        indices,
+                        distances,
+                        stream,
+                    )
         self.retain(
             stream,
             queries,
@@ -256,7 +265,10 @@ class RadiusSearchMixin:
             counts,
             offsets,
             indices,
+            distances,
         )
+        if with_distances:
+            return offsets, indices, distances
         return offsets, indices
 
     def radius_distances(self, queries, offsets, indices):
@@ -296,6 +308,17 @@ def _checked_total(total):
     if total >= INDEX_MAX:
         raise OverflowError(f"radius searches return at most {INDEX_MAX - 1} matches")
     return total
+
+
+def _distance_output(distances, indices, queries, offsets, stream):
+    """Allocate or validate the float32 distances buffer, shaped like ``indices``."""
+    if distances is None:
+        return empty(indices.shape, FLOAT, stream=stream)
+    if not hasattr(distances, "__cuda_array_interface__"):
+        raise ValueError("distances must be a one-dimensional CUDA buffer")
+    distances = check_output(distances, indices.shape, FLOAT)
+    check_disjoint(queries, offsets, indices, distances)
+    return distances
 
 
 def _csr_outputs(n_queries, queries, offsets, indices, stream):
