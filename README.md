@@ -117,8 +117,8 @@ arithmetic, as numba-kdtree does for float32 trees:
 Results do not depend on the batch size. Two libraries that round
 differently, such as gputree and numba-kdtree, can disagree about points
 within rounding error of a radius or of a tie. The device functions for
-your own kernels compute exact float64 distances instead (see "Inside CUDA
-kernels").
+your own kernels run the same walks and return the same results (see "Inside
+CUDA kernels").
 
 ## How a search walks the tree
 
@@ -254,50 +254,87 @@ one.
 ## Inside CUDA kernels
 
 ```python
-from numba import cuda, float64, int64
+import cupy as cp
+from numba import cuda, float32, int32
 from gputree import cuda as gpu
+
+K = 4
 
 @cuda.jit(extensions=[gpu.tree_argument])
 def search(tree, queries, output):
     i = cuda.grid(1)
     if i < queries.shape[0]:
-        distances = cuda.local.array(4, float64)
-        indices = cuda.local.array(4, int64)
+        distances = cuda.local.array(K, float32)
+        indices = cuda.local.array(K, int32)
         gpu.nearest_k(tree, queries[i], distances, indices)
         output[i, 0] = indices[0]
         output[i, 1] = gpu.radius_count(tree, queries[i], 0.01)
 
-output = cp.empty((1000, 2), dtype=cp.int64)
+output = cp.empty((1000, 2), dtype=cp.int32)
 search[8, 128](tree, device_points[:1000], output)
 ```
 
-Device functions:
+Device functions, to call from `@cuda.jit` kernels, one thread per query:
 
-- `nearest(view, point, distance_upper_bound=inf, p=2.0)` returns
-  `(squared distance, index)`.
-- `nearest_k(view, point, distances, indices, distance_upper_bound=inf, p=2.0)`
-  fills caller-provided arrays with squared distances and indices and
-  returns the count.
-- `radius_count(view, point, r, p=2.0)` counts the points within `r`.
-- `radius_next(view, point, r, node=0, previous=-1, row=0, p=2.0)` enumerates
-  matches one at a time and returns `(index, node, previous, row)`. Start
-  with state `(0, -1, 0)` and stop at index `-1`.
+- `nearest(view, point, distance_upper_bound=inf)` returns
+  `(squared distance, index)` as `(float32, int32)`, or `(inf, -1)` if no
+  point is strictly closer than the bound.
+- `nearest_k(view, point, distances, indices, distance_upper_bound=inf)`
+  fills a float32 array `distances` of **squared** distances and an int32
+  array `indices`, both of the same length `k`, sorted by distance, and
+  returns the number found as an int32. Unused slots hold `inf` and `-1`. `k`
+  is not limited: the heap of candidates lives in your two arrays, so local
+  arrays (`cuda.local.array`) are the faster choice for a small `k`.
+- `radius_count(view, point, r)` counts the points within `r` as an int32.
+- `radius_next(view, point, r, node=0, previous=-1, row=0)` enumerates the
+  matches one at a time and returns `(index, node, previous, row)`, all
+  int32. Start with the state `(0, -1, 0)`, pass the returned state back and
+  stop when `node` is negative, which comes with index `-1`:
 
-They compute exact float64 distances (returned squared), break ties by
-original index and accept every Minkowski norm, so they can differ from the
-batched searches at near-ties. The same functions also compile inside `@njit`
-code on host arrays.
+  ```python
+  node, previous, row = 0, -1, 0
+  while node >= 0:
+      match, node, previous, row = gpu.radius_next(
+          tree, point, r, node, previous, row
+      )
+      if match >= 0:
+          ...  # use match
+  ```
+
+`point` is any 1-D array of at least `m` coordinates of any real dtype: a row
+of a global array or a local array. Coordinates are converted to the tree's
+dtype, and the bound and the radius to float32; their magnitude is used.
+
+`nearest`, `nearest_k` and `radius_count` run the stack walk of the batched
+searches, with the same result objects, so they return exactly what
+`device_query(..., walk="stack")` and `device_query_length(..., walk="stack")`
+return (equal distances come in tree order, a radius test is
+`squared <= float32(r) ** 2`) and are as fast. (`device_query` answers
+`k = 1` with a closest-point search, so `nearest_k` with `k = 1` can pick
+another of several tied points; `nearest` matches it.) `radius_next` returns one
+match per call, so it cannot keep a stack between calls: it runs the
+stack-free walk, which remembers only a node, the node it came from and the
+row it stopped at inside a bucket. Its matches come in the order of an
+unsorted `device_query_radius(..., walk="stack")`. The functions exist only
+for CUDA kernels; in `@njit` code use `gputree.KDTree`.
 
 Without the launch extension, pass `gpu.device_view(tree, stream)`. Keep the
 tree alive until kernels that use it finish. A `DeviceView` is a named tuple
 of the tree's arrays: `points, indices, lower, upper, split_axes,
-split_values`.
+split_values`. Its *type* also carries the tree's dimension `m`, which the
+device functions are compiled for. Views from `device_view`, from the
+`tree_argument` extension and built on the host with `gpu.DeviceView(...)`
+take it from `points.shape[1]`. Inside a kernel, construct views with
+`gpu.DeviceView.for_dimensions(m)`, bound to a module-level name; a plain
+`gpu.DeviceView(...)` there has no dimension, and calling a device function
+with it raises a `TypingError` that says so.
 
 `gpu.build_block(points, view)` builds a tree of up to 1,024 points with all
 threads of one block, using shared memory. It fills a `DeviceView` of arrays
-you allocate, sized with `gpu.leaf_count(n)` and `gpu.bucket_count(n)`, and
-returns it. The block needs a multiple of 32 threads, and `view.points` must
-not overlap `points`.
+you allocate, sized with `gpu.leaf_count(n)` and `gpu.bucket_count(n)`
+(indices are int32), and returns it, ready for the device functions of the
+dimension of its type. The block needs a multiple of 32 threads, and
+`view.points` must not overlap `points`.
 
 ```python
 import numpy as np
@@ -306,9 +343,9 @@ from gputree import cuda as gpu
 
 n, m = 1000, 3
 leaves, buckets = gpu.leaf_count(n), gpu.bucket_count(n)
-view = gpu.DeviceView(
+view = gpu.DeviceView(  # made on the host: the type carries m = 3
     points=cuda.device_array((n, m), np.float32),
-    indices=cuda.device_array(n, np.int64),
+    indices=cuda.device_array(n, np.int32),
     lower=cuda.device_array((m, 2 * leaves), np.float32),
     upper=cuda.device_array((m, 2 * leaves), np.float32),
     split_axes=cuda.device_array(buckets, np.int32),
@@ -322,8 +359,23 @@ def build_and_search(source, view, found):
         _, found[row] = gpu.nearest(tree, source[row])
 
 source = cuda.to_device(np.random.default_rng(1).random((n, m), dtype=np.float32))
-found = cuda.device_array(n, np.int64)
+found = cuda.device_array(n, np.int32)
 build_and_search[1, 256](source, view, found)
+```
+
+A kernel that slices the arrays of the view itself, for example one tree per
+block, makes the view with the class of its dimension:
+
+```python
+View3 = gpu.DeviceView.for_dimensions(3)
+
+@cuda.jit
+def build_per_block(sources, points, indices, lower, upper, axes, values):
+    block = cuda.blockIdx.x
+    view = View3(points[block], indices[block], lower[block], upper[block],
+                 axes[block], values[block])
+    tree = gpu.build_block(sources[block], view)
+    ...
 ```
 
 `gpu.build_block_into(points, view, positions, work, state)` builds a tree of

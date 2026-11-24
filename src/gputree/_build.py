@@ -1065,12 +1065,16 @@ def build_block(points, view):
         Input coordinates, with ``n <= 1024``. Not modified.
     view : DeviceView
         Output arrays for ``n`` points, see :class:`gputree.cuda.DeviceView`.
-        ``view.points`` must not overlap ``points``.
+        ``view.points`` must not overlap ``points``. In a kernel, make the view
+        with ``DeviceView.for_dimensions(m)``, ``m`` being the number of
+        coordinates, so that its type carries the dimension.
 
     Returns
     -------
     DeviceView
-        ``view``, ready for the search functions.
+        ``view``, ready for the search functions: ``nearest``, ``nearest_k``,
+        ``radius_count`` and ``radius_next`` compile for the dimension of its
+        type.
     """
     positions = cuda.shared.array((2, SMALL_LIMIT), int16)
     work = cuda.shared.array(SMALL_LIMIT, int32)

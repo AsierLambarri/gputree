@@ -28,7 +28,9 @@ axis can follow the data at every node at no query cost; the planes pick which
 child to visit first, and below the leaves they also prune.
 """
 
+import operator
 from collections import namedtuple
+from functools import cache
 
 import numpy as np
 from numba import njit
@@ -41,27 +43,123 @@ LEAF_BITS = 6
 BUCKET_BITS = 3
 """Trees of ``n`` points have ``2 ** (n.bit_length() - BUCKET_BITS)`` buckets."""
 
-DeviceView = namedtuple(
+_DeviceViewFields = namedtuple(
     "DeviceView", "points indices lower upper split_axes split_values"
 )
-DeviceView.__doc__ = """Arrays of a box tree, passed to kernels as one argument.
 
-Attributes
-----------
-points : array, shape (n, m)
-    Coordinates in leaf order.
-indices : int32 array, shape (n,)
-    Original index of every stored point.
-lower, upper : arrays, shape (m, >= 2 * leaf_count(n))
-    Box corners of every node down to the leaves, numbered from one.
-split_axes : int32 array, shape (>= bucket_count(n),)
-    Split axis of every inner node.
-split_values : array, shape (>= bucket_count(n),)
-    Split coordinate of every inner node.
 
-The layout follows from ``n = len(indices)``; see :func:`leaf_count` and
-:func:`bucket_count`.
-"""
+class DeviceView(_DeviceViewFields):
+    """Arrays of a box tree, passed to kernels as one argument.
+
+    The type of a view also carries the tree's dimension ``m``, which the
+    device functions of :mod:`gputree.cuda` compile for. Views made on the host
+    take it from ``points.shape[1]``, so ``DeviceView(...)``,
+    :func:`~gputree.cuda.device_view` and trees passed with
+    :data:`~gputree.cuda.tree_argument` need nothing more. Inside a kernel,
+    construct the view with ``DeviceView.for_dimensions(m)``, bound to a
+    module-level name; a plain ``DeviceView`` built there has no dimension.
+
+    Attributes
+    ----------
+    points : array, shape (n, m)
+        Coordinates in leaf order.
+    indices : int32 array, shape (n,)
+        Original index of every stored point.
+    lower, upper : arrays, shape (m, >= 2 * leaf_count(n))
+        Box corners of every node down to the leaves, numbered from one.
+    split_axes : int32 array, shape (>= bucket_count(n),)
+        Split axis of every inner node.
+    split_values : array, shape (>= bucket_count(n),)
+        Split coordinate of every inner node.
+    dimensions : int or None
+        The dimension ``m`` that the class stands for; None for ``DeviceView``
+        itself.
+
+    The layout follows from ``n = len(indices)``; see :func:`leaf_count` and
+    :func:`bucket_count`.
+    """
+
+    __slots__ = ()
+
+    dimensions = None
+
+    def __new__(cls, points, indices, lower, upper, split_axes, split_values):
+        """Return a view of ``m = points.shape[1]`` dimensions.
+
+        Called on ``DeviceView`` this picks the class of that dimension; the
+        argument names must stay the fields' names, which Numba reads to
+        construct views in kernels.
+
+        Raises
+        ------
+        ValueError
+            If a class made by :meth:`for_dimensions` gets points of another
+            width.
+        """
+        width = points.shape[1]
+        if cls.dimensions is None:
+            cls = cls.for_dimensions(width)
+        elif width != cls.dimensions:
+            raise ValueError(
+                f"points have {width} columns, but this view is for "
+                f"{cls.dimensions} dimensions"
+            )
+        return super().__new__(
+            cls, points, indices, lower, upper, split_axes, split_values
+        )
+
+    @classmethod
+    def _make(cls, iterable):
+        """Make a view from an iterable of the six arrays, like ``__new__``."""
+        return cls(*iterable)
+
+    @classmethod
+    def for_dimensions(cls, dimensions):
+        """Return the view class of trees in ``dimensions`` dimensions.
+
+        Parameters
+        ----------
+        dimensions : int
+            The number of coordinates ``m`` of every point.
+
+        Returns
+        -------
+        type
+            A subclass of :class:`DeviceView`, the same one for every call
+            with the same ``dimensions``. Numba types its instances apart from
+            other dimensions', so device functions compile once per dimension.
+        """
+        return _view_class(operator.index(dimensions))
+
+
+@cache
+def _view_class(dimensions):
+    """Return the :class:`DeviceView` subclass of ``dimensions`` dimensions."""
+    if dimensions < 1:
+        raise ValueError(f"dimensions must be at least 1, got {dimensions}")
+    view_class = type(
+        "DeviceView",
+        (DeviceView,),
+        {
+            "__slots__": (),
+            "__doc__": DeviceView.__doc__,
+            "__module__": __name__,
+            "dimensions": dimensions,
+        },
+    )
+    # Pickling a class (Numba does it for its cache) looks it up by name;
+    # ``__getattr__`` below recreates it under this one.
+    view_class.__qualname__ = f"_DeviceView{dimensions}"
+    return view_class
+
+
+def __getattr__(name):
+    """Resolve the names of the classes of :func:`_view_class` for pickle."""
+    prefix = "_DeviceView"
+    if name.startswith(prefix) and name[len(prefix) :].isdecimal():
+        return _view_class(int(name[len(prefix) :]))
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 BoxTree = namedtuple(
     "BoxTree",

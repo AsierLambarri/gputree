@@ -4,35 +4,35 @@ gputree stores one tree, the *box tree*: a balanced, bucketed k-d tree whose
 nodes keep tight bounding boxes. It is the only representation. The batched
 GPU searches and kernels written by users read it. The batched searches are
 a literal port of cudaKDTree's stack-based traversal and use its arithmetic;
-the device functions for user kernels compute exact float64 distances.
+the device functions for user kernels run the same walks and arithmetic.
 
 ## Package layout
 
 | Module | Role |
 | --- | --- |
 | `kd_tree.py`, `sklearn.py` | Public classes. They validate arguments, call the engine and format results for their library. |
-| `cuda.py` | Public CUDA interface: device-resident batches, device functions, `build_block` and the array-size helpers `leaf_count` and `bucket_count`. |
+| `cuda.py` | Public CUDA interface: device-resident batches, device functions, `DeviceView`, `build_block` and the array-size helpers `leaf_count` and `bucket_count`. |
 | `_validation.py` | Conversion and checks of user input. |
 | `_engine.py` | `Engine`: owns the box tree, derived data and the k-NN calls. |
 | `_streams.py` | Stream ordering and buffer lifetimes (a mixin of `Engine`). |
 | `_pipeline.py` | Host batches split into chunks on concurrent streams. |
 | `_radius_search.py`, `_results.py` | Radius counts, rows and CSR results (a mixin of `Engine`), plus sorting rows on the GPU and the distances of radius matches. |
 | `_rows.py` | `Rows`, the `(n,)` sequence of variable-length result rows, and its Numba type. |
-| `_stack_search.py` | The batched GPU searches: cudaKDTree's stack walk and result objects, one thread per query. |
-| `_box_tree.py` | The tree layout, its size and row-range helpers, and the CPU builder. |
+| `_stack_search.py` | The batched GPU searches: cudaKDTree's stack walk and result objects, one thread per query. The walks and result objects are factories that the device functions reuse. |
+| `_device_functions.py` | The device functions of `gputree.cuda` (`nearest`, `nearest_k`, `radius_count`, `radius_next`): stubs that carry the documentation, and their CUDA overloads built from `_stack_search.py`. |
+| `_box_tree.py` | The tree layout, its size and row-range helpers, `DeviceView` and the CPU builder. |
 | `_build.py` | GPU construction: level kernels, block builds, bucket splits and `build_block`. |
-| `_arithmetic.py` | Distances: the squared distance of the batched searches, and the exact float64 distances, ranking keys and screening thresholds of the device functions. |
-| `_traversal.py` | Stack-free walk of one thread, compiled for both the CPU and CUDA: the public device functions. |
+| `_arithmetic.py` | The squared distance of the searches, in the coordinate type, with a fused multiply-add that is the same on the CPU and the GPU. |
 | `_numba_support.py`, `_cuda_support.py` | Numba typing for `@njit` callers and the kernel-argument extension. |
-| `_jit.py`, `_device.py` | Dual-target compilation helpers; `cuda.core` streams, the memory pool, device arrays and small helper kernels such as prefix sums. |
+| `_jit.py`, `_device.py` | The helper that compiles layout functions for both targets; `cuda.core` streams, the memory pool, device arrays and small helper kernels such as prefix sums. |
 | `_adapter.py`, `_tree.py` | Shared base class and the import path used by version 1 pickles. |
 
-Code that should run on both the CPU and the GPU is written once as a plain
-Python function and registered with `_jit.jitable`. That decorator installs a
-Numba overload for the `generic` target. Where the two targets must differ,
-the code uses target-specific overloads: fused multiply-add and the bit cast
-of a float64. The screening precision is chosen by the input types, float32
-or float64.
+Code that should run on both the CPU and the GPU, such as the layout helpers
+of `_box_tree.py` and the squared distance, is written once as a plain Python
+function and registered with `_jit.jitable`. That decorator installs a Numba
+overload for the `generic` target. Where the two targets must differ, the
+code uses target-specific overloads: the fused multiply-add. The precision of
+a distance is chosen by the input types, float32 or float64.
 
 ## The box tree
 
@@ -207,6 +207,7 @@ stack-free walk (`traverse_stack_free`), which skips a node on entry when
 its tight box is out of reach, and of closest-corner tracking
 (`traverse_cct`), which starts from the root's tight box and cuts every
 child's region from its parent's at the split plane, as cudaKDTree does.
+The stack-free walk also serves `radius_next`, see "Device functions".
 (Projecting onto every child's tight box instead made CCT slower than the
 stack walk: in 6D it reads about 24 scattered values per node and prunes
 little more.) Box and corner distances accumulate with the same per-axis
@@ -243,85 +244,94 @@ back.
 
 ## Device functions
 
-The device functions of `gputree.cuda` (`nearest`, `nearest_k`,
-`radius_count`, `radius_next`) are the 0.3 walk of `_traversal.py`. They
-accept every Minkowski norm and compute exact distances, so they can differ
-from the batched searches at near-ties and on radius boundaries.
+`_device_functions.py` holds the four functions of `gputree.cuda` that users
+call inside their own `@cuda.jit` kernels, one thread per query. Each is a
+Python stub that carries the documentation and raises `TypeError` when called
+from Python, plus an `@overload(..., target="cuda")` implementation. There is
+no CPU version: `@njit` code uses `KDTree`. An overload builds its device
+code from the factories of `_stack_search.py`, cached per dimension and
+coordinate type, so a kernel runs the very code of a batched search:
 
-### Exact arithmetic and screens
+| Function | Walk | Result object |
+| --- | --- | --- |
+| `nearest` | stack | `_closest_process` |
+| `nearest_k` | stack | the heap, over the caller's two arrays |
+| `radius_count` | stack | `_count_process` |
+| `radius_next` | stack-free | none: it stops at every match |
 
-A distance that decides a result comes from `_arithmetic.distance`. It sums
-squared float64 differences with fused multiply-adds: `libdevice.fma` on the
-GPU and `llvm.fma` on the CPU. The square root is taken in the normal range;
-outside it, the sum is rescaled by the largest difference. Compiled for the
-CPU (`numba.njit`) and the GPU, the functions agree to the last bit except
-for norms that use `pow`.
+The first three mirror `_closest_kernel`, `_k_nearest_kernel` and
+`_count_kernel` for one query: the same initial values (the squared bound or
+radius in float32, the `nextafter` cull of a radius), the same read-out of the
+heap, and the query copied into a local array of the tree's dtype first, as
+the batched kernels hold it. Results are therefore bit-identical to
+`device_query(..., walk="stack")` and `device_query_length(...,
+walk="stack")`, and the speed matches them. The shape of the tree
+(`depth = bucket_depth(n)`, `buckets = 1 << depth`, `boxed = 2 *
+leaf_count(n)`) is computed from the number of points at every call, as
+`_stack_search._tree_arguments` does on the host.
 
-The other norms work as follows:
+### The dimension is in the type of the view
 
-- `p = 1` sums absolute differences.
-- `p = inf` takes the largest difference.
-- Any other `p` uses `pow`, which may differ by one ulp between the CPU and
-  the GPU.
+Walks are compiled for a constant dimension, which the arrays of a view do
+not provide at compile time. `DeviceView` is a subclass of the named tuple of
+the six arrays with the class attribute `dimensions = None`, and
+`DeviceView.for_dimensions(m)` returns a cached subclass with `dimensions =
+m`. Numba types an instance as a `NamedTuple` whose `instance_class` is that
+class, so an overload reads `view.instance_class.dimensions` while it
+compiles and gets one version per dimension, with no change to the way views
+are passed to kernels.
 
-Results are ranked by `(distance, original index)`. Distances are compared
-through their int64 bit patterns (`_arithmetic.order_key`), which order
-nonnegative float64 values the same way but use integer instructions.
+- `DeviceView(...)` on the host returns an instance of the subclass for
+  `points.shape[1]` (`__new__` is overridden; its parameters keep the names
+  of the fields, which Numba reads to construct views in kernels). A subclass
+  made by `for_dimensions` checks the width of the points and raises
+  `ValueError`. `_make` and so `_replace` go through the same path. Trees,
+  `device_view` and the `tree_argument` extension all hand out `engine.view`,
+  built that way.
+- In a kernel, `View3(...)` with `View3 = DeviceView.for_dimensions(3)` bound
+  to a module-level name works. A plain `DeviceView(...)` there carries no
+  dimension, and the overloads raise a `TypingError` that names
+  `DeviceView.for_dimensions`.
+- The subclasses are named `DeviceView` (their `repr`) but pickled as
+  `_box_tree._DeviceView<m>`, which the module's `__getattr__` recreates;
+  Numba pickles the type of a kernel's arguments into its on-disk cache.
 
-Screens compute cheaper quantities in the coordinate precision: float32
-when both the tree and the query are float32, otherwise float64. For `p = 2`
-the screen is the squared distance. For `p = 1` it is the sum of absolute
-differences, and for any other norm the largest difference, which no
-Minkowski distance is smaller than. A screen may keep a point or subtree
-that the exact test rejects, but it never rejects one that the exact test
-accepts.
+### The heap of `nearest_k`
 
-The thresholds come from the error bound of a sum of `m` rounded terms, plus
-an absolute term for subnormal results:
+The `k` nearest of a thread are a max-heap of int64 keys that pack the float32
+squared distance above the tree row (`_encode`). The heap code is a set of
+factories over two inline accessors, `load(keys, i)` and `store(keys, i,
+key)`: `_make_heap_process`, `_make_sift_down` and `_make_sort_heap`. The
+batched kernels instantiate them over one int64 array (`keys[i]`), and compile
+to the same code as before. `nearest_k` passes the pair `(distances,
+indices)` as `keys`, with `load` encoding `distances[i]` and `indices[i]` and
+`store` decoding a key into them, so the heap lives in the caller's two
+arrays and `k` has no limit. During the walk `indices` hold tree rows (-1 for
+an empty slot); the read-out sorts the heap and converts rows to original
+indices in place, in ascending slot order, which never overwrites a slot not
+yet read.
 
-- `outer_threshold` decides that a point or box is certainly outside a limit.
-- `inner_threshold` decides that a point or box is certainly inside a radius.
-- `norm_thresholds` gives both for the screened norms of `p != 2`. The inner
-  one exists only for `p = 1` and `p = inf`, whose screens equal the
-  distance up to rounding.
-- `plane_threshold` decides that a split plane is certainly beyond the limit.
+### The state of `radius_next`
 
-A radius test accepts a point below the inner threshold without computing
-its exact distance; only points between the two thresholds need it. The
-bounds do not assume a nonzero limit, so a zero radius or a k-NN cutoff of
-zero still prunes. Any change to the arithmetic needs a matching bound.
+A match returns control to the caller, so the walk cannot keep a stack
+between calls. It is the stack-free walk, whose position is `(node,
+previous)`, plus the row it stopped at inside a bucket. The per-node move of
+the batched stack-free walk is a device-function factory that both share,
+`_make_stack_free_move`: arriving from the parent enters the node (the near
+child, or back to the parent when the node's box is out of reach), arriving
+from the near child goes on to the far child if its plane is within reach,
+arriving from the far child returns to the parent.
 
-### Per-thread walk
-
-`_traversal.py` walks the tree with one thread and remembers only `(node,
-previous)`, following Wald (2022):
-
-- arriving from the parent enters the node;
-- arriving from the near child moves on to the far child, if the far side may
-  still hold an answer;
-- arriving from the far child returns to the parent.
-
-Entering a node down to the leaves first tests its box and skips the node
-when the box is out of reach. Entering a bucket hands its rows to the scan.
-Any other node continues to its near child, the side of its split plane that
-holds the query. So boxes prune down to the leaves and planes below them.
-
-The tests are ordered to stay cheap. Boxes are tested only once the limit
-is finite: from the start for a radius or a finite upper bound, otherwise
-once `k` candidates have been found. Before that nothing can be out of
-reach. When the walk comes back from a near child, the far child's plane is
-tested first, one coordinate, and its box only on entering it. The far child
-is visited on equality, because a point at the same distance can still win
-on its index.
-
-Buckets are scanned one point per iteration of the same loop that moves
-through the tree, not in an inner loop. Threads of a warp that scan and
-threads that move then stay in step, which reduces SIMT divergence.
-
-`nearest_k` keeps the best `k` pairs in a binary max-heap in the caller's
-arrays and sorts them at the end. `radius_next` returns after every match
-with the state `(node, previous, row)`, where a nonzero `row` resumes the
-scan inside the bucket `previous`.
+The state `(node, previous, row)` starts as `(0, -1, 0)`. After a match it is
+the bucket's parent, the bucket and the next row to scan in it, or 0 once the
+bucket is finished, which a call resumes by continuing to scan rows
+`row:stop` of bucket `previous`, then moving on from the parent. For a tree
+of fewer than 8 points the root is the one bucket and its parent is node 0.
+A finished search returns index -1 with the state `(-1, -1, 0)`. Matches
+come in depth-first, near-child-first order, the order of the unsorted stack
+fill: pruning by tight boxes only skips subtrees without matches. Every call
+computes the tree's shape, converts the query and the radius, and starts its
+loop again, which makes a full enumeration slower than `radius_count`.
 
 ## Streams, lifetimes and pickling
 
@@ -399,15 +409,16 @@ objects. `size` is read natively.
 - **Layout.** The GPU builder, `build_tree_host` and `build_block` must keep
   producing the same arrays. Any change to the split rule goes into all
   three.
-- **Arithmetic.** The batched searches rank by
-  `_arithmetic.coordinate_squared_distance`, which the test oracle
-  reproduces on the CPU; keep them on it. The device functions keep every
-  decisive comparison on `_arithmetic.distance`; derive a new screening
-  bound before they use a cheaper precision.
+- **Arithmetic.** The searches, batched and in kernels, rank by
+  `_arithmetic.coordinate_squared_distance`, which the test oracle reproduces
+  on the CPU; keep them on it. A change to a walk or a result object in
+  `_stack_search.py` changes the device functions too, whose tests
+  (`tests/test_cuda_api.py`) require results identical to the batched ones.
 - **Kernel cache.** Kernels use `cache=True`. Numba invalidates a cached kernel
   when its own source file changes, but not when a helper in another file
-  does. After editing `_arithmetic.py`, `_box_tree.py` or `_traversal.py`,
-  clear `NUMBA_CACHE_DIR` or the `__pycache__` folders.
+  does. After editing `_arithmetic.py`, `_box_tree.py` or
+  `_device_functions.py`, clear `NUMBA_CACHE_DIR` or the `__pycache__`
+  folders.
 - **Benchmarks.** Validate the change against the oracle, then compare it with
   the previous version using `benchmarks/bench.py`, ideally interleaving runs
   of both, because GPU clocks vary by about ±15% between runs. Record results

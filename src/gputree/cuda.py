@@ -8,15 +8,20 @@ Batched queries
 Inside ``@numba.cuda.jit`` kernels
     Pass a tree with the :data:`tree_argument` launch extension, or pass
     :func:`device_view`, and call :func:`nearest`, :func:`nearest_k`,
-    :func:`radius_count` and :func:`radius_next` per thread.
+    :func:`radius_count` and :func:`radius_next` per thread. They run the
+    walks of the batched searches, in float32 with int32 indices and counts,
+    so they return exactly what :func:`device_query` and
+    :func:`device_query_length` return with ``walk="stack"``. They exist only
+    for CUDA kernels; ``@njit`` code uses :class:`gputree.KDTree`.
+    The type of a :class:`DeviceView` carries the tree's dimension, which the
+    functions are compiled for: views from :func:`device_view`,
+    :data:`tree_argument` or built on the host have it, and kernels construct
+    views with ``DeviceView.for_dimensions(m)``.
     :func:`build_block` builds a tree of up to 1,024 points with one thread
     block, and :func:`build_block_into` builds one of any size in
     caller-provided scratch memory. :func:`leaf_count` and
     :func:`bucket_count` give the sizes of the arrays a :class:`DeviceView`
     of ``n`` points needs.
-
-The device functions are also callable from ``@numba.njit`` code on host
-arrays, which makes them easy to test.
 """
 
 from math import inf
@@ -25,7 +30,7 @@ from ._box_tree import DeviceView, bucket_count, leaf_count
 from ._build import build_block, build_block_into
 from ._cuda_support import tree_argument
 from ._device import ensure_device
-from ._traversal import nearest, nearest_k, radius_count, radius_next
+from ._device_functions import nearest, nearest_k, radius_count, radius_next
 from ._validation import (
     as_queries,
     as_radii,

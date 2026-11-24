@@ -2,8 +2,35 @@
 
 ## Unreleased
 
+### Breaking changes
+
+The device functions for `@cuda.jit` kernels (`gputree.cuda.nearest`,
+`nearest_k`, `radius_count` and `radius_next`) are rebuilt on the batched
+searches. `nearest`, `nearest_k` and `radius_count` run the stack walk with
+the result objects of `device_query` and `device_query_length`, in float32
+with int32 indices and counts, and return exactly what those return with
+`walk="stack"`. `radius_next` runs the float32 stack-free walk, because it
+must resume after every match. The tree's dimension is now compile-time
+information that the type of a `DeviceView` carries.
+
+| Before | Now | What to do |
+| --- | --- | --- |
+| Exact float64 distances, equal distances ordered by original index, so results could differ from the batched searches at near-ties and on radius boundaries | The batched searches' arithmetic: float32 squared distances, equal distances in tree order, a radius test `squared <= float32(r) ** 2`; results identical to `device_query(..., walk="stack")` and `device_query_length(..., walk="stack")` | Nothing for most uses. Compare with the batched results instead of exact ones. |
+| `p` argument on all four functions (any Minkowski norm) | Removed: Euclidean only, like the rest of the package | Delete the argument; passing it is a `TypingError` at compile time. |
+| `nearest_k` took float64 `distances` and int64 `indices` | `distances` must be float32 and `indices` int32, of the same length `k`; other dtypes are a `TypingError` | Allocate them as `cuda.local.array(k, float32)` and `cuda.local.array(k, int32)`, or take rows of float32 and int32 arrays. |
+| `nearest` and `radius_next` returned float64 and int64, `radius_count` an int64 | `nearest` returns `(float32, int32)`, `radius_count` an int32 and `radius_next` four int32 | Nothing: arrays that receive them convert, and a loop can keep its Python integers as the state. |
+| The functions also compiled inside `@njit` code, on host views | CUDA kernels only; any other call raises `TypeError` | In `@njit` code use `gputree.KDTree`. |
+| `DeviceView` was a plain named tuple, and kernels built views with `gpu.DeviceView(...)` | The type of a view carries the dimension `m`. Views from `device_view`, from `tree_argument` and built on the host with `DeviceView(...)` take it from `points.shape[1]`; kernels build views with `View3 = DeviceView.for_dimensions(3)` bound to a module-level name | Replace `gpu.DeviceView(...)` inside kernels by the class of the dimension. A plain `DeviceView(...)` in a kernel makes the device functions raise a `TypingError` that names `for_dimensions`. `build_block` and `build_block_into` return the view they are given, so its type is the one that the search functions see. Allocate `indices` as int32. |
+
 ### New
 
+- `DeviceView.for_dimensions(m)` returns the view class of trees in `m`
+  dimensions, and `DeviceView.dimensions` (`None` for `DeviceView` itself) and
+  `view.dimensions` give it. A `DeviceView(...)` made on the host with
+  `points` of width `m` is an instance of that class, and a class made by
+  `for_dimensions(m)` raises `ValueError` for points of another width.
+- `nearest_k` has no limit on `k`: the heap of candidates lives in the two
+  arrays that the caller passes.
 - `walk="auto"` on every batched search: `KDTree.query` and `query_radius`
   (also in `@njit` code), the scikit-learn `query` and `query_radius`, and
   `gputree.cuda.device_query` and `device_query_radius`. `"stack"` runs one
@@ -91,6 +118,22 @@ before and after the changes below:
   a third pass. In host pipelines, each sorted chunk's fill waits on the GPU
   for the previous chunk's sort, so sorts and downloads overlap the later
   fills. Unsorted searches are unchanged.
+- The device functions for `@cuda.jit` kernels are 2.0-3.7x faster and as
+  fast as the batched stack walk. One thread per query, 1M queries on 1M
+  uniform points, about 33 matches per radius:
+
+  | Function | 3D before | 3D now | 6D before | 6D now | Batched, 3D |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | `nearest` | 10.8 ms | 2.9 ms | 163 ms | 44 ms | 3.0 ms |
+  | `nearest_k`, k = 5 | 23.7 ms | 9.4 ms | 333 ms | 129 ms | 9.1 ms |
+  | `nearest_k`, k = 16 | 54.9 ms | 23.8 ms | 595 ms | 292 ms | 25.7 ms |
+  | `radius_count` | 39.9 ms | 12.5 ms | 609 ms | 236 ms | 13.2 ms |
+  | `radius_next`, every match | 111 ms | 43.9 ms | 1340 ms | 489 ms | 32.5 ms |
+
+  The batched column is `device_query` and `device_query_length` with
+  `walk="stack"`, and a complete `device_query_radius` for `radius_next`.
+  `nearest_k` heaps in local arrays; heaps in rows of global arrays are
+  slower for larger `k`.
 
 ### Fixed
 

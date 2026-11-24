@@ -31,8 +31,17 @@ starts from the root's tight box. A fourth walk, ``"warp"``
 step down to the leaves, scans 32 points at a time, keeps the k-NN list
 sorted across its lanes (``k <= 32``) and counts and writes radius matches
 with warp ballots. The public calls take ``walk="auto"``, ``"stack"`` or
-``"warp"`` (:func:`select_walk`); the stack-free and CCT walks are kept for
-experiments and reached only through these entry points.
+``"warp"`` (:func:`select_walk`); the CCT walk is kept for experiments and
+the stack-free walk for them and for ``radius_next``, and both are reached
+only through these entry points.
+
+The device functions for user kernels (:mod:`gputree._device_functions`)
+build on the pieces of this module: the stack walk and the result objects
+(``nearest``, ``nearest_k``, ``radius_count``), and the move of the stack-free
+walk (:func:`_make_stack_free_move`), which lets ``radius_next`` stop after
+every match and resume. The heap of the ``k`` nearest is built from two
+accessors, so that it can live in one int64 array here and in the caller's
+distance and index arrays there (:func:`_make_heap_process`).
 """
 
 import math
@@ -238,13 +247,62 @@ def _make_stack_traversal(dimensions, element, process):
 
 
 @cache
+def _make_stack_free_move(dimensions):
+    """Return ``move``, the step of cudaKDTree's stack-free walk at an inner node.
+
+    ``move(point, lower, upper, split_axes, split_values, boxed, node,
+    previous, cull)`` returns the node to visit after ``node``, reached from
+    ``previous``, which is 0 beyond the root:
+
+    * from the parent (entering): the near child, unless the node's tight box
+      is out of reach, which sends the walk back to the parent;
+    * from the near child: the far child if its split plane is within reach,
+      else the parent;
+    * from the far child: the parent.
+
+    Boxes are tested only once ``cull`` is finite: until something is found,
+    nothing is out of reach.
+    """
+    get_coord = _make_get_coord(dimensions)
+
+    @cuda.jit(device=True, inline=True)
+    def move(
+        point, lower, upper, split_axes, split_values, boxed, node, previous, cull
+    ):
+        """Return the node that follows ``node``, entered from ``previous``."""
+        parent = node >> int32(1)
+        coordinate = get_coord(point, split_axes[node])
+        split = split_values[node]
+        close = int32(2 * node)
+        if not coordinate < split:
+            close += int32(1)
+        far = close ^ int32(1)
+        if previous == close:
+            offset = coordinate - split
+            following = far if offset * offset < cull else parent
+        elif previous == far:
+            following = parent
+        elif (
+            node < boxed
+            and cull < math.inf
+            and _box_distance(lower, upper, node, point, dimensions) >= cull
+        ):
+            following = parent
+        else:
+            following = close
+        return following
+
+    return move
+
+
+@cache
 def _make_stack_free_traversal(dimensions, element, process):
     """Return cudaKDTree's ``traverse_stack_free`` around ``process``.
 
-    The walk climbs through parents instead of keeping a stack. A node with a
-    tight box is skipped on entry when its box is out of reach.
+    The walk climbs through parents instead of keeping a stack, moving through
+    inner nodes with :func:`_make_stack_free_move`.
     """
-    get_coord = _make_get_coord(dimensions)
+    move = _make_stack_free_move(dimensions)
 
     @cuda.jit(device=True, inline=True)
     def traverse(
@@ -271,7 +329,6 @@ def _make_stack_free_traversal(dimensions, element, process):
         previous = int32(0)
         node = int32(1)
         while True:
-            parent = node >> int32(1)
             if node >= buckets:
                 bucket = int64(node - buckets)
                 start = int32((bucket * n) >> depth)
@@ -283,27 +340,19 @@ def _make_stack_free_traversal(dimensions, element, process):
                     cull = process(
                         values, rows, keys, output, ids, row, float32(squared)
                     )
-                following = parent
+                following = node >> int32(1)
             else:
-                coordinate = get_coord(point, split_axes[node])
-                split = split_values[node]
-                close = int32(2 * node)
-                if not coordinate < split:
-                    close += int32(1)
-                far = close ^ int32(1)
-                if previous == close:
-                    offset = coordinate - split
-                    following = far if offset * offset < cull else parent
-                elif previous == far:
-                    following = parent
-                elif (
-                    node < boxed
-                    and cull < math.inf
-                    and _box_distance(lower, upper, node, point, dimensions) >= cull
-                ):
-                    following = parent
-                else:
-                    following = close
+                following = move(
+                    point,
+                    lower,
+                    upper,
+                    split_axes,
+                    split_values,
+                    boxed,
+                    node,
+                    previous,
+                    cull,
+                )
             if following == 0:
                 return
             previous = node
@@ -460,29 +509,98 @@ def _closest_process(values, rows, keys, output, ids, row, squared):
 
 
 @cuda.jit(device=True, inline=True)
-def _heap_process(values, rows, keys, output, ids, row, squared):
-    """Push into the max-heap of ``rows[1]`` keys (``FlexHeapCandidateList::push``)."""
-    k = rows[1]
-    key = _encode(squared, row)
-    if key < keys[0]:
-        slot = int32(0)
+def _load_key(keys, slot):
+    """Return ``keys[slot]``, the key accessor of a heap in one int64 array."""
+    return keys[slot]
+
+
+@cuda.jit(device=True, inline=True)
+def _store_key(keys, slot, key):
+    """Write ``keys[slot] = key``, the counterpart of :func:`_load_key`."""
+    keys[slot] = key
+
+
+@cache
+def _make_sift_down(load, store):
+    """Return ``sift_down(keys, size, key)`` for a heap read and written by ``load``.
+
+    The heap holds int64 keys that ``load(keys, slot)`` reads and
+    ``store(keys, slot, key)`` writes, wherever they live.
+    """
+
+    @cuda.jit(device=True, inline=True)
+    def sift_down(keys, size, key):
+        """Put ``key`` at the root of a max-heap of ``size`` keys and sift it down."""
+        slot = 0
         while True:
-            largest_key = int64(LARGEST_KEY)
-            first = int32(2 * slot + 1)
-            largest = k
-            if first < k:
-                largest = first
-                largest_key = keys[first]
-            second = first + int32(1)
-            if second < k and keys[second] > largest_key:
-                largest = second
-                largest_key = keys[second]
-            if largest == k or largest_key < key:
-                keys[slot] = key
+            child = 2 * slot + 1
+            if child >= size:
                 break
-            keys[slot] = largest_key
-            slot = largest
-    return _decode_squared(keys[0])
+            if child + 1 < size and load(keys, child + 1) > load(keys, child):
+                child += 1
+            if load(keys, child) <= key:
+                break
+            store(keys, slot, load(keys, child))
+            slot = child
+        store(keys, slot, key)
+
+    return sift_down
+
+
+@cache
+def _make_sort_heap(load, store):
+    """Return ``sort_heap(keys, k)`` for the heap of :func:`_make_sift_down`."""
+    sift_down = _make_sift_down(load, store)
+
+    @cuda.jit(device=True, inline=True)
+    def sort_heap(keys, k):
+        """Sort a max-heap of ``k`` keys in ascending order."""
+        for end in range(k - 1, 0, -1):
+            largest = load(keys, 0)
+            sift_down(keys, end, load(keys, end))
+            store(keys, end, largest)
+
+    return sort_heap
+
+
+@cache
+def _make_heap_process(load, store):
+    """Return the max-heap result object (``FlexHeapCandidateList::push``).
+
+    The heap of ``rows[1]`` keys is read and written by ``load`` and
+    ``store`` (see :func:`_make_sift_down`) in the ``keys`` of ``process``.
+    """
+
+    @cuda.jit(device=True, inline=True)
+    def process(values, rows, keys, output, ids, row, squared):
+        """Push the point into the heap and return the new cull distance."""
+        k = rows[1]
+        key = _encode(squared, row)
+        if key < load(keys, 0):
+            slot = int32(0)
+            while True:
+                largest_key = int64(LARGEST_KEY)
+                first = int32(2 * slot + 1)
+                largest = k
+                if first < k:
+                    largest = first
+                    largest_key = load(keys, first)
+                second = first + int32(1)
+                if second < k and load(keys, second) > largest_key:
+                    largest = second
+                    largest_key = load(keys, second)
+                if largest == k or largest_key < key:
+                    store(keys, slot, key)
+                    break
+                store(keys, slot, largest_key)
+                slot = largest
+        return _decode_squared(load(keys, 0))
+
+    return process
+
+
+_heap_process = _make_heap_process(_load_key, _store_key)
+_sort_heap = _make_sort_heap(_load_key, _store_key)
 
 
 @cuda.jit(device=True, inline=True)
@@ -551,32 +669,6 @@ def _indices_only(indices, distances):
 def _indices_and_distances(indices, distances):
     """Return the fill output of a search with distances."""
     return indices, distances
-
-
-@cuda.jit(device=True, inline=True)
-def _sift_down(keys, size, key):
-    """Put ``key`` at the root of a max-heap of ``size`` keys and sift it down."""
-    slot = 0
-    while True:
-        child = 2 * slot + 1
-        if child >= size:
-            break
-        if child + 1 < size and keys[child + 1] > keys[child]:
-            child += 1
-        if keys[child] <= key:
-            break
-        keys[slot] = keys[child]
-        slot = child
-    keys[slot] = key
-
-
-@cuda.jit(device=True, inline=True)
-def _sort_heap(keys, k):
-    """Sort a max-heap of ``k`` keys in ascending order."""
-    for end in range(k - 1, 0, -1):
-        largest = keys[0]
-        _sift_down(keys, end, keys[end])
-        keys[end] = largest
 
 
 # Kernels ---------------------------------------------------------------------------

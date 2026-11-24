@@ -1,14 +1,11 @@
 """Shared helpers for the gputree tests.
 
-The oracles search by brute force. By default they use the arithmetic of the
-batched searches, which follow cudaKDTree: the squared distance
+The oracles search by brute force with the arithmetic of the searches, which
+follow cudaKDTree: the squared distance
 :func:`gputree._arithmetic.coordinate_squared_distance` in the data's dtype,
 rounded to float32. Searches must return exactly the oracle's distances and
 counts; equal distances may come in any order and, at the k-th neighbor, from
-any of the tied points, which :func:`check_neighbors` allows. With
-``exact=True`` or another norm the oracles use the exact float64
-:func:`gputree._arithmetic.distance` of the public device functions, and break
-equal distances by original index.
+any of the tied points, which :func:`check_neighbors` allows.
 """
 
 import unittest
@@ -18,7 +15,7 @@ import numpy as np
 from numba import cuda, njit
 from numba.core.errors import NumbaPerformanceWarning
 
-from gputree._arithmetic import coordinate_squared_distance, distance
+from gputree._arithmetic import coordinate_squared_distance
 
 
 def require_gpu(test_case):
@@ -27,15 +24,6 @@ def require_gpu(test_case):
         raise unittest.SkipTest("these tests require a physical CUDA device")
     warnings.filterwarnings("ignore", category=NumbaPerformanceWarning)
     return test_case
-
-
-@njit(cache=True)
-def _all_distances(data, queries, p):
-    result = np.empty((queries.shape[0], data.shape[0]))
-    for query in range(queries.shape[0]):
-        for row in range(data.shape[0]):
-            result[query, row] = distance(data, row, queries[query], p)
-    return result
 
 
 @njit(cache=True)
@@ -54,21 +42,14 @@ def search_squared_distances(data, queries):
     return _squared_distances(data, queries)
 
 
-def _table(data, queries, p, exact):
-    """Return the ranking values and whether they are squared distances."""
-    if exact or p != 2.0:
-        return _all_distances(data, queries, p), False
-    return _squared_distances(data, queries), True
-
-
-def brute_nearest(data, queries, k, p=2.0, bound=np.inf, exact=False):
+def brute_nearest(data, queries, k, bound=np.inf):
     """Return the ``(distances, indices, counts)`` the tree must produce.
 
     Distances have the data's dtype; equal distances are ordered by index.
     """
-    table, squared = _table(data, queries, p, exact)
-    limit = table.dtype.type(abs(bound) if p == 2.0 else bound)
-    cutoff = limit * limit if squared else limit
+    table = _squared_distances(data, queries)
+    limit = table.dtype.type(abs(bound))
+    cutoff = limit * limit
     n_queries = len(queries)
     distances = np.full((n_queries, k), np.inf, dtype=data.dtype)
     indices = np.full((n_queries, k), -1, dtype=np.int64)
@@ -80,16 +61,16 @@ def brute_nearest(data, queries, k, p=2.0, bound=np.inf, exact=False):
         order = admissible[np.lexsort((admissible, row[admissible]))][:k]
         counts[query] = len(order)
         values = row[order]
-        distances[query, : len(order)] = np.sqrt(values) if squared else values
+        distances[query, : len(order)] = np.sqrt(values)
         indices[query, : len(order)] = order
     return distances, indices, counts
 
 
-def brute_radius(data, queries, radii, p=2.0, exact=False):
+def brute_radius(data, queries, radii):
     """Return the sorted original indices within every query's radius."""
-    table, squared = _table(data, queries, p, exact)
+    table = _squared_distances(data, queries)
     radii = np.broadcast_to(radii, (len(queries),)).astype(table.dtype)
-    cutoffs = radii * radii if squared else radii
+    cutoffs = radii * radii
     return [
         np.flatnonzero(table[query] <= cutoffs[query]) for query in range(len(queries))
     ]
