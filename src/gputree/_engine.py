@@ -184,6 +184,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         Returns
         -------
         distances : array of float32, shape (q, k)
+            Squared distances.
         indices : array of int32, shape (q, k)
             Missing neighbors have distance ``inf`` and index ``-1``.
         counts : array of int32, shape (q,)

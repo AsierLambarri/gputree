@@ -13,6 +13,13 @@
 
 ### Changed
 
+- **Every returned distance is now the squared Euclidean distance**: k-NN
+  and radius, host and device, the scikit-learn interface and the
+  `cuda.jit` functions `nearest` and `nearest_k`. The searches compare
+  squared distances, so no square root is taken and no rounding is added.
+  numba-kdtree, scipy and scikit-learn return plain distances; take
+  `np.sqrt` where those are needed. `r` and `distance_upper_bound` are still
+  plain distances.
 - float32 and int32 throughout. Points, queries and radii of any real dtype
   are converted to float32 (float64 trees are gone); every result is float32
   (distances, `data`) or int32 (indices, counts, `idx`, radius offsets) in
@@ -22,7 +29,7 @@
 - `gputree.cuda.device_query` and `device_query_radius` take `return_sorted`
   instead of `sort`, as the tree's `query` and `query_radius` do.
 - `gputree.cuda.device_query_radius(..., return_distance=True)` also returns
-  the float32 distance of every match, `(offsets, indices, distances)`,
+  the float32 squared distance of every match, `(offsets, indices, distances)`,
   optionally into a caller's `distances` buffer.
 - `KDTree.query_radius` returns NumPy instead of Numba typed lists: the
   matches as `gputree.Rows`, an `(n,)` sequence of 1-D int32 arrays that are

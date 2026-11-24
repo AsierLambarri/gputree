@@ -197,8 +197,14 @@ def _move(
 
 
 @jitable
+def _squared(distance):
+    """Return the square of a distance, as every gputree search reports it."""
+    return distance * distance
+
+
+@jitable
 def nearest(view, point, distance_upper_bound=math.inf, p=2.0):
-    """Return the nearest point to ``point`` as ``(distance, index)``.
+    """Return the nearest point to ``point`` as ``(squared distance, index)``.
 
     Parameters
     ----------
@@ -215,7 +221,8 @@ def nearest(view, point, distance_upper_bound=math.inf, p=2.0):
     Returns
     -------
     distance : float64
-        Distance to the nearest point, or ``inf`` if there is none.
+        **Squared** distance to the nearest point (the square of the ``p``
+        distance), or ``inf`` if there is none.
     index : int64
         Original index of that point, or ``-1``. Equal distances are broken
         by the smaller original index.
@@ -259,7 +266,7 @@ def nearest(view, point, distance_upper_bound=math.inf, p=2.0):
             n,
             shape,
         )
-    return best, best_index
+    return _squared(best), best_index
 
 
 @jitable
@@ -307,8 +314,9 @@ def nearest_k(view, point, distances, indices, distance_upper_bound=math.inf, p=
     point : array, shape (m,)
         Query coordinates.
     distances : float array, shape (k,)
-        Output distances, sorted in ascending order. Use float64 so that
-        equal rounded distances are not confused during ranking.
+        Output **squared** distances (squares of the ``p`` distance), sorted
+        in ascending order. Use float64 so that equal rounded distances are
+        not confused during ranking.
     indices : int64 array, shape (k,)
         Output original indices. Ties are broken by the smaller index.
     distance_upper_bound : float, optional
@@ -369,6 +377,8 @@ def nearest_k(view, point, distances, indices, distance_upper_bound=math.inf, p=
         distances[0], distances[end] = distances[end], distances[0]
         indices[0], indices[end] = indices[end], indices[0]
         _sift_down(distances, indices, end)
+    for slot in range(found):
+        distances[slot] = _squared(distances[slot])
     for slot in range(found, k):
         distances[slot] = math.inf
         indices[slot] = -1

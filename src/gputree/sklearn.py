@@ -54,7 +54,8 @@ class KDTree(TreeAdapter):
     ----------
     X : array_like or CUDA array, shape (n_samples, n_features)
         Points to index: finite real coordinates, stored as float32. Queries
-        and distances are float32 and indices and counts int32.
+        and distances are float32 and indices and counts int32. Returned
+        distances are **squared** Euclidean distances, unlike scikit-learn's.
     metric : str, default="minkowski"
         One of :attr:`valid_metrics`. Only the Euclidean norm is supported for
         now: ``"euclidean"``, ``"l2"``, or ``"minkowski"`` and ``"p"`` with
@@ -136,9 +137,9 @@ class KDTree(TreeAdapter):
         Returns
         -------
         distances : ndarray of float32, shape (n_queries, k)
-            Returned when ``return_distance`` is True.
+            **Squared** distances, returned when ``return_distance`` is True.
         indices : ndarray of int32, shape (n_queries, k)
-            Equal distances are ordered by index.
+            Equal distances come in tree order.
         """
         k = check_positive_int(k, "k")
         if k > self._engine.n:
@@ -186,7 +187,7 @@ class KDTree(TreeAdapter):
         indices : ndarray of object, shape (n_queries,)
             Arrays of matching indices.
         distances : ndarray of object, shape (n_queries,)
-            Arrays of distances, returned after ``indices`` when
+            Arrays of **squared** distances, returned after ``indices`` when
             ``return_distance`` is True.
         """
         if count_only and return_distance:

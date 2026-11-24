@@ -93,7 +93,7 @@ class RadiusSearchMixin:
         """List radius matches on the host as :class:`~gputree._rows.Rows`.
 
         Returns the rows of original indices (int32), or with ``distances``
-        the pair ``(indices, distances)`` whose distance rows (float32) follow
+        the pair ``(indices, distances)`` whose squared distance rows (float32) follow
         the index rows entry by entry. Rows are sorted by index when ``sort``.
         Both share one offsets array.
         """
@@ -207,7 +207,7 @@ class RadiusSearchMixin:
         """List radius matches on the device as CSR ``(offsets, indices)`` arrays.
 
         With ``with_distances``, returns ``(offsets, indices, distances)``: the
-        float32 distance of every match, in the order of ``indices``. Unsorted
+        float32 squared distance of every match, in the order of ``indices``. Unsorted
         fills write them next to the indices; sorted rows get them after the
         sort, which moves indices only.
 
@@ -272,7 +272,7 @@ class RadiusSearchMixin:
         return offsets, indices
 
     def radius_distances(self, queries, offsets, indices):
-        """Return the Euclidean distance of every CSR match to its query, on the host.
+        """Return the squared distance of every CSR match to its query, on the host.
 
         Distances have the tree's dtype and the arithmetic of the searches.
         """

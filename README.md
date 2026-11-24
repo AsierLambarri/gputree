@@ -101,8 +101,11 @@ The searches are a port of cudaKDTree's stack-based traversal and use its
 arithmetic, as numba-kdtree does for float32 trees:
 
 - Points are ranked by their squared Euclidean distance, computed in
-  float32 with fused multiply-adds. Reported distances are the square
-  roots.
+  float32 with fused multiply-adds. **Every distance gputree returns is that
+  squared distance**, from every interface (k-NN and radius, host and
+  device, scikit-learn and `cuda.jit`). numba-kdtree, scipy and
+  scikit-learn return plain distances; take `np.sqrt` for those. The inputs
+  `r` and `distance_upper_bound` stay plain distances.
 - Equal distances come in tree order. A point exactly at
   `distance_upper_bound` does not count.
 - k-NN rows are sorted by distance. `return_sorted=False` (on the tree's
@@ -153,12 +156,12 @@ tree, rows = neighbors(points, 0.01)
 
 - `query(X, k=1, p=2.0, eps=0.0, distance_upper_bound=inf, return_sorted=True)`
   returns `(distances, indices, counts)` with shapes `(q, k)`, `(q, k)` and
-  `(q,)`. Missing neighbors are `inf` and `-1`.
+  `(q,)`; distances are squared. Missing neighbors are `inf` and `-1`.
 - `query_radius(X, r, p=2.0, eps=0.0, return_sorted=False,
   return_length=False, walk="auto", return_distance=False)` returns the
   matches of every query as `gputree.Rows`: an `(n,)` sequence of 1-D int32
   arrays, the same rows as numba-kdtree's list. With `return_distance=True`
-  it returns `(indices, distances)`, the float32 distances row by row in the
+  it returns `(indices, distances)`, the float32 squared distances row by row in the
   same order; with `return_length=True`, an `(n,)` int32 array of counts.
   Without `return_sorted=True`, the order within a row is unspecified.
 
@@ -200,7 +203,7 @@ from gputree.sklearn import KDTree as SklearnKDTree
 counts = SklearnKDTree(points).query_radius(points[:5], 0.05, count_only=True)
 ```
 
-It returns float32 distances and int32 indices and supports `query` (with
+It returns float32 squared distances and int32 indices and supports `query` (with
 `sort_results`) and `query_radius`, but not kernel density or two-point
 correlation. Only the Euclidean metric is supported for now: `"euclidean"`,
 `"l2"`, or `"minkowski"` and `"p"` with `p = 2`.
@@ -232,7 +235,7 @@ terminal entry holding the total, and the matching `indices`. If you supply an
 valid and `offsets[-1] > len(indices)` signals the overflow. k-NN rows are
 sorted unless you pass `return_sorted=False`; radius rows only with
 `return_sorted=True`, as on the tree's own methods. `return_distance=True`
-adds a third array, the float32 distance of every match in the order of
+adds a third array, the float32 squared distance of every match in the order of
 `indices`; pass a `distances` buffer of the shape of `indices` to reuse one.
 
 ## Inside CUDA kernels
@@ -258,18 +261,19 @@ search[8, 128](tree, device_points[:1000], output)
 Device functions:
 
 - `nearest(view, point, distance_upper_bound=inf, p=2.0)` returns
-  `(distance, index)`.
+  `(squared distance, index)`.
 - `nearest_k(view, point, distances, indices, distance_upper_bound=inf, p=2.0)`
-  fills caller-provided arrays and returns the count.
+  fills caller-provided arrays with squared distances and indices and
+  returns the count.
 - `radius_count(view, point, r, p=2.0)` counts the points within `r`.
 - `radius_next(view, point, r, node=0, previous=-1, row=0, p=2.0)` enumerates
   matches one at a time and returns `(index, node, previous, row)`. Start
   with state `(0, -1, 0)` and stop at index `-1`.
 
-They compute exact float64 distances, break ties by original index and
-accept every Minkowski norm, so they can differ from the batched searches at
-near-ties. The same functions also compile inside `@njit` code on host
-arrays.
+They compute exact float64 distances (returned squared), break ties by
+original index and accept every Minkowski norm, so they can differ from the
+batched searches at near-ties. The same functions also compile inside `@njit`
+code on host arrays.
 
 Without the launch extension, pass `gpu.device_view(tree, stream)`. Keep the
 tree alive until kernels that use it finish. A `DeviceView` is a named tuple

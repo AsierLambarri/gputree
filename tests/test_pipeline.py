@@ -133,8 +133,8 @@ class Results(unittest.TestCase):
                     (unsorted, far), (indices, distances) = found[False], found[True]
                     np.testing.assert_array_equal(far.offsets, unsorted.offsets)
                     owners = np.repeat(np.arange(n), indices.counts)
-                    exact = np.linalg.norm(
-                        points[indices.values] - queries[owners], axis=1
+                    exact = np.sum(
+                        (points[indices.values] - queries[owners]) ** 2, axis=1
                     )
                     np.testing.assert_allclose(
                         distances.values, exact, rtol=1e-6, atol=1e-7

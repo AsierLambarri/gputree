@@ -169,8 +169,9 @@ from. There is no routing: every k-NN and radius call takes the same path.
 - **Arithmetic.** As in cudaKDTree, the squared distance is computed in the
   coordinate type (`_arithmetic.coordinate_squared_distance`, one fused
   multiply-add per axis) and handed to the result objects as float32, also
-  for float64 trees. Distances are reported as square roots, equal distances
-  come in tree order, and a radius test is `squared <= float32(r) ** 2`.
+  for float64 trees. Distances are reported squared, exactly as compared, so
+  no square root is taken; equal distances come in tree order, and a radius
+  test is `squared <= float32(r) ** 2`.
   The tests reproduce this arithmetic on the CPU and require the same
   distances and counts, accepting any tied neighbor.
 - **Additions to cudaKDTree.** k-NN rows are sorted by distance when the walk

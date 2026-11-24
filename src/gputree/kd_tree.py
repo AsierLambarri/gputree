@@ -35,9 +35,12 @@ class KDTree(TreeAdapter):
 
     Notes
     -----
-    Squared distances are evaluated in float32 with fused multiply-adds and
-    equal distances are ordered by original index, so results can differ from
-    numba-kdtree's for points within rounding error of a radius or of a tie.
+    Every distance gputree returns is a **squared** Euclidean distance, unlike
+    numba-kdtree, scipy and scikit-learn, which return distances; the inputs
+    ``r`` and ``distance_upper_bound`` remain plain distances. Squared
+    distances are evaluated in float32 with fused multiply-adds, which is
+    what the searches compare, so results can differ from numba-kdtree's for
+    points within rounding error of a radius or of a tie.
 
     Examples
     --------
@@ -106,10 +109,10 @@ class KDTree(TreeAdapter):
         Returns
         -------
         distances : ndarray, shape (queries, k)
-            float32 distances; ``inf`` for missing neighbors.
+            float32 **squared** distances; ``inf`` for missing neighbors.
         indices : ndarray of int32, shape (queries, k)
-            Original indices; ``-1`` for missing neighbors. Equal distances are
-            ordered by index.
+            Original indices; ``-1`` for missing neighbors. Equal distances come
+            in tree order.
         counts : ndarray of int32, shape (queries,)
             Number of neighbors found.
         """
@@ -170,7 +173,7 @@ class KDTree(TreeAdapter):
             or one warp per query (``"warp"``). ``"auto"`` picks one from the
             tree's size and dimension (see the README).
         return_distance : bool, default=False
-            Also return the distance of every match.
+            Also return the squared distance of every match.
 
         Returns
         -------
@@ -179,8 +182,8 @@ class KDTree(TreeAdapter):
             indices within the radius. ``indices[i]`` is a view of one flat
             array (``indices.values``) cut at ``indices.offsets``.
         distances : gputree.Rows of float32
-            The distances of the matches, in the same order. Returned after
-            ``indices`` when ``return_distance``.
+            The **squared** distances of the matches, in the same order.
+            Returned after ``indices`` when ``return_distance``.
         counts : ndarray of int32, shape (n,)
             The number of matches of every query; returned alone when
             ``return_length``.

@@ -120,7 +120,9 @@ def device_query(
     Returns
     -------
     distances, indices, counts : numba.cuda.devicearray.DeviceNDArray
-        Convert with ``cupy.asarray`` or ``torch.as_tensor`` without copying.
+        As in :meth:`gputree.KDTree.query`: **squared** distances, original
+        indices and the number found. Convert with ``cupy.asarray`` or
+        ``torch.as_tensor`` without copying.
     """
     engine = tree._engine
     k = check_positive_int(k, "k")
@@ -177,7 +179,7 @@ def device_query_radius(
     walk : {"auto", "stack", "warp"}, default="auto"
         As in :meth:`gputree.KDTree.query_radius`.
     return_distance : bool, default=False
-        Also return the distance of every match.
+        Also return the squared distance of every match.
     distances : CUDA array of float32, optional
         Caller-owned output for the distances, with the shape of
         ``indices``; requires ``return_distance`` and ``indices``. It is left
@@ -191,8 +193,8 @@ def device_query_radius(
     indices : numba.cuda.devicearray.DeviceNDArray of int32
         Original indices of the matches.
     distances : numba.cuda.devicearray.DeviceNDArray of float32
-        The distance of every match, in the order of ``indices``; returned
-        last when ``return_distance``.
+        The **squared** distance of every match, in the order of
+        ``indices``; returned last when ``return_distance``.
     """
     if distances is not None and not (return_distance and indices is not None):
         raise ValueError("a distances buffer needs return_distance and indices")

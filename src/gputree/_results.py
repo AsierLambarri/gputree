@@ -103,7 +103,7 @@ def sort_rows(offsets, indices, stream):
 
 @cuda.jit(cache=True)
 def _distances_kernel(points, queries, offsets, indices, distances):
-    """Compute the Euclidean distance of every match of one query per thread."""
+    """Compute the squared Euclidean distance of every match, one query per thread."""
     query = cuda.grid(1)
     if query < queries.shape[0]:
         point = queries[query]
@@ -111,11 +111,11 @@ def _distances_kernel(points, queries, offsets, indices, distances):
             squared = coordinate_squared_distance(
                 points, indices[slot], point, points.shape[1]
             )
-            distances[slot] = math.sqrt(float32(squared))
+            distances[slot] = float32(squared)
 
 
 def match_distances(points, queries, offsets, indices, distances, stream):
-    """Write the Euclidean distance of every CSR match to its query into ``distances``.
+    """Write the squared distance of every CSR match to its query into ``distances``.
 
     ``points`` holds the coordinates in their original order. Distances use
     the arithmetic of the searches (see :mod:`gputree._stack_search`).

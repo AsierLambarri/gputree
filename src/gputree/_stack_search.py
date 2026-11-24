@@ -497,7 +497,7 @@ def _fill_distance_process(values, rows, keys, output, ids, row, squared):
     if squared <= values[0]:
         indices, distances = output
         indices[keys[0]] = ids[row]
-        distances[keys[0]] = math.sqrt(squared)
+        distances[keys[0]] = squared
         keys[0] += 1
     return values[1]
 
@@ -595,7 +595,7 @@ def _closest_kernel(dimensions, dtype, walk):
             distances,
         )
         found = rows[0] >= 0
-        distances[query, 0] = math.sqrt(values[0]) if found else math.inf
+        distances[query, 0] = values[0] if found else math.inf
         indices[query, 0] = ids[rows[0]] if found else -1
         counts[query] = 1 if found else 0
 
@@ -671,7 +671,7 @@ def _k_nearest_kernel(dimensions, dtype, slots, sort, walk):
             row = _decode_row(key)
             squared = _decode_squared(key)
             if row >= 0 and (squared < cutoff or bound == math.inf):
-                distances[query, found] = math.sqrt(squared)
+                distances[query, found] = squared
                 indices[query, found] = ids[row]
                 found += 1
         for rank in range(found, k):
@@ -1034,7 +1034,7 @@ def _fill_leaf_distances(
         if hit:
             target = slot + cuda.popc(hits & below)
             indices[target] = ids[row]
-            distances[target] = math.sqrt(squared)
+            distances[target] = squared
         slot += cuda.popc(hits)
     return slot, cull
 
@@ -1093,7 +1093,7 @@ def _warp_nearest_kernel(dimensions, dtype):
         squared = _decode_squared(keys)
         found = lane < k and row >= 0 and (squared < cutoff or bound == math.inf)
         if lane < k:
-            distances[query, lane] = math.sqrt(squared) if found else math.inf
+            distances[query, lane] = squared if found else math.inf
             indices[query, lane] = ids[row] if found else -1
         total = cuda.popc(_ballot(found))
         if lane == 0:
