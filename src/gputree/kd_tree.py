@@ -10,6 +10,7 @@ from ._validation import (
     check_eps,
     check_p,
     check_positive_int,
+    check_radius_order,
     check_upper_bound,
     is_device_array,
 )
@@ -162,9 +163,11 @@ class KDTree(TreeAdapter):
             Minkowski norm. Only ``p = 2`` is supported for now.
         eps : float, default=0.0
             Accepted for compatibility; the search is always exact.
-        return_sorted : bool, default=False
-            Sort every row by original index. Otherwise the order within a
-            row is unspecified.
+        return_sorted : {False, True, "index", "distance"}, default=False
+            How to order the matches of every row. ``False`` leaves the order
+            unspecified, which is fastest. ``True`` and ``"index"`` sort by
+            original index. ``"distance"`` sorts by squared distance, equal
+            distances by original index. Sorting runs on the GPU.
         walk : {"auto", "stack", "warp"}, default="auto"
             How the search walks the tree: one thread per query (``"stack"``)
             or one warp per query (``"warp"``). ``"auto"`` picks one from the
@@ -188,6 +191,7 @@ class KDTree(TreeAdapter):
         --------
         query_length : Only the counts, without listing the matches.
         """
+        order = check_radius_order(return_sorted)
         p = check_p(p)
         check_eps(eps)
         queries, batch_shape = as_queries(X, self._engine.m, flatten=True)
@@ -195,7 +199,7 @@ class KDTree(TreeAdapter):
         return self._engine.radius_rows(
             queries,
             radii,
-            sort=return_sorted,
+            order=order,
             walk=walk,
             distances=bool(return_distance),
         )

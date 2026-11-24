@@ -180,9 +180,26 @@ from. There is no routing: every k-NN and radius call takes the same path.
   count (the bound of the API is strict), found neighbors come first, and
   the rest of the row is `inf` and `-1`.
 - **Radius lists.** A count pass, a prefix sum, and a fill pass into exact
-  CSR slots, in the order the walk visits the points. When sorting is
-  requested, the GPU sorts rows of up to 32 entries in the registers of one
-  warp and longer rows with one block, in shared memory up to 2,048 entries.
+  CSR slots, in the order the walk visits the points.
+- **Sorted radius rows.** When a radius search is sorted (`return_sorted=True`
+  or `"index"` by original index, `"distance"` by squared distance, then
+  index), the fill pass writes one int64 key per match instead of the index
+  and distance: the original index above the bits of the float32 squared
+  distance, or the reverse. Indices and the bit patterns of non-negative
+  floats are non-negative and order like their values, so a plain ascending
+  sort of the keys gives either order and carries the distance along.
+  `_results.sort_keys` then sorts every CSR row in separate kernels on the
+  same stream and unpacks the keys into indices and distances. A warp takes
+  one row at a time: up to 64 keys are sorted in its registers (a bitonic
+  network of shuffles), up to 256 in its own 2 KB of shared memory. Longer
+  rows are appended to a list with an atomic counter, which a second kernel
+  with a fixed grid (four blocks per multiprocessor) reads on the device and
+  sorts row by row, in shared memory up to 4,096 keys and in place in global
+  memory beyond. Nothing is read on the host, and unsorted fills keep their
+  own kernels. In a host pipeline, each sorted chunk's fill waits on the GPU
+  (an event) for the previous chunk's sort: otherwise every chunk's fill is
+  ready at once and they share the GPU, so every sort, and the download
+  behind it, waits for the last fill.
 
 Two more walks can be selected with `walk=` for tests and experiments, with
 the same result objects and arithmetic: literal ports of cudaKDTree's
@@ -344,9 +361,9 @@ scan inside the bucket `previous`.
   int32 offsets, with rows created as NumPy views only when read. A Numba
   extension type unboxes them into a struct of the two arrays, so `rows[i]`
   and `len(rows)` compile in `@njit` code. Distances are written by the fill
-  kernel itself (`_fill_distance_process`, `_fill_leaf_distances`) unless the
-  rows are sorted; sorting moves indices only, so sorted rows get their
-  distances afterwards from `_results.match_distances`, the same arithmetic.
+  kernel itself (`_fill_distance_process`, `_fill_leaf_distances`); sorted
+  rows get them from their keys. `_results.match_distances` serves the
+  scikit-learn interface, which computes distances for index-sorted rows.
 - **Host results.** Large host results are lent pinned blocks by
   `_device.PinnedPool`. A block's owner is the base of the NumPy array and of
   its views and is held by Numba slices of it, so the block is reused only

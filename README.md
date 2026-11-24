@@ -162,8 +162,11 @@ tree, (rows, counts) = neighbors(points, 0.01)
   query as `gputree.Rows`, an `(n,)` sequence of 1-D int32 arrays (the same
   rows as numba-kdtree's list), and an `(n,)` int32 array with their number.
   With `return_distance=True` it returns `(distances, indices, counts)`, the
-  float32 squared distances as `Rows` in the order of `indices`. Without
-  `return_sorted=True`, the order within a row is unspecified.
+  float32 squared distances as `Rows` in the order of `indices`.
+  `return_sorted` sets the order within a row: `False` (the default) leaves
+  it unspecified, which is fastest; `True` and `"index"` sort by original
+  index; `"distance"` sorts by squared distance, equal distances by index.
+  Rows are sorted on the GPU. Any other value raises `ValueError`.
 - `query_length(X, r, p=2.0, eps=0.0, walk="auto")` returns only the counts.
   It skips listing the matches, which makes it several times faster; it
   replaces numba-kdtree's `return_length=True`.
@@ -240,10 +243,13 @@ every query, one after another, their int32 `counts`, and int32 CSR
 `indices` buffer that is too small, it is left untouched; `offsets` stays
 valid and `offsets[-1] > len(indices)` signals the overflow. k-NN rows are
 sorted unless you pass `return_sorted=False`; radius rows only with
-`return_sorted=True`, as on the tree's own methods. `return_distance=True`
-returns `(distances, indices, counts, offsets)`, the float32 squared distance
-of every match in the order of `indices`; pass a `distances` buffer of the
-shape of `indices` to reuse one.
+`return_sorted=True` or `"index"` (by index) or `"distance"` (by squared
+distance, then index), as on the tree's own methods. Sorting runs on the
+GPU, needs a temporary int64 buffer of the size of `indices` and does not
+wait for the results. `return_distance=True` returns `(distances, indices,
+counts, offsets)`, the float32 squared distance of every match in the order
+of `indices`; pass a `distances` buffer of the shape of `indices` to reuse
+one.
 
 ## Inside CUDA kernels
 

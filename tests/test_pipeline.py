@@ -97,7 +97,7 @@ class Results(unittest.TestCase):
     def test_radius_rows_equal_the_device_path(self):
         for n in SIZES:
             for walk in ("stack", "warp"):
-                for sort in (False, True):
+                for sort in (False, True, "distance"):
                     with self.subTest(n=n, walk=walk, sort=sort):
                         rows, counts = self.tree.query_radius(
                             self.queries[n], RADIUS, return_sorted=sort, walk=walk
@@ -125,34 +125,36 @@ class Results(unittest.TestCase):
         points = self.tree.data.astype(np.float64)
         for n in SIZES[1:]:
             for walk in ("stack", "warp"):
-                with self.subTest(n=n, walk=walk):
-                    queries = self.queries[n]
-                    found = {
-                        sort: self.tree.query_radius(
+                queries = self.queries[n]
+                far, unsorted, _ = self.tree.query_radius(
+                    queries, RADIUS, walk=walk, return_distance=True
+                )
+                owners = np.repeat(np.arange(n), unsorted.counts)
+                for sort in ("index", "distance"):
+                    with self.subTest(n=n, walk=walk, sort=sort):
+                        distances, indices, _ = self.tree.query_radius(
                             queries, RADIUS, return_sorted=sort, walk=walk,
                             return_distance=True,
                         )
-                        for sort in (False, True)
-                    }
-                    (far, unsorted, _), (distances, indices, _) = (
-                        found[False],
-                        found[True],
-                    )
-                    np.testing.assert_array_equal(far.offsets, unsorted.offsets)
-                    owners = np.repeat(np.arange(n), indices.counts)
-                    exact = np.sum(
-                        (points[indices.values] - queries[owners]) ** 2, axis=1
-                    )
-                    np.testing.assert_allclose(
-                        distances.values, exact, rtol=1e-6, atol=1e-7
-                    )
-                    # Sorting reorders each row; the distances come from the
-                    # same arithmetic either way.
-                    order = np.lexsort((unsorted.values, owners))
-                    np.testing.assert_array_equal(
-                        unsorted.values[order], indices.values
-                    )
-                    np.testing.assert_array_equal(far.values[order], distances.values)
+                        np.testing.assert_array_equal(far.offsets, indices.offsets)
+                        exact = np.sum(
+                            (points[indices.values] - queries[owners]) ** 2, axis=1
+                        )
+                        np.testing.assert_allclose(
+                            distances.values, exact, rtol=1e-6, atol=1e-7
+                        )
+                        # Sorting reorders each row; the distances come from the
+                        # same arithmetic either way.
+                        keys = (unsorted.values, owners)
+                        if sort == "distance":
+                            keys = (unsorted.values, far.values, owners)
+                        order = np.lexsort(keys)
+                        np.testing.assert_array_equal(
+                            unsorted.values[order], indices.values
+                        )
+                        np.testing.assert_array_equal(
+                            far.values[order], distances.values
+                        )
 
     def test_counts_equal_the_device_path(self):
         sklearn_tree = SklearnKDTree(self.tree.data)

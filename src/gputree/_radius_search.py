@@ -25,7 +25,7 @@ from ._device import (
     to_host,
 )
 from ._pipeline import Pipeline
-from ._results import match_distances, sort_rows
+from ._results import KEY, match_distances, sort_keys
 from ._rows import Rows
 from ._validation import FLOAT, INDEX, INDEX_MAX, check_disjoint, check_output
 
@@ -80,28 +80,29 @@ class RadiusSearchMixin:
         """Return the walk of a radius search on this tree."""
         return _stack_search.select_walk(walk, self.n, self.m)
 
-    def radius_lists(self, queries, radii, *, sort=False, walk="auto"):
+    def radius_lists(self, queries, radii, *, order=None, walk="auto"):
         """List radius matches as host ``(offsets, indices)`` arrays.
 
-        Queries and radii may live on the host or the device.
+        Queries and radii may live on the host or the device. Rows are sorted
+        as :meth:`radius_csr` says.
         """
-        offsets, indices, _, _ = self.radius_csr(queries, radii, sort=sort, walk=walk)
+        offsets, indices, _, _ = self.radius_csr(queries, radii, order=order, walk=walk)
         stream = as_stream()
         return to_host(offsets, stream, sync=False), to_host(indices, stream)
 
-    def radius_rows(self, queries, radii, *, sort=False, walk="auto", distances=False):
+    def radius_rows(self, queries, radii, *, order=None, walk="auto", distances=False):
         """List radius matches on the host as :class:`~gputree._rows.Rows`.
 
         Returns ``(indices, counts)``: the rows of original indices (int32)
         and the number of matches of every query (int32). With ``distances``,
         returns ``(distances, indices, counts)``, the squared distance rows
-        (float32) following the index rows entry by entry. Rows are sorted by
-        index when ``sort``; both share one offsets array.
+        (float32) following the index rows entry by entry; both share one
+        offsets array. Rows are sorted as :meth:`radius_csr` says.
         """
         if isinstance(queries, np.ndarray):
-            return self._rows_host(queries, radii, sort, walk, distances)
+            return self._rows_host(queries, radii, order, walk, distances)
         device_offsets, *found = self.radius_csr(
-            queries, radii, sort=sort, walk=walk, with_distances=distances
+            queries, radii, order=order, walk=walk, with_distances=distances
         )
         stream = as_stream()
         offsets = to_host(device_offsets, stream)
@@ -113,7 +114,7 @@ class RadiusSearchMixin:
             return Rows(found_distances, offsets), rows, counts
         return rows, counts
 
-    def _rows_host(self, queries, radii, sort, walk, distances):
+    def _rows_host(self, queries, radii, order, walk, distances):
         """List the radius matches of host queries as a pipeline of chunks.
 
         Every chunk is uploaded, counted and scanned first. Then each chunk's
@@ -130,7 +131,7 @@ class RadiusSearchMixin:
                 self._count_chunk(chunk, queries, radii, walk)
                 for chunk in pipeline.chunks
             ]
-            filled, total = [], 0
+            filled, total, sorted_before = [], 0, None
             for chunk, arrays in zip(pipeline.chunks, counted, strict=True):
                 local = to_host(arrays[2], chunk.stream)
                 matches = _checked_total(local[-1])
@@ -140,7 +141,17 @@ class RadiusSearchMixin:
                     )
                 offsets[chunk.start : chunk.stop] = local[:-1] + total
                 np.subtract(local[1:], local[:-1], out=chunk.rows(counts))
-                found = self._fill_chunk(chunk, *arrays, matches, sort, walk, distances)
+                if sorted_before is not None:
+                    # Sorted chunks fill one after another. Otherwise every
+                    # fill is ready at once and they share the GPU, so every
+                    # sort, and the download behind it, waits for the last
+                    # fill (about 10 ms lost at 1M queries).
+                    chunk.stream.wait(sorted_before)
+                found = self._fill_chunk(
+                    chunk, *arrays, matches, order, walk, distances
+                )
+                if order is not None:
+                    sorted_before = record(chunk.stream)
                 filled.append((total, chunk, found))
                 total += matches
             offsets[n_queries] = total
@@ -158,34 +169,59 @@ class RadiusSearchMixin:
         return rows[0], counts
 
     def _fill_chunk(
-        self, chunk, queries, radii, offsets, matches, sort, walk, distances
+        self, chunk, queries, radii, offsets, matches, order, walk, distances
     ):
         """Fill a counted chunk on the device: its indices, and distances if asked.
 
-        Unsorted fills write the distances themselves. Sorting reorders the
-        indices only, so sorted rows get their distances afterwards, from
-        the same arithmetic.
+        Unsorted fills write the indices and distances themselves. Sorted
+        fills write one key per match, which the sort then unpacks into both.
         """
         stream = chunk.stream
         indices = empty(matches, INDEX, stream=stream)
         found = empty(matches, FLOAT, stream=stream) if distances else None
+        keys = self._fill_sorted(
+            queries, radii, offsets, indices, found, order, walk, stream
+        )
+        chunk.hold(indices, found, keys)
+        return (indices,) if found is None else (indices, found)
+
+    def _fill_sorted(
+        self, queries, radii, offsets, indices, distances, order, walk, stream
+    ):
+        """Fill the CSR rows ``offsets`` into ``indices`` (and ``distances``).
+
+        Unsorted fills write the indices and distances themselves. Sorted
+        fills write one int64 key per match, which :func:`sort_keys` sorts
+        and unpacks into both; the keys carry the distances.
+
+        Returns the temporary key buffer of a sorted fill, otherwise None.
+        Keep it alive until the stream's kernels finish.
+        """
+        if order is None:
+            _stack_search.fill(
+                self.box_tree(),
+                queries,
+                radii,
+                offsets,
+                indices,
+                stream,
+                walk=walk,
+                distances=distances,
+            )
+            return None
+        keys = empty(indices.shape, KEY, stream=stream)
         _stack_search.fill(
             self.box_tree(),
             queries,
             radii,
             offsets,
-            indices,
+            keys,
             stream,
             walk=walk,
-            distances=None if sort else found,
+            key_order=order,
         )
-        if sort:
-            sort_rows(offsets, indices, stream)
-            if distances:
-                points = self.original_points(stream)
-                match_distances(points, queries, offsets, indices, found, stream)
-        chunk.hold(indices, found)
-        return (indices,) if found is None else (indices, found)
+        sort_keys(offsets, keys, indices, distances, order, stream)
+        return keys
 
     def _count_chunk(self, chunk, queries, radii, walk):
         """Upload a chunk's queries and radii, count its matches and scan them.
@@ -206,7 +242,7 @@ class RadiusSearchMixin:
         queries,
         radii,
         *,
-        sort=False,
+        order=None,
         walk="auto",
         stream=None,
         offsets=None,
@@ -219,16 +255,20 @@ class RadiusSearchMixin:
         Returns ``(offsets, indices, counts, distances)``: the CSR offsets and
         indices, the number of matches of every query (the count pass's own
         array), and, with ``with_distances``, the float32 squared distance of
-        every match in the order of ``indices`` (otherwise None). Unsorted
-        fills write the distances next to the indices; sorted rows get them
-        after the sort, which moves indices only.
+        every match in the order of ``indices`` (otherwise None).
+
+        Rows are unsorted, or sorted with ``order`` ``"index"`` (by original
+        index) or ``"distance"`` (by squared distance, then index). Unsorted
+        fills write the indices and distances themselves. Sorted fills write
+        one int64 key per match, as many as ``indices`` holds, which are
+        sorted and unpacked into both (:func:`gputree._results.sort_keys`).
 
         With a caller-provided ``indices`` buffer (and ``distances`` buffer of
-        the same shape), counting, scanning and filling run without a host
-        synchronization unless ``sort`` is set. Offsets are int32: more than
-        ``INDEX_MAX - 1`` matches saturate ``offsets[-1]`` at ``INDEX_MAX``,
-        which raises ``OverflowError`` when the total is read and otherwise
-        leaves ``indices`` and ``distances`` untouched.
+        the same shape), counting, scanning, filling and sorting run without a
+        host synchronization. Offsets are int32: more than ``INDEX_MAX - 1``
+        matches saturate ``offsets[-1]`` at ``INDEX_MAX``, which raises
+        ``OverflowError`` when the total is read and otherwise leaves
+        ``indices`` and ``distances`` untouched.
         """
         n_queries = len(queries)
         stream = self.use_stream(stream)
@@ -245,29 +285,18 @@ class RadiusSearchMixin:
             distances = _distance_output(
                 distances, indices, device_queries, offsets, stream
             )
-        _stack_search.fill(
-            self.box_tree(),
+        else:
+            distances = None
+        keys = self._fill_sorted(
             device_queries,
             device_radii,
             offsets,
             indices,
+            distances,
+            order,
+            self._walk(walk),
             stream,
-            walk=self._walk(walk),
-            distances=distances if with_distances and not sort else None,
         )
-        if sort:
-            required = _total(offsets, stream)
-            if required <= indices.size:
-                sort_rows(offsets, indices[:required], stream)
-                if with_distances:
-                    match_distances(
-                        self.original_points(stream),
-                        device_queries,
-                        offsets,
-                        indices,
-                        distances,
-                        stream,
-                    )
         self.retain(
             stream,
             queries,
@@ -278,8 +307,9 @@ class RadiusSearchMixin:
             offsets,
             indices,
             distances,
+            keys,
         )
-        return offsets, indices, counts, distances if with_distances else None
+        return offsets, indices, counts, distances
 
     def radius_distances(self, queries, offsets, indices):
         """Return the squared distance of every CSR match to its query, on the host.

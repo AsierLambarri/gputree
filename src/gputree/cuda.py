@@ -32,6 +32,7 @@ from ._validation import (
     check_eps,
     check_p,
     check_positive_int,
+    check_radius_order,
     check_upper_bound,
 )
 
@@ -174,10 +175,12 @@ def device_query_radius(
         Caller-owned output. Supplying it avoids reading the result size on
         the host. If it is too small, it is left untouched; ``offsets`` stays
         valid, and ``offsets[-1] > indices.size`` signals the overflow.
-    return_sorted : bool, default=False
-        Sort each row by original index, as in
-        :meth:`gputree.KDTree.query_radius`. Otherwise the order within a row
-        is unspecified. Sorting reads the result size on the host.
+    return_sorted : {False, True, "index", "distance"}, default=False
+        The order of the matches of every row, as in
+        :meth:`gputree.KDTree.query_radius`: unspecified (``False``), by
+        original index (``True`` or ``"index"``) or by squared distance, then
+        index (``"distance"``). Sorting runs on the GPU, does not wait for it
+        and needs a temporary int64 buffer of the size of the indices.
     walk : {"auto", "stack", "warp"}, default="auto"
         As in :meth:`gputree.KDTree.query_radius`.
     return_distance : bool, default=False
@@ -204,6 +207,7 @@ def device_query_radius(
     --------
     device_query_length : Only the counts, without listing the matches.
     """
+    order = check_radius_order(return_sorted)
     if distances is not None and not (return_distance and indices is not None):
         raise ValueError("a distances buffer needs return_distance and indices")
     engine = tree._engine
@@ -215,7 +219,7 @@ def device_query_radius(
     offsets, indices, counts, distances = engine.radius_csr(
         queries,
         radii,
-        sort=return_sorted,
+        order=order,
         walk=walk,
         stream=stream,
         offsets=offsets,

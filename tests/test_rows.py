@@ -142,7 +142,7 @@ class DeviceDistances(unittest.TestCase):
 
     def test_device_distances_equal_the_host_ones(self):
         for walk in ("stack", "warp"):
-            for sort in (False, True):
+            for sort in (False, True, "distance"):
                 with self.subTest(walk=walk, sort=sort):
                     distances, indices, counts, offsets = gpu.device_query_radius(
                         self.tree,

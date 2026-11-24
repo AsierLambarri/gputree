@@ -206,7 +206,7 @@ class KDTree(TreeAdapter):
             counts = self._engine.radius_counts(queries, radii, walk=walk)
             return as_host(counts)
         offsets, indices = self._engine.radius_lists(
-            queries, radii, sort=True, walk=walk
+            queries, radii, order="index", walk=walk
         )
         index_rows = _object_rows(offsets, indices)
         if not return_distance:

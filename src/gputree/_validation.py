@@ -65,6 +65,35 @@ def check_upper_bound(distance_upper_bound, p):
     return abs(bound) if p == 2.0 else bound
 
 
+def check_radius_order(return_sorted):
+    """Return the row order that ``return_sorted`` asks of a radius search.
+
+    Parameters
+    ----------
+    return_sorted : {False, True, "index", "distance"}
+        ``False`` leaves rows unsorted, ``True`` and ``"index"`` sort them by
+        original index, ``"distance"`` by squared distance, then index.
+
+    Returns
+    -------
+    {None, "index", "distance"}
+        None for unsorted rows, otherwise the name of the order.
+
+    Raises
+    ------
+    ValueError
+        For any other value.
+    """
+    if isinstance(return_sorted, bool | np.bool_):
+        return "index" if return_sorted else None
+    if isinstance(return_sorted, str) and return_sorted in ("index", "distance"):
+        return return_sorted
+    raise ValueError(
+        "return_sorted must be False, True, 'index' or 'distance', "
+        f"got {return_sorted!r}"
+    )
+
+
 FLOAT = np.dtype(np.float32)
 """The type of every coordinate, radius and distance gputree stores or returns."""
 

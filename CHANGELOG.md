@@ -10,6 +10,12 @@
   thread per query, `"warp"` one warp per query (`k <= 32`; a larger `k`
   raises `ValueError`), and `"auto"` picks one from the tree's size and
   dimension and from `k`.
+- `return_sorted="distance"` on radius searches (`KDTree.query_radius`,
+  `query_radius_parallel` and `gputree.cuda.device_query_radius`, also in
+  `@njit` code): every row is sorted by squared distance, equal distances by
+  original index. `return_sorted` on radius searches now takes `False` (the
+  default, unsorted), `True` or `"index"` (by original index, as before) and
+  `"distance"`; any other value raises `ValueError`.
 
 ### Changed
 
@@ -70,6 +76,21 @@ before and after the changes below:
   into its slice of one host array.
 - Unsorted radius searches with `return_distance=True` write each distance
   in the same kernel as its index.
+- Sorted radius rows use a new segmented sort on the GPU. At 1M points and
+  1M queries with about 33 matches each, a search sorted by index takes
+  36 ms on the device instead of 65, and 40 ms from NumPy to NumPy instead
+  of 67 (with distances: 37 instead of 72, and 42 instead of 86); sorting
+  by distance costs the same. The fill writes one int64 key per match
+  (original index and squared distance, in the order of the sort) and
+  separate kernels sort every row and unpack it into indices and distances:
+  a warp sorts rows of up to 64 matches in its registers and rows of up to
+  256 in shared memory, and a fixed grid of blocks sorts longer rows. Sorting
+  no longer reads the result size on the host, so `device_query_radius` with
+  a caller's `indices` buffer never waits for the GPU when sorting, and
+  sorted `return_distance=True` searches no longer compute the distances in
+  a third pass. In host pipelines, each sorted chunk's fill waits on the GPU
+  for the previous chunk's sort, so sorts and downloads overlap the later
+  fills. Unsorted searches are unchanged.
 
 ### Fixed
 

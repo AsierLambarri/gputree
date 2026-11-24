@@ -12,7 +12,10 @@ to a result object, which returns the new cull distance:
 * :func:`_closest_process`: the closest point (cudaKDTree's ``FCPResult``);
 * :func:`_heap_process`: the ``k`` nearest (``FlexHeapCandidateList``), a
   max-heap of int64 keys that pack the squared distance above the row;
-* :func:`_count_process` and :func:`_fill_process`: radius counts and lists.
+* :func:`_count_process` and :func:`_fill_process`: radius counts and lists;
+  sorted radius rows are listed as int64 keys that pack the squared distance
+  and the original index (:func:`_encode`, :func:`_encode_by_index`) and are
+  sorted afterwards (:mod:`gputree._results`).
 
 As in cudaKDTree, squared distances are computed in the coordinate type and
 handed to the result objects as float32, so float64 trees are ranked at
@@ -416,9 +419,23 @@ def _encode(squared, row):
     """Return the int64 key of a float32 squared distance and a row.
 
     The distance's bits go above the row's, as in cudaKDTree's candidate
-    lists, so keys order like ``(squared, row)``; row -1 sorts last.
+    lists, so keys order like ``(squared, row)``; row -1 sorts last. Radius
+    fills that sort by distance pass the original index in place of the row.
     """
     return (int64(libdevice.float_as_int(squared)) << 32) | int64(uint32(row))
+
+
+@cuda.jit(device=True, inline=True)
+def _encode_by_index(squared, identifier):
+    """Return the int64 key of a radius match that sorts by index, then distance.
+
+    The mirror image of :func:`_encode`: the original index goes above the
+    distance's bits. Indices and the bits of non-negative floats are
+    non-negative and order like their values, so keys order like
+    ``(identifier, squared)``.
+    """
+    bits = int64(uint32(libdevice.float_as_int(squared)))
+    return (int64(identifier) << 32) | bits
 
 
 @cuda.jit(device=True, inline=True)
@@ -500,6 +517,28 @@ def _fill_distance_process(values, rows, keys, output, ids, row, squared):
         distances[keys[0]] = squared
         keys[0] += 1
     return values[1]
+
+
+def _make_fill_key_process(encode):
+    """Return a result object that lists matches as the int64 keys of ``encode``.
+
+    ``encode(squared, identifier)`` packs a match with its original index
+    (``ids[row]``). ``output`` is the key buffer.
+    """
+
+    @cuda.jit(device=True, inline=True)
+    def process(values, rows, keys, output, ids, row, squared):
+        """List the points within the radius as keys."""
+        if squared <= values[0]:
+            output[keys[0]] = encode(squared, ids[row])
+            keys[0] += 1
+        return values[1]
+
+    return process
+
+
+_fill_index_key_process = _make_fill_key_process(_encode_by_index)
+_fill_distance_key_process = _make_fill_key_process(_encode)
 
 
 @cuda.jit(device=True, inline=True)
@@ -738,16 +777,25 @@ def _count_kernel(dimensions, dtype, walk):
     return search
 
 
-@cache
-def _fill_kernel(dimensions, dtype, walk, with_distances=False):
-    """Return the radius-list kernel for one dimension, dtype and walk.
+_FILL_PROCESSES = {
+    "indices": (_fill_process, _indices_only),
+    "distances": (_fill_distance_process, _indices_and_distances),
+    "index_keys": (_fill_index_key_process, _indices_only),
+    "distance_keys": (_fill_distance_key_process, _indices_only),
+}
+"""The result object and fill output of every fill layout (see :func:`fill`)."""
 
-    With ``with_distances``, it also writes the distance of every match.
+
+@cache
+def _fill_kernel(dimensions, dtype, walk, layout="indices"):
+    """Return the radius-list kernel for one dimension, dtype, walk and layout.
+
+    ``layout`` is one of the keys of :data:`_FILL_PROCESSES`: what the kernel
+    writes to ``output`` (and ``distances``); see :func:`fill`.
     """
     element = from_dtype(dtype)
-    process = _fill_distance_process if with_distances else _fill_process
+    process, pack = _FILL_PROCESSES[layout]
     traverse = WALKS[walk](dimensions, element, process)
-    pack = _indices_and_distances if with_distances else _indices_only
 
     @cuda.jit(cache=True)
     def search(
@@ -1039,6 +1087,59 @@ def _fill_leaf_distances(
     return slot, cull
 
 
+def _make_fill_key_leaf(encode):
+    """Return a leaf visitor that writes matches as the int64 keys of ``encode``.
+
+    As :func:`_fill_leaf`; ``output`` is the key buffer, and
+    ``encode(squared, identifier)`` packs a match with its original index.
+    """
+
+    @cuda.jit(device=True, inline=True)
+    def visit(
+        points,
+        ids,
+        point,
+        dimensions,
+        lane,
+        start,
+        stop,
+        slot,
+        squared_radius,
+        cull,
+        output,
+    ):
+        """Write the leaf's points within the radius to ``output[slot:]`` as keys."""
+        below = (uint32(1) << uint32(lane)) - uint32(1)
+        for base in range(start, stop, WARP):
+            row = base + lane
+            hit = False
+            squared = float32(0)
+            if row < stop:
+                squared = float32(
+                    coordinate_squared_distance(points, row, point, dimensions)
+                )
+                hit = squared <= squared_radius
+            hits = _ballot(hit)
+            if hit:
+                output[slot + cuda.popc(hits & below)] = encode(squared, ids[row])
+            slot += cuda.popc(hits)
+        return slot, cull
+
+    return visit
+
+
+_fill_leaf_index_keys = _make_fill_key_leaf(_encode_by_index)
+_fill_leaf_distance_keys = _make_fill_key_leaf(_encode)
+
+_FILL_VISITORS = {
+    "indices": (_fill_leaf, _indices_only),
+    "distances": (_fill_leaf_distances, _indices_and_distances),
+    "index_keys": (_fill_leaf_index_keys, _indices_only),
+    "distance_keys": (_fill_leaf_distance_keys, _indices_only),
+}
+"""The leaf visitor and fill output of every fill layout, for the warp walk."""
+
+
 @cache
 def _warp_nearest_kernel(dimensions, dtype):
     """Return the warp k-NN kernel (``k <= 32``) for one dimension and dtype."""
@@ -1155,15 +1256,15 @@ def _warp_count_kernel(dimensions, dtype):
 
 
 @cache
-def _warp_fill_kernel(dimensions, dtype, with_distances=False):
-    """Return the warp radius-list kernel for one dimension and dtype.
+def _warp_fill_kernel(dimensions, dtype, layout="indices"):
+    """Return the warp radius-list kernel for one dimension, dtype and layout.
 
-    With ``with_distances``, it also writes the distance of every match.
+    ``layout`` is one of the keys of :data:`_FILL_VISITORS`, as in
+    :func:`_fill_kernel`.
     """
     element = from_dtype(dtype)
-    visit = _fill_leaf_distances if with_distances else _fill_leaf
+    visit, pack = _FILL_VISITORS[layout]
     walk = _make_warp_walk(dimensions, element, visit)
-    pack = _indices_and_distances if with_distances else _indices_only
 
     @cuda.jit(cache=True)
     def search(
@@ -1258,8 +1359,8 @@ def select_walk(walk, n_points, dimensions, k=None):
 _unused_scratch = {}
 
 
-def _no_distances():
-    """Return the distances argument of fill kernels that write none (never used)."""
+def no_distances():
+    """Return the distances argument of kernels that write none (never used)."""
     device = cuda.get_current_device().id
     unused = _unused_distances.get(device)
     if unused is None:
@@ -1413,22 +1514,41 @@ def count(index, queries, radii, counts, stream, walk="stack"):
     )
 
 
-def fill(index, queries, radii, offsets, output, stream, walk="stack", distances=None):
+def fill(
+    index,
+    queries,
+    radii,
+    offsets,
+    output,
+    stream,
+    walk="stack",
+    distances=None,
+    key_order=None,
+):
     """Write the matches of every query ``i`` to ``output[offsets[i]:offsets[i + 1]]``.
 
-    With ``distances``, a float32 array like ``output``, also writes the
-    distance of every match there. Nothing is written when ``offsets[-1]``
-    exceeds the size of ``output``. ``walk`` names one of :data:`WALKS`, or is
-    ``"warp"``.
+    By default ``output`` holds the original indices. With ``distances``, a
+    float32 array like ``output``, the fill also writes the distance of every
+    match there. With ``key_order`` (``"index"`` or ``"distance"``), ``output``
+    is an int64 array that receives one key per match instead, which sorts by
+    that order (:func:`_encode_by_index`, :func:`_encode`); keys carry the
+    distances, so ``distances`` must be None. Nothing is written when
+    ``offsets[-1]`` exceeds the size of ``output``. ``walk`` names one of
+    :data:`WALKS`, or is ``"warp"``.
     """
     if not len(queries):
         return
-    with_distances = distances is not None
-    if not with_distances:
-        distances = _no_distances()
+    if key_order is not None:
+        if distances is not None:
+            raise ValueError("keys carry the distances: pass no distances buffer")
+        layout = f"{key_order}_keys"
+    else:
+        layout = "indices" if distances is None else "distances"
+    if distances is None:
+        distances = no_distances()
     if walk == "warp":
         launch_kernel(
-            _warp_fill_kernel(queries.shape[1], queries.dtype, with_distances),
+            _warp_fill_kernel(queries.shape[1], queries.dtype, layout),
             _warp_blocks(len(queries)),
             THREADS,
             stream,
@@ -1438,7 +1558,7 @@ def fill(index, queries, radii, offsets, output, stream, walk="stack", distances
         )
         return
     launch_kernel(
-        _fill_kernel(queries.shape[1], queries.dtype, walk, with_distances),
+        _fill_kernel(queries.shape[1], queries.dtype, walk, layout),
         _blocks(len(queries)),
         THREADS,
         stream,
