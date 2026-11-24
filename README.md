@@ -105,8 +105,9 @@ arithmetic, as numba-kdtree does for float32 trees:
   roots.
 - Equal distances come in tree order. A point exactly at
   `distance_upper_bound` does not count.
-- k-NN rows are sorted by distance. `return_sorted=False` (`sort=False` on
-  the device calls) skips the sort, which is slightly faster.
+- k-NN rows are sorted by distance. `return_sorted=False` (on the tree's
+  methods and on the device calls alike) skips the sort, which is slightly
+  faster.
 - Only the Euclidean norm (`p = 2`) is supported for now; other values raise
   `ValueError`.
 
@@ -214,7 +215,9 @@ device_points = cuda.to_device(points)
 tree = KDTree(device_points)
 
 distances, indices, counts = gpu.device_query(tree, device_points[:1000], k=4)
-offsets, matches = gpu.device_query_radius(tree, device_points[:1000], 0.01, sort=True)
+offsets, matches = gpu.device_query_radius(
+    tree, device_points[:1000], 0.01, return_sorted=True
+)
 first_row = matches[offsets[0]:offsets[1]]
 ```
 
@@ -227,7 +230,8 @@ Radius results are CSR arrays: int32 `offsets` with one entry per query plus a
 terminal entry holding the total, and the matching `indices`. If you supply an
 `indices` buffer that is too small, it is left untouched; `offsets` stays
 valid and `offsets[-1] > len(indices)` signals the overflow. k-NN rows are
-sorted unless you pass `sort=False`; radius rows only with `sort=True`.
+sorted unless you pass `return_sorted=False`; radius rows only with
+`return_sorted=True`, as on the tree's own methods.
 
 ## Inside CUDA kernels
 

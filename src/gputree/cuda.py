@@ -87,7 +87,7 @@ def device_query(
     *,
     stream=None,
     out=None,
-    sort=True,
+    return_sorted=True,
     walk="auto",
 ):
     """Find the ``k`` nearest neighbors of every query and keep the results on the GPU.
@@ -110,9 +110,10 @@ def device_query(
         Caller-owned ``(distances, indices, counts)`` of shapes ``(q, k)``,
         ``(q, k)`` and ``(q,)``, of float32, int32 and int32. They
         must be writable, C-contiguous and must not overlap the queries.
-    sort : bool, default=True
-        Sort every row by distance, then original index. Otherwise the
-        neighbors of a row come in an unspecified order, which is faster.
+    return_sorted : bool, default=True
+        Sort every row by distance, nearest first, as in
+        :meth:`gputree.KDTree.query`. Otherwise the neighbors of a row come
+        in an unspecified order, which is slightly faster.
     walk : {"auto", "stack", "warp"}, default="auto"
         As in :meth:`gputree.KDTree.query`.
 
@@ -129,7 +130,7 @@ def device_query(
     stream = engine.use_stream(stream)
     queries = _device_queries(engine, X, stream)
     return engine.nearest(
-        queries, k, bound, sort=sort, walk=walk, stream=stream, out=out
+        queries, k, bound, sort=return_sorted, walk=walk, stream=stream, out=out
     )
 
 
@@ -143,7 +144,7 @@ def device_query_radius(
     stream=None,
     offsets=None,
     indices=None,
-    sort=False,
+    return_sorted=False,
     walk="auto",
 ):
     """Find every point within ``r`` of each query and return CSR arrays on the GPU.
@@ -167,9 +168,10 @@ def device_query_radius(
         Caller-owned output. Supplying it avoids reading the result size on
         the host. If it is too small, it is left untouched; ``offsets`` stays
         valid, and ``offsets[-1] > indices.size`` signals the overflow.
-    sort : bool, default=False
-        Sort each row by original index. Otherwise the order within a row is
-        unspecified. Sorting reads the result size on the host.
+    return_sorted : bool, default=False
+        Sort each row by original index, as in
+        :meth:`gputree.KDTree.query_radius`. Otherwise the order within a row
+        is unspecified. Sorting reads the result size on the host.
     walk : {"auto", "stack", "warp"}, default="auto"
         As in :meth:`gputree.KDTree.query_radius`.
 
@@ -190,7 +192,7 @@ def device_query_radius(
     return engine.radius_csr(
         queries,
         radii,
-        sort=sort,
+        sort=return_sorted,
         walk=walk,
         stream=stream,
         offsets=offsets,

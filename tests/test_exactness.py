@@ -154,7 +154,7 @@ class RadiusSearches(unittest.TestCase):
         expected = brute_radius(data, queries, 0.3)
         tree = gputree.KDTree(data)
         offsets, indices = gpu.device_query_radius(
-            tree, cp.asarray(queries), 0.3, sort=True
+            tree, cp.asarray(queries), 0.3, return_sorted=True
         )
         offsets, indices = offsets.copy_to_host(), indices.copy_to_host()
         rows = [

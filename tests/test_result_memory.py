@@ -14,7 +14,9 @@ from gputree._device import PINNED_MINIMUM, PinnedPool
 
 def _csr_rows(tree, queries, radius):
     """Return the reference rows of a radius search, sorted, from the device CSR."""
-    offsets, indices = gpu.device_query_radius(tree, queries, radius, sort=True)
+    offsets, indices = gpu.device_query_radius(
+        tree, queries, radius, return_sorted=True
+    )
     offsets, indices = offsets.copy_to_host(), indices.copy_to_host()
     return [indices[offsets[i] : offsets[i + 1]] for i in range(len(offsets) - 1)]
 

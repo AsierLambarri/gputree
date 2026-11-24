@@ -87,7 +87,9 @@ class Results(unittest.TestCase):
                                 continue
                             device = gpu.device_query(
                                 self.tree, self._device(n), k,
-                                distance_upper_bound=bound, sort=sort, walk=walk,
+                                distance_upper_bound=bound,
+                                return_sorted=sort,
+                                walk=walk,
                             )
                             for got, want in zip(host, device, strict=True):
                                 np.testing.assert_array_equal(got, want.copy_to_host())
@@ -104,7 +106,11 @@ class Results(unittest.TestCase):
                         if not n:
                             continue
                         offsets, indices = gpu.device_query_radius(
-                            self.tree, self._device(n), RADIUS, sort=sort, walk=walk
+                            self.tree,
+                            self._device(n),
+                            RADIUS,
+                            return_sorted=sort,
+                            walk=walk,
                         )
                         offsets = offsets.copy_to_host()
                         lengths, values = _flat_rows(rows)

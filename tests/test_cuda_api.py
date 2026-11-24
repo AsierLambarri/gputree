@@ -203,7 +203,7 @@ class DeviceBatches(unittest.TestCase):
 
     def test_device_query_radius_capacity_and_sorting(self):
         reference_offsets, reference_indices = gpu.device_query_radius(
-            self.tree, self.queries, 0.4, sort=True
+            self.tree, self.queries, 0.4, return_sorted=True
         )
         total = int(reference_offsets.copy_to_host()[-1])
         offsets = cp.empty(301, cp.int64)
@@ -217,7 +217,9 @@ class DeviceBatches(unittest.TestCase):
         self.assertTrue(bool((small == -7).all()))
         np.testing.assert_array_equal(offsets.get(), reference_offsets.copy_to_host())
         exact = cp.empty(total, cp.int64)
-        gpu.device_query_radius(self.tree, self.queries, 0.4, indices=exact, sort=True)
+        gpu.device_query_radius(
+            self.tree, self.queries, 0.4, indices=exact, return_sorted=True
+        )
         np.testing.assert_array_equal(exact.get(), reference_indices.copy_to_host())
 
     def test_streams_and_construction_stream_lifetime(self):
@@ -252,7 +254,7 @@ data = rng.random((20000, 3)).astype(np.float32)
 tree = gputree.KDTree(data)
 distances, indices, counts = gpu.device_query(tree, data[:100], k=3)
 assert (indices.copy_to_host()[:, 0] == np.arange(100)).all()
-offsets, found = gpu.device_query_radius(tree, data[:100], 0.05, sort=True)
+offsets, found = gpu.device_query_radius(tree, data[:100], 0.05, return_sorted=True)
 assert offsets.copy_to_host()[-1] == found.shape[0]
 """
 

@@ -19,6 +19,8 @@
   Python, `@njit`, scikit-learn and `gputree.cuda`. Device output buffers
   passed with `out=`, `offsets=` or `indices=` must be int32 where they were
   int64. Pickled float64 trees are converted on load.
+- `gputree.cuda.device_query` and `device_query_radius` take `return_sorted`
+  instead of `sort`, as the tree's `query` and `query_radius` do.
 - `KDTree.query_radius` returns NumPy instead of Numba typed lists: the
   matches as `gputree.Rows`, an `(n,)` sequence of 1-D int32 arrays that are
   views of one flat array (`rows.values`, cut at `rows.offsets`), created only
@@ -203,7 +205,7 @@ under "Breaking changes".
 | `gputree.device`, `gputree.block` | Removed | Import the same names from `gputree.cuda`. |
 | `KDTree.idx` and `KDTree.size` reported numba-kdtree's layout | They describe gputree's own tree | `idx` is the original index of every heap node, and `size` equals the number of points. Only code that interpreted numba-kdtree's internal layout is affected. |
 | `leafsize` chose the CUDA block size | `leafsize` has no effect | Nothing; it is still accepted, stored and pickled for compatibility. |
-| Unsorted radius rows came in a fixed order | The order within a row is unspecified | Pass `return_sorted=True` (or `sort=True` on the device call) when the order matters. Rows hold the same points either way, but the unsorted order can change with the batch size. |
+| Unsorted radius rows came in a fixed order | The order within a row is unspecified | Pass `return_sorted=True` when the order matters. Rows hold the same points either way, but the unsorted order can change with the batch size. |
 | Integer and other non-float coordinates were converted to float64 | Coordinates must be float32 or float64; anything else raises `TypeError` | Convert data explicitly, e.g. `data.astype(np.float64)`. In `@njit` code, the error is a compile-time `TypingError`. |
 | Queries and `root_bbox` were converted to the tree's dtype | They must already have the tree's dtype | Convert queries to the tree's dtype yourself, so precision is never lost silently. Radii may still be Python numbers or floating arrays. |
 | `gputree.cuda` returned CuPy arrays | `gputree.cuda` returns Numba device arrays instead of CuPy arrays | `cupy.asarray(result)` converts without copying. Any CUDA-array-interface input (CuPy, PyTorch, Numba) is still accepted. |

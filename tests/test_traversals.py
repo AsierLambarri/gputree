@@ -190,7 +190,11 @@ class PublicWalks(unittest.TestCase):
                         [row.tolist() for row in expected_rows],
                     )
                     offsets, indices = gpu.device_query_radius(
-                        tree, cuda.to_device(queries), 0.2, sort=True, walk=walk
+                        tree,
+                        cuda.to_device(queries),
+                        0.2,
+                        return_sorted=True,
+                        walk=walk,
                     )
                     offsets, indices = offsets.copy_to_host(), indices.copy_to_host()
                     self.assertEqual(
