@@ -14,7 +14,7 @@ from gputree._device import PINNED_MINIMUM, PinnedPool
 
 def _csr_rows(tree, queries, radius):
     """Return the reference rows of a radius search, sorted, from the device CSR."""
-    offsets, indices = gpu.device_query_radius(
+    indices, _, offsets = gpu.device_query_radius(
         tree, queries, radius, return_sorted=True
     )
     offsets, indices = offsets.copy_to_host(), indices.copy_to_host()
@@ -32,7 +32,7 @@ class RadiusRows(unittest.TestCase):
         self.queries = [rng.random((20_000, 3)).astype(np.float32) for _ in range(4)]
 
     def _rows(self, queries):
-        return self.tree.query_radius(queries, self.radius, return_sorted=True)
+        return self.tree.query_radius(queries, self.radius, return_sorted=True)[0]
 
     def test_results_use_the_pinned_pool(self):
         rows = self._rows(self.queries[0])
@@ -62,7 +62,7 @@ class RadiusRows(unittest.TestCase):
     def test_rows_outlive_their_list_in_njit_code(self):
         @njit
         def first_rows(tree, queries, radius):
-            rows = tree.query_radius(queries, radius, return_sorted=True)
+            rows, _ = tree.query_radius(queries, radius, return_sorted=True)
             return rows[0], rows[1][1:]
 
         expected = _csr_rows(self.tree, self.queries[0], self.radius)
@@ -85,9 +85,7 @@ class RadiusRows(unittest.TestCase):
         self.assertLessEqual(pool.pinned_bytes, pinned)
 
     def test_lengths_are_an_array(self):
-        lengths = self.tree.query_radius(
-            self.queries[0], self.radius, return_length=True
-        )
+        lengths = self.tree.query_length(self.queries[0], self.radius)
         rows = _csr_rows(self.tree, self.queries[0], self.radius)
         self.assertEqual(lengths.dtype, np.int32)
         np.testing.assert_array_equal(lengths, [len(row) for row in rows])

@@ -79,45 +79,45 @@ class RadiusResults(unittest.TestCase):
         self.queries = rng.random((500, 3)).astype(np.float32)
 
     def test_result_types(self):
-        rows = self.tree.query_radius(self.queries, 0.1)
-        indices, distances = self.tree.query_radius(
+        indices, counts = self.tree.query_radius(self.queries, 0.1)
+        distances, same_indices, same_counts = self.tree.query_radius(
             self.queries, 0.1, return_distance=True
         )
-        counts = self.tree.query_radius(self.queries, 0.1, return_length=True)
-        self.assertIsInstance(rows, Rows)
-        self.assertEqual(rows.values.dtype, np.int32)
+        self.assertIsInstance(indices, Rows)
+        self.assertEqual(indices.values.dtype, np.int32)
         self.assertEqual(distances.values.dtype, np.float32)
-        self.assertIs(indices.offsets, distances.offsets)
+        self.assertIs(same_indices.offsets, distances.offsets)
         self.assertEqual((counts.shape, counts.dtype), ((500,), np.int32))
-        np.testing.assert_array_equal(rows.counts, counts)
-        with self.assertRaises(ValueError):
-            self.tree.query_radius(
-                self.queries, 0.1, return_length=True, return_distance=True
-            )
+        np.testing.assert_array_equal(indices.counts, counts)
+        np.testing.assert_array_equal(same_indices.values, indices.values)
+        np.testing.assert_array_equal(same_counts, counts)
+        np.testing.assert_array_equal(
+            self.tree.query_length(self.queries, 0.1), counts
+        )
 
     def test_njit_results(self):
         @njit
         def search(tree, queries):
-            rows = tree.query_radius(queries, 0.1, return_sorted=True)
-            indices, distances = tree.query_radius(
+            indices, counts = tree.query_radius(queries, 0.1, return_sorted=True)
+            distances, _, _ = tree.query_radius(
                 queries, 0.1, return_sorted=True, return_distance=True
             )
-            counts = tree.query_radius(queries, 0.1, return_length=True)
-            return rows, indices, distances, counts
+            lengths = tree.query_length(queries, 0.1)
+            return indices, counts, distances, lengths
 
-        rows, indices, distances, counts = search(self.tree, self.queries)
-        want_indices, want_distances = self.tree.query_radius(
+        indices, counts, distances, lengths = search(self.tree, self.queries)
+        want_distances, want_indices, want_counts = self.tree.query_radius(
             self.queries, 0.1, return_sorted=True, return_distance=True
         )
-        np.testing.assert_array_equal(rows.values, want_indices.values)
         np.testing.assert_array_equal(indices.values, want_indices.values)
         np.testing.assert_array_equal(distances.values, want_distances.values)
-        np.testing.assert_array_equal(counts, want_indices.counts)
+        np.testing.assert_array_equal(counts, want_counts)
+        np.testing.assert_array_equal(lengths, want_counts)
 
     def test_njit_flags_must_be_constants(self):
         @njit
         def search(tree, queries, flag):
-            return tree.query_radius(queries, 0.1, return_length=flag)
+            return tree.query_radius(queries, 0.1, return_distance=flag)
 
         with self.assertRaises(TypingError):
             search(self.tree, self.queries, True)
@@ -144,7 +144,7 @@ class DeviceDistances(unittest.TestCase):
         for walk in ("stack", "warp"):
             for sort in (False, True):
                 with self.subTest(walk=walk, sort=sort):
-                    offsets, indices, distances = gpu.device_query_radius(
+                    distances, indices, counts, offsets = gpu.device_query_radius(
                         self.tree,
                         self.device,
                         0.08,
@@ -152,7 +152,8 @@ class DeviceDistances(unittest.TestCase):
                         walk=walk,
                         return_distance=True,
                     )
-                    want_indices, want_distances = self._host(sort, walk)
+                    want_distances, want_indices, want_counts = self._host(sort, walk)
+                    np.testing.assert_array_equal(counts.copy_to_host(), want_counts)
                     np.testing.assert_array_equal(
                         offsets.copy_to_host(), want_indices.offsets
                     )
@@ -164,7 +165,7 @@ class DeviceDistances(unittest.TestCase):
                     )
 
     def test_caller_buffers(self):
-        want_indices, want_distances = self._host(True, "stack")
+        want_distances, want_indices, _ = self._host(True, "stack")
         total = len(want_indices.values)
         offsets = cuda.device_array(len(self.queries) + 1, np.int32)
         indices = cuda.device_array(total + 10, np.int32)
@@ -179,10 +180,10 @@ class DeviceDistances(unittest.TestCase):
             return_sorted=True,
             return_distance=True,
         )
-        # The results are the caller's buffers.
+        # The CSR results are the caller's buffers.
         self.assertEqual(
-            [pointer(array) for array in result],
-            [pointer(array) for array in (offsets, indices, distances)],
+            [pointer(result[index]) for index in (0, 1, 3)],
+            [pointer(array) for array in (distances, indices, offsets)],
         )
         np.testing.assert_array_equal(
             indices.copy_to_host()[:total], want_indices.values
@@ -192,17 +193,17 @@ class DeviceDistances(unittest.TestCase):
         )
 
     def test_too_small_buffers_are_left_untouched(self):
-        total = len(self._host(False, "stack")[0].values)
+        total = len(self._host(False, "stack")[1].values)
         indices = cuda.to_device(np.full(total - 1, -5, np.int32))
         distances = cuda.to_device(np.full(total - 1, -5.0, np.float32))
-        offsets, _, _ = gpu.device_query_radius(
+        offsets = gpu.device_query_radius(
             self.tree,
             self.device,
             0.08,
             indices=indices,
             distances=distances,
             return_distance=True,
-        )
+        )[3]
         self.assertGreater(offsets.copy_to_host()[-1], total - 1)
         self.assertTrue((indices.copy_to_host() == -5).all())
         self.assertTrue((distances.copy_to_host() == -5).all())
@@ -231,6 +232,19 @@ class DeviceDistances(unittest.TestCase):
                 distances=cuda.device_array(10, np.float32),
                 return_distance=True,
             )
+
+
+@require_gpu
+class DeviceLength(unittest.TestCase):
+    def test_device_counts_equal_the_host_ones(self):
+        rng = np.random.default_rng(14)
+        tree = gputree.KDTree(rng.random((5_000, 3)).astype(np.float32))
+        queries = rng.random((700, 3)).astype(np.float32)
+        counts = gpu.device_query_length(tree, cuda.to_device(queries), 0.08)
+        _, want = tree.query_radius(queries, 0.08)
+        self.assertEqual(counts.dtype, np.int32)
+        np.testing.assert_array_equal(counts.copy_to_host(), want)
+        np.testing.assert_array_equal(tree.query_length(queries, 0.08), want)
 
 
 if __name__ == "__main__":

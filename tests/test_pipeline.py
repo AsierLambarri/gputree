@@ -99,13 +99,13 @@ class Results(unittest.TestCase):
             for walk in ("stack", "warp"):
                 for sort in (False, True):
                     with self.subTest(n=n, walk=walk, sort=sort):
-                        rows = self.tree.query_radius(
+                        rows, counts = self.tree.query_radius(
                             self.queries[n], RADIUS, return_sorted=sort, walk=walk
                         )
-                        self.assertEqual(len(rows), n)
+                        self.assertEqual((len(rows), len(counts)), (n, n))
                         if not n:
                             continue
-                        offsets, indices = gpu.device_query_radius(
+                        indices, device_counts, offsets = gpu.device_query_radius(
                             self.tree,
                             self._device(n),
                             RADIUS,
@@ -115,6 +115,10 @@ class Results(unittest.TestCase):
                         offsets = offsets.copy_to_host()
                         lengths, values = _flat_rows(rows)
                         np.testing.assert_array_equal(lengths, np.diff(offsets))
+                        np.testing.assert_array_equal(counts, lengths)
+                        np.testing.assert_array_equal(
+                            device_counts.copy_to_host(), counts
+                        )
                         np.testing.assert_array_equal(values, indices.copy_to_host())
 
     def test_radius_distances_follow_their_indices(self):
@@ -130,7 +134,10 @@ class Results(unittest.TestCase):
                         )
                         for sort in (False, True)
                     }
-                    (unsorted, far), (indices, distances) = found[False], found[True]
+                    (far, unsorted, _), (distances, indices, _) = (
+                        found[False],
+                        found[True],
+                    )
                     np.testing.assert_array_equal(far.offsets, unsorted.offsets)
                     owners = np.repeat(np.arange(n), indices.counts)
                     exact = np.sum(
@@ -151,25 +158,21 @@ class Results(unittest.TestCase):
         sklearn_tree = SklearnKDTree(self.tree.data)
         for n in SIZES:
             with self.subTest(n=n):
-                lengths = self.tree.query_radius(
-                    self.queries[n], RADIUS, return_length=True
-                )
+                lengths = self.tree.query_length(self.queries[n], RADIUS)
                 counts = sklearn_tree.query_radius(
                     self.queries[n], RADIUS, count_only=True
                 )
                 self.assertEqual(lengths.shape, (n,))
                 if not n:
                     continue
-                offsets, _ = gpu.device_query_radius(
-                    self.tree, self._device(n), RADIUS
-                )
+                offsets = gpu.device_query_radius(self.tree, self._device(n), RADIUS)[2]
                 want = np.diff(offsets.copy_to_host())
                 np.testing.assert_array_equal(lengths, want)
                 np.testing.assert_array_equal(counts, want)
 
     def test_rows_of_every_chunk_survive_later_calls(self):
         n = SIZES[-1]
-        rows = self.tree.query_radius(self.queries[n], RADIUS, return_sorted=True)
+        rows, _ = self.tree.query_radius(self.queries[n], RADIUS, return_sorted=True)
         kept = {query: rows[query] for query in (0, n // 2, n - 1)}
         expected = {query: row.copy() for query, row in kept.items()}
         piece = rows[n - 2][1:]

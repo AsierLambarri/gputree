@@ -28,16 +28,22 @@
   int64. Pickled float64 trees are converted on load.
 - `gputree.cuda.device_query` and `device_query_radius` take `return_sorted`
   instead of `sort`, as the tree's `query` and `query_radius` do.
-- `gputree.cuda.device_query_radius(..., return_distance=True)` also returns
-  the float32 squared distance of every match, `(offsets, indices, distances)`,
-  optionally into a caller's `distances` buffer.
-- `KDTree.query_radius` returns NumPy instead of Numba typed lists: the
-  matches as `gputree.Rows`, an `(n,)` sequence of 1-D int32 arrays that are
-  views of one flat array (`rows.values`, cut at `rows.offsets`), created only
-  when read; `return_length=True` gives an `(n,)` int32 array of counts. The
-  new `return_distance=True` also returns the float32 distances as `Rows` in
-  the same order. `Rows` can be passed to, used in and returned from `@njit`
-  code, where the two flags must be constants.
+- Radius searches always return indices and counts, with distances optional
+  and first, in k-NN's order:
+  - `KDTree.query_radius` returns `(indices, counts)`, or
+    `(distances, indices, counts)` with the new `return_distance=True`.
+    `indices` and `distances` are `gputree.Rows`, an `(n,)` sequence of 1-D
+    arrays that are views of one flat array (`rows.values`, cut at
+    `rows.offsets`) created only when read, instead of Numba typed lists;
+    `counts` is an `(n,)` int32 array. `Rows` can be passed to, used in and
+    returned from `@njit` code, where `return_distance` must be a constant.
+  - `gputree.cuda.device_query_radius` returns `(indices, counts, offsets)`
+    instead of `(offsets, indices)`, or `(distances, indices, counts,
+    offsets)` with `return_distance=True`, optionally into a caller's
+    `distances` buffer.
+- `return_length=True` is replaced by `KDTree.query_length` and
+  `gputree.cuda.device_query_length`, which return only the counts and skip
+  listing the matches.
 
 ### Performance
 
@@ -50,7 +56,7 @@ before and after the changes below:
 | `query(k=16)` | 50 ms | 22 ms | 21 ms |
 | `query_radius`, about 33 matches per query | 198 ms | 34 ms | 32 ms |
 | `query_radius(return_distance=True)` | | 38 ms | |
-| `query_radius(return_length=True)` | 132 ms | 13 ms | 12 ms |
+| `query_length` (was `query_radius(return_length=True)`) | 132 ms | 13 ms | 12 ms |
 
 - Results are float32 and int32, so `k = 16` sends 136 MB instead of 200.
 - Radius results are flat NumPy arrays (`Rows`) instead of one typed-list

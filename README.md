@@ -11,7 +11,7 @@ points = np.random.default_rng(0).random((100_000, 3), dtype=np.float32)
 tree = KDTree(points)
 
 distances, indices, counts = tree.query(points[:5], k=8)
-neighbors = tree.query_radius(points[:5], r=0.01, return_sorted=True)
+neighbors, counts = tree.query_radius(points[:5], r=0.01, return_sorted=True)
 ```
 
 Two interfaces share one implementation:
@@ -151,27 +151,30 @@ def neighbors(points, radius):
     tree = KDTree(points)  # construction runs in object mode
     return tree, tree.query_radius_parallel(points, radius, return_sorted=True)
 
-tree, rows = neighbors(points, 0.01)
+tree, (rows, counts) = neighbors(points, 0.01)
 ```
 
 - `query(X, k=1, p=2.0, eps=0.0, distance_upper_bound=inf, return_sorted=True)`
   returns `(distances, indices, counts)` with shapes `(q, k)`, `(q, k)` and
   `(q,)`; distances are squared. Missing neighbors are `inf` and `-1`.
-- `query_radius(X, r, p=2.0, eps=0.0, return_sorted=False,
-  return_length=False, walk="auto", return_distance=False)` returns the
-  matches of every query as `gputree.Rows`: an `(n,)` sequence of 1-D int32
-  arrays, the same rows as numba-kdtree's list. With `return_distance=True`
-  it returns `(indices, distances)`, the float32 squared distances row by row in the
-  same order; with `return_length=True`, an `(n,)` int32 array of counts.
-  Without `return_sorted=True`, the order within a row is unspecified.
+- `query_radius(X, r, p=2.0, eps=0.0, return_sorted=False, walk="auto",
+  return_distance=False)` returns `(indices, counts)`: the matches of every
+  query as `gputree.Rows`, an `(n,)` sequence of 1-D int32 arrays (the same
+  rows as numba-kdtree's list), and an `(n,)` int32 array with their number.
+  With `return_distance=True` it returns `(distances, indices, counts)`, the
+  float32 squared distances as `Rows` in the order of `indices`. Without
+  `return_sorted=True`, the order within a row is unspecified.
+- `query_length(X, r, p=2.0, eps=0.0, walk="auto")` returns only the counts.
+  It skips listing the matches, which makes it several times faster; it
+  replaces numba-kdtree's `return_length=True`.
 
   `Rows` holds one flat array (`rows.values`) cut at `rows.offsets`, so no
   per-query object is built: `rows[i]` returns a NumPy view when you read
   it, and `rows.counts` the row lengths. Writing to a row changes only that
   row, and any row you keep keeps the whole result in memory (copy it to
   keep it alone). `Rows` also works in `@njit` code, where `rows[i]` and
-  `len(rows)` cost a slice and a subtraction; there `return_length` and
-  `return_distance` must be constants.
+  `len(rows)` cost a slice and a subtraction; there `return_distance` must
+  be a constant.
 - `query_parallel` and `query_radius_parallel` are aliases, since every query
   already runs in parallel.
 - Attributes: `data`, `idx`, `size`.
@@ -218,10 +221,11 @@ device_points = cuda.to_device(points)
 tree = KDTree(device_points)
 
 distances, indices, counts = gpu.device_query(tree, device_points[:1000], k=4)
-offsets, matches = gpu.device_query_radius(
+matches, counts, offsets = gpu.device_query_radius(
     tree, device_points[:1000], 0.01, return_sorted=True
 )
 first_row = matches[offsets[0]:offsets[1]]
+counts_only = gpu.device_query_length(tree, device_points[:1000], 0.01)
 ```
 
 Inputs can be any objects that implement the CUDA Array Interface (Numba,
@@ -229,14 +233,17 @@ CuPy, PyTorch, ...). Results are Numba device arrays; `cupy.asarray(result)`
 converts one without copying. Without a `stream`, work runs on the legacy default
 stream. Device coordinates are not checked for NaN, to avoid a
 synchronization. Pass `out=(distances, indices, counts)` to reuse buffers.
-Radius results are CSR arrays: int32 `offsets` with one entry per query plus a
-terminal entry holding the total, and the matching `indices`. If you supply an
+Radius results are `(indices, counts, offsets)`: the matching `indices` of
+every query, one after another, their int32 `counts`, and int32 CSR
+`offsets` with one entry per query plus a terminal entry holding the total;
+`device_query_length` returns only `counts`. If you supply an
 `indices` buffer that is too small, it is left untouched; `offsets` stays
 valid and `offsets[-1] > len(indices)` signals the overflow. k-NN rows are
 sorted unless you pass `return_sorted=False`; radius rows only with
 `return_sorted=True`, as on the tree's own methods. `return_distance=True`
-adds a third array, the float32 squared distance of every match in the order of
-`indices`; pass a `distances` buffer of the shape of `indices` to reuse one.
+returns `(distances, indices, counts, offsets)`, the float32 squared distance
+of every match in the order of `indices`; pass a `distances` buffer of the
+shape of `indices` to reuse one.
 
 ## Inside CUDA kernels
 

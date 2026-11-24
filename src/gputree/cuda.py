@@ -1,8 +1,9 @@
 """CUDA interfaces: device-resident batches and functions for user kernels.
 
 Batched queries
-    :func:`device_query` and :func:`device_query_radius` take and return CUDA
-    arrays on a stream, without host synchronization where possible.
+    :func:`device_query`, :func:`device_query_radius` and
+    :func:`device_query_length` take and return CUDA arrays on a stream,
+    without host synchronization where possible.
 
 Inside ``@numba.cuda.jit`` kernels
     Pass a tree with the :data:`tree_argument` launch extension, or pass
@@ -44,6 +45,7 @@ __all__ = [
     "nearest",
     "nearest_k",
     "device_query",
+    "device_query_length",
     "device_query_radius",
     "radius_count",
     "radius_next",
@@ -187,14 +189,20 @@ def device_query_radius(
 
     Returns
     -------
+    distances : numba.cuda.devicearray.DeviceNDArray of float32
+        The **squared** distance of every match, in the order of
+        ``indices``. Returned first, only when ``return_distance``.
+    indices : numba.cuda.devicearray.DeviceNDArray of int32
+        Original indices of the matches, query after query.
+    counts : numba.cuda.devicearray.DeviceNDArray of int32, shape (q,)
+        The number of matches of every query.
     offsets : numba.cuda.devicearray.DeviceNDArray of int32, shape (q + 1,)
         Matches of query ``i`` are ``indices[offsets[i]:offsets[i + 1]]``;
         ``offsets[-1]`` is the total number of matches.
-    indices : numba.cuda.devicearray.DeviceNDArray of int32
-        Original indices of the matches.
-    distances : numba.cuda.devicearray.DeviceNDArray of float32
-        The **squared** distance of every match, in the order of
-        ``indices``; returned last when ``return_distance``.
+
+    See Also
+    --------
+    device_query_length : Only the counts, without listing the matches.
     """
     if distances is not None and not (return_distance and indices is not None):
         raise ValueError("a distances buffer needs return_distance and indices")
@@ -204,7 +212,7 @@ def device_query_radius(
     stream = engine.use_stream(stream)
     queries = _device_queries(engine, X, stream)
     radii = as_radii(r, (len(queries),), p, device=True, stream=stream)
-    return engine.radius_csr(
+    offsets, indices, counts, distances = engine.radius_csr(
         queries,
         radii,
         sort=return_sorted,
@@ -215,3 +223,31 @@ def device_query_radius(
         distances=distances,
         with_distances=bool(return_distance),
     )
+    if return_distance:
+        return distances, indices, counts, offsets
+    return indices, counts, offsets
+
+
+def device_query_length(tree, X, r, p=2.0, eps=0.0, *, stream=None, walk="auto"):
+    """Count the points within ``r`` of each query and keep the counts on the GPU.
+
+    The same search as :func:`device_query_radius` without listing the
+    matches, which makes it several times faster.
+
+    Parameters
+    ----------
+    tree, X, r, p, eps, stream, walk
+        As in :func:`device_query_radius`.
+
+    Returns
+    -------
+    counts : numba.cuda.devicearray.DeviceNDArray of int32, shape (q,)
+        The number of matches of every query.
+    """
+    engine = tree._engine
+    p = check_p(p)
+    check_eps(eps)
+    stream = engine.use_stream(stream)
+    queries = _device_queries(engine, X, stream)
+    radii = as_radii(r, (len(queries),), p, device=True, stream=stream)
+    return engine.radius_counts(queries, radii, walk=walk, stream=stream)

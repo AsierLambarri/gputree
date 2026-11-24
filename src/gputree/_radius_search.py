@@ -85,17 +85,18 @@ class RadiusSearchMixin:
 
         Queries and radii may live on the host or the device.
         """
-        offsets, indices = self.radius_csr(queries, radii, sort=sort, walk=walk)
+        offsets, indices, _, _ = self.radius_csr(queries, radii, sort=sort, walk=walk)
         stream = as_stream()
         return to_host(offsets, stream, sync=False), to_host(indices, stream)
 
     def radius_rows(self, queries, radii, *, sort=False, walk="auto", distances=False):
         """List radius matches on the host as :class:`~gputree._rows.Rows`.
 
-        Returns the rows of original indices (int32), or with ``distances``
-        the pair ``(indices, distances)`` whose squared distance rows (float32) follow
-        the index rows entry by entry. Rows are sorted by index when ``sort``.
-        Both share one offsets array.
+        Returns ``(indices, counts)``: the rows of original indices (int32)
+        and the number of matches of every query (int32). With ``distances``,
+        returns ``(distances, indices, counts)``, the squared distance rows
+        (float32) following the index rows entry by entry. Rows are sorted by
+        index when ``sort``; both share one offsets array.
         """
         if isinstance(queries, np.ndarray):
             return self._rows_host(queries, radii, sort, walk, distances)
@@ -104,8 +105,13 @@ class RadiusSearchMixin:
         )
         stream = as_stream()
         offsets = to_host(device_offsets, stream)
-        rows = tuple(Rows(download(values, stream), offsets) for values in found)
-        return rows if distances else rows[0]
+        indices, counts, found_distances = (
+            None if array is None else download(array, stream) for array in found
+        )
+        rows = Rows(indices, offsets)
+        if distances:
+            return Rows(found_distances, offsets), rows, counts
+        return rows, counts
 
     def _rows_host(self, queries, radii, sort, walk, distances):
         """List the radius matches of host queries as a pipeline of chunks.
@@ -118,21 +124,23 @@ class RadiusSearchMixin:
         n_queries = len(queries)
         walk = self._walk(walk)
         offsets = np.empty(n_queries + 1, INDEX)
+        counts = np.empty(n_queries, INDEX)
         with Pipeline(self, n_queries) as pipeline:
             counted = [
                 self._count_chunk(chunk, queries, radii, walk)
                 for chunk in pipeline.chunks
             ]
             filled, total = [], 0
-            for chunk, counts in zip(pipeline.chunks, counted, strict=True):
-                local = to_host(counts[2], chunk.stream)
+            for chunk, arrays in zip(pipeline.chunks, counted, strict=True):
+                local = to_host(arrays[2], chunk.stream)
                 matches = _checked_total(local[-1])
                 if total + matches >= INDEX_MAX:
                     raise OverflowError(
                         f"radius searches return at most {INDEX_MAX - 1} matches"
                     )
                 offsets[chunk.start : chunk.stop] = local[:-1] + total
-                found = self._fill_chunk(chunk, *counts, matches, sort, walk, distances)
+                np.subtract(local[1:], local[:-1], out=chunk.rows(counts))
+                found = self._fill_chunk(chunk, *arrays, matches, sort, walk, distances)
                 filled.append((total, chunk, found))
                 total += matches
             offsets[n_queries] = total
@@ -144,8 +152,10 @@ class RadiusSearchMixin:
                     rows = host[start : start + len(device)]
                     to_host(device, chunk.stream, out=rows, sync=False)
                     copies.append(record(chunk.stream))
-        rows = tuple(Rows(host, offsets) for host, _ in outputs)
-        return rows if distances else rows[0]
+        rows = [Rows(host, offsets) for host, _ in outputs]
+        if distances:
+            return rows[1], rows[0], counts
+        return rows[0], counts
 
     def _fill_chunk(
         self, chunk, queries, radii, offsets, matches, sort, walk, distances
@@ -204,12 +214,14 @@ class RadiusSearchMixin:
         distances=None,
         with_distances=False,
     ):
-        """List radius matches on the device as CSR ``(offsets, indices)`` arrays.
+        """List radius matches on the device as CSR arrays.
 
-        With ``with_distances``, returns ``(offsets, indices, distances)``: the
-        float32 squared distance of every match, in the order of ``indices``. Unsorted
-        fills write them next to the indices; sorted rows get them after the
-        sort, which moves indices only.
+        Returns ``(offsets, indices, counts, distances)``: the CSR offsets and
+        indices, the number of matches of every query (the count pass's own
+        array), and, with ``with_distances``, the float32 squared distance of
+        every match in the order of ``indices`` (otherwise None). Unsorted
+        fills write the distances next to the indices; sorted rows get them
+        after the sort, which moves indices only.
 
         With a caller-provided ``indices`` buffer (and ``distances`` buffer of
         the same shape), counting, scanning and filling run without a host
@@ -267,9 +279,7 @@ class RadiusSearchMixin:
             indices,
             distances,
         )
-        if with_distances:
-            return offsets, indices, distances
-        return offsets, indices
+        return offsets, indices, counts, distances if with_distances else None
 
     def radius_distances(self, queries, offsets, indices):
         """Return the squared distance of every CSR match to its query, on the host.
