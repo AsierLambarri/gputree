@@ -1,0 +1,238 @@
+"""Streams, asynchronous work and the lifetime of results."""
+
+import gc
+import threading
+import unittest
+
+import cupy as cp
+import numpy as np
+from cuda.core import Device
+from numba import cuda
+
+import gputree
+from _support import require_gpu
+from gputree import cuda as gpu
+
+
+class StreamProtocol:
+    """An object that exposes a stream only through ``__cuda_stream__``."""
+
+    def __init__(self, handle):
+        self.handle = handle
+
+    def __cuda_stream__(self):
+        return (0, self.handle)
+
+
+def host(arrays):
+    """Return device arrays as NumPy arrays."""
+    return tuple(cp.asarray(array).get() for array in arrays)
+
+
+@require_gpu
+class StreamsAndMemory(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        rng = np.random.default_rng(81)
+        cls.points = rng.random((200_000, 3)).astype(np.float32)
+        cls.queries = rng.random((140_000, 3)).astype(np.float32)
+        cls.tree = gputree.KDTree(cls.points)
+        cls.device_queries = cp.asarray(cls.queries)
+        # Arrays made on one stream must be ready before another stream reads
+        # them: gputree orders its own work, not the caller's.
+        cp.cuda.Device().synchronize()
+
+    def reference(self, tree, queries, radius):
+        """Return k-NN, sorted radius CSR and counts, computed on the default stream."""
+        knn = host(gpu.device_query(tree, queries, 8))
+        csr = host(gpu.device_query_radius(tree, queries, radius, return_sorted=True))
+        counts = cp.asarray(gpu.device_query_length(tree, queries, radius)).get()
+        return knn, csr, counts
+
+    def test_streams_and_memory(self):
+        """Calls on any stream, queued without synchronization, give the same results.
+
+        Inputs are ready on the stream that uses them, as the caller must
+        ensure. Covers Numba, CuPy and ``cuda.core`` streams, raw handles and the
+        ``__cuda_stream__`` protocol; several calls queued on busy non-blocking
+        streams with caller buffers (temporaries must outlive the kernels that
+        use them); searches issued right after a build on another stream;
+        results that outlive their tree; host results that stay intact while
+        later calls reuse pinned memory; and calls from several threads.
+        """
+        self.check_stream_kinds()
+        self.check_queued_work()
+        self.check_searches_right_after_a_build()
+        self.check_lifetimes()
+        self.check_threads()
+
+    def check_stream_kinds(self):
+        """Every kind of stream object is accepted and orders the work."""
+        queries = self.device_queries[:20_000]
+        expected = self.reference(self.tree, queries, 0.02)
+        device = Device()
+        device.set_current()
+        # The streams behind the raw handles must stay alive while they are used.
+        raw, protocol = cp.cuda.Stream(non_blocking=True), cp.cuda.Stream(non_blocking=True)
+        streams = {
+            "Numba": cuda.stream(),
+            "CuPy": cp.cuda.Stream(non_blocking=True),
+            "cuda.core": device.create_stream(),
+            "raw handle": raw.ptr,
+            "__cuda_stream__": StreamProtocol(protocol.ptr),
+        }
+        for name, stream in streams.items():
+            with self.subTest(stream=name):
+                knn = gpu.device_query(self.tree, queries, 8, stream=stream)
+                csr = gpu.device_query_radius(
+                    self.tree, queries, 0.02, return_sorted=True, stream=stream
+                )
+                counts = gpu.device_query_length(self.tree, queries, 0.02, stream=stream)
+                cuda.synchronize()
+                cp.cuda.Device().synchronize()
+                for got, want in zip(host(knn), expected[0], strict=True):
+                    np.testing.assert_array_equal(got, want)
+                for got, want in zip(host(csr), expected[1], strict=True):
+                    np.testing.assert_array_equal(got, want)
+                np.testing.assert_array_equal(cp.asarray(counts).get(), expected[2])
+
+    def check_queued_work(self):
+        """Work queued behind a long search on a non-blocking stream stays correct."""
+        radii = (0.01, 0.02, 0.03, 0.015)
+        expected = [self.reference(self.tree, self.device_queries, r) for r in radii]
+        for repeat in range(3):
+            stream = cp.cuda.Stream(non_blocking=True)
+            with stream:  # inputs and buffers are prepared on the searches' stream
+                busy = cp.asarray(self.points[:100_000])
+            with self.subTest(repeat=repeat):
+                gpu.device_query(self.tree, busy, 32, stream=stream)  # keeps it busy
+                results, others = [], []
+                for (_, csr, _), r in zip(expected, radii, strict=True):
+                    with stream:
+                        indices = cp.full(len(csr[0]) + 11, -1, cp.int32)
+                    results.append(
+                        gpu.device_query_radius(
+                            self.tree,
+                            self.device_queries,
+                            r,
+                            return_sorted="index",
+                            indices=indices,
+                            stream=stream,
+                        )
+                    )
+                    # Small calls on the default stream allocate and write right
+                    # away, while the calls above still wait in the queue: memory
+                    # those calls still need must not be handed out again.
+                    for size in range(64, 400, 16):
+                        others.append(
+                            gpu.device_query_length(
+                                self.tree, self.device_queries[:size], 0.05
+                            )
+                        )
+                    results.append(
+                        gpu.device_query(self.tree, self.device_queries, 4, stream=stream)
+                    )
+                stream.synchronize()
+                for position, (_, csr, counts) in enumerate(expected):
+                    found, found_counts, offsets = host(results[2 * position])
+                    np.testing.assert_array_equal(offsets, csr[2])
+                    np.testing.assert_array_equal(found_counts, counts)
+                    np.testing.assert_array_equal(found[: len(csr[0])], csr[0])
+                    knn = host(results[2 * position + 1])
+                    np.testing.assert_array_equal(knn[1], expected[0][0][1][:, :4])
+
+    def check_searches_right_after_a_build(self):
+        """A search on another stream waits for the build of its tree."""
+        rng = np.random.default_rng(83)
+        for n in (300_000, 2_000_000):
+            with self.subTest(n=n):
+                points = cp.asarray(rng.random((n, 3)).astype(np.float32))
+                queries = cp.asarray(rng.random((50_000, 3)).astype(np.float32))
+                cp.cuda.Device().synchronize()  # the uploads, not the builds
+                expected = None
+                for _ in range(3):
+                    stream = cp.cuda.Stream(non_blocking=True)
+                    tree = gputree.KDTree(points)
+                    found = gpu.device_query(tree, queries, 4, stream=stream)
+                    counts = gpu.device_query_length(tree, queries, 0.01, stream=stream)
+                    stream.synchronize()
+                    result = (*host(found), cp.asarray(counts).get())
+                    if expected is None:
+                        cp.cuda.Device().synchronize()
+                        expected = (
+                            *host(gpu.device_query(tree, queries, 4)),
+                            cp.asarray(gpu.device_query_length(tree, queries, 0.01)).get(),
+                        )
+                    for got, want in zip(result, expected, strict=True):
+                        np.testing.assert_array_equal(got, want)
+
+    def check_lifetimes(self):
+        """Results outlive their tree, and host results survive later calls."""
+        rng = np.random.default_rng(85)
+        points = rng.random((100_000, 3)).astype(np.float32)
+        queries = cp.asarray(rng.random((100_000, 3)).astype(np.float32))
+        tree = gputree.KDTree(points)
+        expected = host(gpu.device_query(tree, queries, 6))
+        stream = cp.cuda.Stream(non_blocking=True)
+        found = gpu.device_query(tree, queries, 6, stream=stream)
+        stream.synchronize()
+        del tree
+        gc.collect()
+        replacement = gputree.KDTree(points[::-1].copy())  # reuses the freed memory
+        replacement.query(points[:1000], 6)
+        for got, want in zip(host(found), expected, strict=True):
+            np.testing.assert_array_equal(got, want)
+
+        host_queries = queries.get()
+        rows, counts = self.tree.query_radius(host_queries, 0.02, return_sorted=True)
+        values, offsets = rows.values.copy(), rows.offsets.copy()
+        kept = rows[5:9]
+        del rows
+        for r in (0.02, 0.03, 0.01):
+            later, _ = self.tree.query_radius(host_queries, r, return_sorted=True)
+            del later
+            gc.collect()
+        distances, indices, _ = self.tree.query_radius(host_queries, 0.025, return_distance=True)
+        np.testing.assert_array_equal(kept.values, values)
+        for position, row in enumerate(kept, start=5):
+            np.testing.assert_array_equal(row, values[offsets[position] : offsets[position + 1]])
+        self.assertEqual(len(distances.values), len(indices.values))
+
+    def check_threads(self):
+        """Python threads that search one tree at once get their own results."""
+        queries = [self.queries[i::4][:70_000] for i in range(4)]
+        expected = [
+            (self.tree.query(q, 8), self.tree.query_radius(q, 0.02, return_sorted=True))
+            for q in queries
+        ]
+        results = [None] * len(queries)
+        errors = []
+
+        def work(position):
+            try:
+                for _ in range(3):
+                    results[position] = (
+                        self.tree.query(queries[position], 8),
+                        self.tree.query_radius(queries[position], 0.02, return_sorted=True),
+                    )
+            except Exception as error:  # reported by the main thread
+                errors.append(error)
+
+        threads = [threading.Thread(target=work, args=(i,)) for i in range(len(queries))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        for (knn, (rows, counts)), (want_knn, (want_rows, want_counts)) in zip(
+            results, expected, strict=True
+        ):
+            for got, want in zip(knn, want_knn, strict=True):
+                np.testing.assert_array_equal(got, want)
+            np.testing.assert_array_equal(rows.values, want_rows.values)
+            np.testing.assert_array_equal(counts, want_counts)
+
+
+if __name__ == "__main__":
+    unittest.main()

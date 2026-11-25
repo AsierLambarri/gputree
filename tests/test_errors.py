@@ -1,0 +1,183 @@
+"""Invalid arguments raise clear errors across the public API and change nothing."""
+
+import unittest
+
+import cupy as cp
+import numpy as np
+
+import gputree
+from _support import require_gpu
+from gputree import cuda as gpu
+
+
+@require_gpu
+class InvalidArguments(unittest.TestCase):
+    def test_invalid_arguments(self):
+        """Every public call validates its arguments before it searches.
+
+        ``k``, ``p``, ``eps``, ``distance_upper_bound``, radii, ``walk``,
+        ``return_sorted``, query shapes and values, and caller buffers of the
+        device calls: each invalid value raises ``ValueError`` or ``TypeError``
+        with a message naming the problem, and the tree keeps working.
+        """
+        rng = np.random.default_rng(95)
+        points = rng.random((2000, 3)).astype(np.float32)
+        queries = rng.random((40, 3)).astype(np.float32)
+        tree = gputree.KDTree(points)
+        device_queries = cp.asarray(queries)
+        expected = tree.query(queries, 4)
+        n = len(queries)
+        shared = cp.zeros(4 * n, cp.float32)  # queries and an output in one buffer
+        shared[: 3 * n] = device_queries.ravel()
+        cases = {
+            "k = 0": (lambda: tree.query(queries, 0), ValueError, "positive"),
+            "k = -3": (lambda: gpu.device_query(tree, device_queries, -3), ValueError, "positive"),
+            "k not an integer": (lambda: tree.query(queries, 2.5), TypeError, "k"),
+            "p = 1": (lambda: tree.query(queries, 2, p=1), ValueError, "p"),
+            "p = 3, radius": (lambda: tree.query_radius(queries, 0.1, p=3), ValueError, "p"),
+            "p = 0.5": (lambda: tree.query_length(queries, 0.1, p=0.5), ValueError, "p"),
+            "negative eps": (lambda: tree.query(queries, 2, eps=-1), ValueError, "eps"),
+            "NaN bound": (
+                lambda: tree.query(queries, 2, distance_upper_bound=np.nan),
+                ValueError,
+                "NaN",
+            ),
+            "radii of another length": (
+                lambda: tree.query_radius(queries, np.ones(n + 1)),
+                ValueError,
+                "",
+            ),
+            "unknown walk": (lambda: tree.query(queries, 2, walk="fast"), ValueError, "walk"),
+            "warp with k > 32": (
+                lambda: tree.query(queries, 33, walk="warp"),
+                ValueError,
+                "warp",
+            ),
+            "bad return_sorted": (
+                lambda: tree.query_radius(queries, 0.1, return_sorted="dist"),
+                ValueError,
+                "return_sorted",
+            ),
+            "return_sorted None": (
+                lambda: gpu.device_query_radius(
+                    tree, device_queries, 0.1, return_sorted=None
+                ),
+                ValueError,
+                "return_sorted",
+            ),
+            "queries of another dimension": (
+                lambda: tree.query(np.zeros((5, 4), np.float32), 2),
+                ValueError,
+                "",
+            ),
+            "NaN query": (
+                lambda: tree.query(np.full((2, 3), np.nan, np.float32), 2),
+                ValueError,
+                "finite",
+            ),
+            "infinite query": (
+                lambda: tree.query_radius(np.full((2, 3), np.inf), 0.1),
+                ValueError,
+                "finite",
+            ),
+            "complex queries": (
+                lambda: tree.query(np.zeros((2, 3), np.complex64), 2),
+                TypeError,
+                "real",
+            ),
+            "out of the wrong dtype": (
+                lambda: gpu.device_query(
+                    tree,
+                    device_queries,
+                    4,
+                    out=(
+                        cp.empty((n, 4), cp.float64),
+                        cp.empty((n, 4), cp.int32),
+                        cp.empty(n, cp.int32),
+                    ),
+                ),
+                ValueError,
+                "",
+            ),
+            "out of the wrong shape": (
+                lambda: gpu.device_query(
+                    tree,
+                    device_queries,
+                    4,
+                    out=(
+                        cp.empty((n, 5), cp.float32),
+                        cp.empty((n, 5), cp.int32),
+                        cp.empty(n, cp.int32),
+                    ),
+                ),
+                ValueError,
+                "",
+            ),
+            "out on the host": (
+                lambda: gpu.device_query(
+                    tree,
+                    device_queries,
+                    4,
+                    out=(
+                        np.empty((n, 4), np.float32),
+                        np.empty((n, 4), np.int32),
+                        np.empty(n, np.int32),
+                    ),
+                ),
+                TypeError,
+                "CUDA",
+            ),
+            "out overlapping the queries": (
+                lambda: gpu.device_query(
+                    tree,
+                    shared[: 3 * n].reshape(n, 3),
+                    1,
+                    out=(
+                        shared[2 * n : 3 * n].reshape(n, 1),
+                        cp.empty((n, 1), cp.int32),
+                        cp.empty(n, cp.int32),
+                    ),
+                ),
+                ValueError,
+                "overlap",
+            ),
+            "indices buffer of the wrong dtype": (
+                lambda: gpu.device_query_radius(
+                    tree, device_queries, 0.1, indices=cp.empty(10_000, cp.int64)
+                ),
+                ValueError,
+                "",
+            ),
+            "distances buffer without indices": (
+                lambda: gpu.device_query_radius(
+                    tree,
+                    device_queries,
+                    0.1,
+                    return_distance=True,
+                    distances=cp.empty(10_000, cp.float32),
+                ),
+                ValueError,
+                "distances buffer",
+            ),
+            "distances buffer without return_distance": (
+                lambda: gpu.device_query_radius(
+                    tree,
+                    device_queries,
+                    0.1,
+                    indices=cp.empty(10_000, cp.int32),
+                    distances=cp.empty(10_000, cp.float32),
+                ),
+                ValueError,
+                "distances buffer",
+            ),
+        }
+        for name, (call, error, message) in cases.items():
+            with self.subTest(case=name), self.assertRaisesRegex(error, message):
+                call()
+        # Nothing above changed the tree or left work behind.
+        for got, want in zip(tree.query(queries, 4), expected, strict=True):
+            np.testing.assert_array_equal(got, want)
+
+
+if __name__ == "__main__":
+    unittest.main()
