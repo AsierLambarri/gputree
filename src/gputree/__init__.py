@@ -14,6 +14,6 @@ from . import _numba_support  # noqa: F401  (registers Numba support)
 from ._rows import Rows
 from .kd_tree import KDTree, KDTreeType
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 __all__ = ["KDTree", "KDTreeType", "Rows"]

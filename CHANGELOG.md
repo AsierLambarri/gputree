@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
+
+The first release on PyPI, as `gpu-kdtree` (imported as `gputree`), under the
+GNU General Public License, version 3. The tree walks ported from cudaKDTree
+keep its Apache-2.0 notice (see `NOTICE`).
 
 ### Breaking changes
 

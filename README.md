@@ -29,11 +29,16 @@ for your own kernels.
 You need an NVIDIA GPU with a CUDA 12 driver, and Python 3.12 or later.
 
 ```sh
-python -m pip install gputree
+python -m pip install gpu-kdtree
 ```
 
-gputree depends on NumPy, Numba, `numba-cuda` and `cuda-core`. It does not
-need CuPy, which only the tests, the benchmarks and the example notebook use.
+The package is published as `gpu-kdtree` (the name `gputree` belongs to an
+unrelated project on PyPI) and imported as `gputree`.
+
+gputree depends on NumPy (below 2.5, which `numba-cuda` 0.30 does not
+support yet), Numba, `numba-cuda` and `cuda-core`. It does not need CuPy,
+which only the tests, the benchmarks and the example notebook use
+(`pip install "gpu-kdtree[test]"` or `"gpu-kdtree[examples]"`).
 
 To work on gputree, create the pinned development environment:
 
@@ -414,3 +419,11 @@ versions.
 [CHANGELOG.md](CHANGELOG.md) lists the changes between versions, including
 breaking ones.
 [DESIGN.md](DESIGN.md) explains the implementation.
+
+## License
+
+gputree is free software under the GNU General Public License, version 3
+([LICENSE](LICENSE)). Its tree walks are ported from
+[cudaKDTree](https://github.com/ingowald/cudaKDTree) by Ingo Wald, which is
+licensed under the Apache License 2.0; [NOTICE](NOTICE) lists what was taken
+and [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt) holds that license.

@@ -1,17 +1,38 @@
 [build-system]
-requires = ["setuptools>=69"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "gputree"
-version = "0.5.0"
-description = "Exact GPU k-d trees with numba-kdtree, SciPy and scikit-learn interfaces"
+name = "gpu-kdtree"
+version = "0.6.0"
+description = "Exact k-d trees on NVIDIA GPUs for Python, @njit functions and CUDA kernels, with numba-kdtree and scikit-learn interfaces"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = ["numpy>=1.26", "numba>=0.65", "numba-cuda[cu12]>=0.30", "cuda-core>=1.3"]
+license = "GPL-3.0-only"
+license-files = ["LICENSE", "NOTICE", "LICENSES/*"]
+authors = [{ name = "Asier Lambarri" }]
+keywords = ["k-d tree", "kdtree", "nearest neighbors", "radius search", "GPU", "CUDA", "numba"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: GPU :: NVIDIA CUDA :: 12",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering",
+]
+dependencies = ["numpy>=1.26,<2.5", "numba>=0.65", "numba-cuda[cu12]>=0.30", "cuda-core>=1.3"]
 
 [project.optional-dependencies]
-test = ["scipy>=1.14", "numba-kdtree==0.6.0", "cupy-cuda12x>=13"]
+test = ["scipy>=1.14", "scikit-learn>=1.5", "numba-kdtree==0.6.0", "cupy-cuda12x>=13"]
+examples = ["scipy>=1.14", "numba-kdtree==0.6.0", "cupy-cuda12x>=13", "matplotlib>=3.8", "jupyter"]
+
+[project.urls]
+Homepage = "https://github.com/AsierLambarri/gputree"
+Repository = "https://github.com/AsierLambarri/gputree"
+Issues = "https://github.com/AsierLambarri/gputree/issues"
+Changelog = "https://github.com/AsierLambarri/gputree/blob/main/CHANGELOG.md"
 
 [tool.setuptools.packages.find]
 where = ["src"]
