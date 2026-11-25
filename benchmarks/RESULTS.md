@@ -1,11 +1,201 @@
 # Benchmark results
 
+## 0.6
+
+NVIDIA GeForce RTX 4060 (driver 580.178.04), Numba 0.65.1, numba-cuda 0.30.4,
+float32 points and queries drawn uniformly from the unit cube, warmed medians
+in ms. The kernel tables time the searches on device-resident data without
+the Python call. k-NN rows are unsorted (sorting adds up to 8%); a radius
+search counts, scans and lists every match (CSR), with a radius that gives
+about 33 matches per query in 3D and about 41 in 6D before edge effects
+(`r = 0.02 (2**20 / n) ** (1/3)` in 3D, `0.14 (2**20 / n) ** (1/6)` in 6D).
+The 10M every-point searches are single runs.
+
+### Searches with `walk="auto"`
+
+262,144 random queries, or every point of the tree as a query:
+
+| Points | m | Build, device input | Build, NumPy input | k = 1 | k = 16 | Radius | Every point, k = 16 | Every point, radius |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 3 | 0.482 | 0.513 | 0.255 | 3.26 | 2.09 | 0.0346 | 0.171 |
+| 1,000 | 6 | 0.484 | 0.509 | 1.97 | 7.14 | 9.86 | 0.0572 | 0.158 |
+| 10,000 | 3 | 0.989 | 1.02 | 0.411 | 4.32 | 4.69 | 0.192 | 0.345 |
+| 10,000 | 6 | 1.04 | 1.08 | 4.64 | 18.4 | 38.4 | 0.703 | 1.59 |
+| 100,000 | 3 | 1.41 | 1.49 | 0.584 | 5 | 7.18 | 1.93 | 2.88 |
+| 100,000 | 6 | 1.56 | 1.75 | 7.6 | 31 | 69.2 | 11.9 | 26.9 |
+| 1,048,576 | 3 | 8.19 | 9.24 | 0.769 | 5.25 | 8.46 | 21.8 | 33.3 |
+| 1,048,576 | 6 | 11.1 | 13.2 | 11.3 | 50.1 | 118 | 193 | 474 |
+| 10,000,000 | 3 | 88.8 | 98.9 | 2.45 | 6.37 | 11.1 | 238 | 422 |
+| 10,000,000 | 6 | 122 | 139 | 43.5 | 62.8 | 154 | 2,346 | 5,954 |
+
+<details>
+<summary>Every case with both walks</summary>
+
+| Points | m | Queries | Search | `stack` | `warp` | `auto` picks |
+| ---: | ---: | --- | --- | ---: | ---: | --- |
+| 1,000 | 3 | 16,384 | k = 1 | 0.0409 | 0.1 | stack |
+| 1,000 | 3 | 16,384 | k = 4 | 0.0814 | 0.144 | stack |
+| 1,000 | 3 | 16,384 | k = 16 | 0.229 | 0.235 | warp |
+| 1,000 | 3 | 16,384 | k = 32 | 0.499 | 0.332 | warp |
+| 1,000 | 3 | 16,384 | radius | 0.325 | 0.344 | stack |
+| 1,000 | 3 | 262,144 | k = 1 | 0.255 | 1.25 | stack |
+| 1,000 | 3 | 262,144 | k = 4 | 0.716 | 1.92 | stack |
+| 1,000 | 3 | 262,144 | k = 16 | 3.23 | 3.26 | warp |
+| 1,000 | 3 | 262,144 | k = 32 | 7.95 | 4.69 | warp |
+| 1,000 | 3 | 262,144 | radius | 2.09 | 3.59 | stack |
+| 1,000 | 3 | every point | k = 16 | 0.0865 | 0.0346 | warp |
+| 1,000 | 3 | every point | radius | 0.171 | 0.139 | stack |
+| 1,000 | 6 | 16,384 | k = 1 | 0.194 | 0.216 | stack |
+| 1,000 | 6 | 16,384 | k = 4 | 0.315 | 0.271 | warp |
+| 1,000 | 6 | 16,384 | k = 16 | 0.621 | 0.433 | warp |
+| 1,000 | 6 | 16,384 | k = 32 | 0.956 | 0.584 | warp |
+| 1,000 | 6 | 16,384 | radius | 0.963 | 0.686 | warp |
+| 1,000 | 6 | 262,144 | k = 1 | 1.97 | 3.12 | stack |
+| 1,000 | 6 | 262,144 | k = 4 | 3.78 | 4.4 | warp |
+| 1,000 | 6 | 262,144 | k = 16 | 8.27 | 7.14 | warp |
+| 1,000 | 6 | 262,144 | k = 32 | 12.5 | 9.36 | warp |
+| 1,000 | 6 | 262,144 | radius | 11.5 | 9.86 | warp |
+| 1,000 | 6 | every point | k = 16 | 0.249 | 0.0572 | warp |
+| 1,000 | 6 | every point | radius | 0.413 | 0.158 | warp |
+| 10,000 | 3 | 16,384 | k = 1 | 0.0561 | 0.138 | stack |
+| 10,000 | 3 | 16,384 | k = 4 | 0.117 | 0.19 | stack |
+| 10,000 | 3 | 16,384 | k = 16 | 0.338 | 0.305 | warp |
+| 10,000 | 3 | 16,384 | k = 32 | 0.721 | 0.435 | warp |
+| 10,000 | 3 | 16,384 | radius | 0.46 | 0.559 | stack |
+| 10,000 | 3 | 262,144 | k = 1 | 0.411 | 1.85 | stack |
+| 10,000 | 3 | 262,144 | k = 4 | 1.31 | 2.64 | stack |
+| 10,000 | 3 | 262,144 | k = 16 | 4.78 | 4.32 | warp |
+| 10,000 | 3 | 262,144 | k = 32 | 10.6 | 6.47 | warp |
+| 10,000 | 3 | 262,144 | radius | 4.69 | 6.95 | stack |
+| 10,000 | 3 | every point | k = 16 | 0.226 | 0.192 | warp |
+| 10,000 | 3 | every point | radius | 0.345 | 0.385 | stack |
+| 10,000 | 6 | 16,384 | k = 1 | 0.523 | 0.559 | stack |
+| 10,000 | 6 | 16,384 | k = 4 | 1.02 | 0.769 | warp |
+| 10,000 | 6 | 16,384 | k = 16 | 2.08 | 1.13 | warp |
+| 10,000 | 6 | 16,384 | k = 32 | 3.26 | 1.46 | warp |
+| 10,000 | 6 | 16,384 | radius | 4 | 2.52 | warp |
+| 10,000 | 6 | 262,144 | k = 1 | 4.64 | 8.53 | stack |
+| 10,000 | 6 | 262,144 | k = 4 | 12.2 | 12.2 | warp |
+| 10,000 | 6 | 262,144 | k = 16 | 25.2 | 18.4 | warp |
+| 10,000 | 6 | 262,144 | k = 32 | 41.6 | 23.6 | warp |
+| 10,000 | 6 | 262,144 | radius | 46.8 | 38.4 | warp |
+| 10,000 | 6 | every point | k = 16 | 1.62 | 0.703 | warp |
+| 10,000 | 6 | every point | radius | 3.12 | 1.59 | warp |
+| 100,000 | 3 | 16,384 | k = 1 | 0.0673 | 0.153 | stack |
+| 100,000 | 3 | 16,384 | k = 4 | 0.137 | 0.21 | stack |
+| 100,000 | 3 | 16,384 | k = 16 | 0.385 | 0.326 | warp |
+| 100,000 | 3 | 16,384 | k = 32 | 0.797 | 0.45 | warp |
+| 100,000 | 3 | 16,384 | radius | 0.563 | 0.584 | stack |
+| 100,000 | 3 | 262,144 | k = 1 | 0.584 | 2.22 | stack |
+| 100,000 | 3 | 262,144 | k = 4 | 1.65 | 3.11 | stack |
+| 100,000 | 3 | 262,144 | k = 16 | 5.69 | 5 | warp |
+| 100,000 | 3 | 262,144 | k = 32 | 12.1 | 7.25 | warp |
+| 100,000 | 3 | 262,144 | radius | 7.18 | 8.09 | stack |
+| 100,000 | 3 | every point | k = 16 | 2.16 | 1.93 | warp |
+| 100,000 | 3 | every point | radius | 2.88 | 3.14 | stack |
+| 100,000 | 6 | 16,384 | k = 1 | 0.757 | 0.847 | stack |
+| 100,000 | 6 | 16,384 | k = 4 | 1.69 | 1.22 | warp |
+| 100,000 | 6 | 16,384 | k = 16 | 3.47 | 1.89 | warp |
+| 100,000 | 6 | 16,384 | k = 32 | 5.74 | 2.52 | warp |
+| 100,000 | 6 | 16,384 | radius | 7.91 | 4.58 | warp |
+| 100,000 | 6 | 262,144 | k = 1 | 7.6 | 13.2 | stack |
+| 100,000 | 6 | 262,144 | k = 4 | 17.8 | 19.9 | warp |
+| 100,000 | 6 | 262,144 | k = 16 | 46.6 | 31 | warp |
+| 100,000 | 6 | 262,144 | k = 32 | 80.1 | 41.4 | warp |
+| 100,000 | 6 | 262,144 | radius | 93.4 | 69.2 | warp |
+| 100,000 | 6 | every point | k = 16 | 18.1 | 11.9 | warp |
+| 100,000 | 6 | every point | radius | 38.1 | 26.9 | warp |
+| 1,048,576 | 3 | 16,384 | k = 1 | 0.0817 | 0.175 | stack |
+| 1,048,576 | 3 | 16,384 | k = 16 | 0.413 | 0.344 | warp |
+| 1,048,576 | 3 | 16,384 | radius | 0.667 | 0.654 | stack |
+| 1,048,576 | 3 | 262,144 | k = 1 | 0.769 | 2.55 | stack |
+| 1,048,576 | 3 | 262,144 | k = 16 | 6.05 | 5.25 | warp |
+| 1,048,576 | 3 | 262,144 | radius | 8.46 | 8.94 | stack |
+| 1,048,576 | 3 | every point | k = 16 | 23.3 | 21.8 | warp |
+| 1,048,576 | 3 | every point | radius | 33.3 | 35.6 | stack |
+| 1,048,576 | 6 | 16,384 | k = 1 | 1.08 | 1.29 | stack |
+| 1,048,576 | 6 | 16,384 | k = 16 | 4.94 | 3.05 | warp |
+| 1,048,576 | 6 | 16,384 | radius | 12.4 | 7.74 | warp |
+| 1,048,576 | 6 | 262,144 | k = 1 | 11.3 | 20.1 | stack |
+| 1,048,576 | 6 | 262,144 | k = 16 | 73.4 | 50.1 | warp |
+| 1,048,576 | 6 | 262,144 | radius | 149 | 118 | warp |
+| 1,048,576 | 6 | every point | k = 16 | 276 | 193 | warp |
+| 1,048,576 | 6 | every point | radius | 571 | 474 | warp |
+| 10,000,000 | 3 | 16,384 | k = 1 | 0.133 | 0.208 | stack |
+| 10,000,000 | 3 | 16,384 | k = 16 | 0.677 | 0.408 | warp |
+| 10,000,000 | 3 | 16,384 | radius | 1.61 | 0.781 | warp |
+| 10,000,000 | 3 | 262,144 | k = 1 | 2.45 | 2.99 | stack |
+| 10,000,000 | 3 | 262,144 | k = 16 | 15.7 | 6.37 | warp |
+| 10,000,000 | 3 | 262,144 | radius | 28.9 | 11.1 | warp |
+| 10,000,000 | 3 | every point | k = 16 | 569 | 238 | warp |
+| 10,000,000 | 3 | every point | radius | 1,099 | 422 | warp |
+| 10,000,000 | 6 | 16,384 | k = 1 | 2.82 | 1.54 | stack |
+| 10,000,000 | 6 | 16,384 | k = 16 | 17.4 | 3.97 | warp |
+| 10,000,000 | 6 | 16,384 | radius | 40.9 | 10.1 | warp |
+| 10,000,000 | 6 | 262,144 | k = 1 | 43.5 | 24.5 | stack |
+| 10,000,000 | 6 | 262,144 | k = 16 | 307 | 62.8 | warp |
+| 10,000,000 | 6 | 262,144 | radius | 702 | 154 | warp |
+| 10,000,000 | 6 | every point | k = 16 | 10,905 | 2,346 | warp |
+| 10,000,000 | 6 | every point | radius | 25,494 | 5,954 | warp |
+
+</details>
+
+### Python, `@njit` and device calls
+
+1,048,576 queries on 1,048,576 points in 3D, radius `r = 0.0197` (about 33
+matches per query). "Python" and "`@njit`" take NumPy input and return NumPy
+output; "Device" passes Numba device arrays to `gputree.cuda`:
+
+| Call | Python | `@njit` | Device |
+| --- | ---: | ---: | ---: |
+| Build | 9.29 | 9.29 | 8.17 |
+| `query(k=1)` | 3.80 | 3.77 | 3.02 |
+| `query(k=16)` | 23.7 | 23.6 | 22.0 |
+| `query_radius` | 34.3 | 34.3 | 32.7 |
+| `query_radius(return_distance=True)` | 39.1 | 38.9 | 35.6 |
+| `query_radius(return_sorted="index")` | 40.0 | | 36.4 |
+| `query_radius(return_sorted="index", return_distance=True)` | 41.5 | | 36.6 |
+| `query_radius(return_sorted="distance")` | 40.1 | | 36.3 |
+| `query_radius(return_sorted="distance", return_distance=True)` | 41.3 | | 36.4 |
+| `query_length` | 13.9 | 13.8 | 13.5 |
+
+The fixed cost of a call, on the same tree (µs):
+
+| Call | 1 query, NumPy | 1 query, device | 100 queries, NumPy | 100 queries, device |
+| --- | ---: | ---: | ---: | ---: |
+| `query(k=1)` | 80 | 40 | 114 | 70 |
+| `query(k=16)` | 88 | 45 | 100 | 50 |
+| `query_radius` | 147 | 114 | 325 | 289 |
+| `query_radius(return_distance=True)` | 156 | 109 | 339 | 295 |
+| `query_radius(return_sorted=True)` | 171 | 124 | 340 | 300 |
+| `query_length` | 84 | 51 | 159 | 130 |
+
+scikit-learn interface, 1,048,576 queries (ms): `query_radius` 228,
+`return_distance=True` 404, `return_distance=True, sort_results=True` 401;
+most of that is building the object arrays of per-query rows that
+scikit-learn's interface returns.
+
+### Device functions in user kernels
+
+One thread per query, 1,048,576 queries on 1,048,576 points; `nearest_k`
+keeps its heap in local arrays. The batched column is `device_query` and
+`device_query_length` with `walk="stack"`, and a complete
+`device_query_radius` for `radius_next`:
+
+| Function | 3D | 6D | Batched, 3D | Batched, 6D |
+| --- | ---: | ---: | ---: | ---: |
+| `nearest` | 2.94 | 43.5 | 3.04 | 44.1 |
+| `nearest_k`, k = 5 | 9.40 | 129 | 9.12 | 130 |
+| `nearest_k`, k = 16 | 23.8 | 292 | 25.7 | 288 |
+| `radius_count` | 12.5 | 236 | 13.2 | 235 |
+| `radius_next`, every match | 43.9 | 489 | 32.5 | 505 |
+
 ## Box tree and thread searches (0.3)
 
 RTX 4060, uniform float32 data unless noted, warmed medians in ms. gputree times come from `benchmarks/suite.py` and
 `benchmarks/heavy.py` with queries and results on the GPU; they include the Python call, about 0.13 ms.
 numba-kdtree 0.6.0 runs on 24 CPU threads with NumPy input and output. cudaKDTree (commit `37ce4c3`) is timed from
-C++ with `benchmarks/cudakdtree.cu`, so it pays no Python cost; it uses float32 distances (gputree computes exact
+C++ with `benchmarks/cudakdtree.cu` (a harness removed in 0.6), so it pays no Python cost; it uses float32 distances (gputree computes exact
 float64 distances and returns sorted rows) and returns heap-ordered (unsorted) rows for its heap variants. 0.1 is
 commit `39a9cbd`, 0.2 (CuPy) is commit `6f8a7ff` and 0.2 (main) is commit `7cc6611`; their numbers are the recorded
 ones in the sections below. "Search" names the 0.3 route used: `warp` (one warp per query), `thread` (one thread per

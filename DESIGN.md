@@ -16,7 +16,7 @@ the device functions for user kernels run the same walks and arithmetic.
 | `_engine.py` | `Engine`: owns the box tree, derived data and the k-NN calls. |
 | `_streams.py` | Stream ordering and buffer lifetimes (a mixin of `Engine`). |
 | `_pipeline.py` | Host batches split into chunks on concurrent streams. |
-| `_radius_search.py`, `_results.py` | Radius counts, rows and CSR results (a mixin of `Engine`), plus sorting rows on the GPU and the distances of radius matches. |
+| `_radius_search.py`, `_results.py` | Radius counts, rows and CSR results (a mixin of `Engine`), plus sorting rows on the GPU. |
 | `_rows.py` | `Rows`, the `(n,)` sequence of variable-length result rows, and its Numba type. |
 | `_stack_search.py` | The batched GPU searches: cudaKDTree's stack walk and result objects, one thread per query. The walks and result objects are factories that the device functions reuse. |
 | `_device_functions.py` | The device functions of `gputree.cuda` (`nearest`, `nearest_k`, `radius_count`, `radius_next`): stubs that carry the documentation, and their CUDA overloads built from `_stack_search.py`. |
@@ -149,8 +149,8 @@ multiple of 32 threads per block.
 `_stack_search.py` answers every batched query, one GPU thread per query.
 It is a literal port of cudaKDTree's stack-based traversal
 (`traverse_default`) and of its result objects, onto the split planes of the
-box tree; `benchmarks/cukd_numba.py` keeps the stand-alone port it was taken
-from. There is no routing: every k-NN and radius call takes the same path.
+box tree (cudaKDTree is Apache-2.0; see `NOTICE`). Each call takes the walk
+that `walk` selects.
 
 - **Walk.** Each thread copies its query to registers (selecting among
   registers up to four dimensions, indexing above, as cudaKDTree does for
@@ -163,9 +163,9 @@ from. There is no routing: every k-NN and radius call takes the same path.
 - **Result objects.** The closest point (`FCPResult`), the `k` nearest
   (`FlexHeapCandidateList`: a max-heap of int64 keys that pack the float32
   squared distance above the row, with `k` known at run time), and radius
-  count and fill (the result objects of `benchmarks/cudakdtree.cu`). Small
+  count and fill (the result objects of cudaKDTree's own benchmark). Small
   heaps live in per-thread memory (16 or 64 slots); for `k > 64` the heap
-  lives in the output row of indices.
+  lives in a scratch row of int64 keys in global memory.
 - **Arithmetic.** As in cudaKDTree, the squared distance is computed in the
   coordinate type (`_arithmetic.coordinate_squared_distance`, one fused
   multiply-add per axis) and handed to the result objects as float32, also
@@ -227,7 +227,7 @@ The public calls choose the walk per call with `_stack_search.select_walk`
 from their `walk` argument (`"auto"` by default, `"stack"` or `"warp"`; the
 CCT and stack-free walks are not offered). The boundaries of `"auto"` were
 measured on an RTX 4060 for 1K to 10M points, 3D and 6D, `k` from 1 to 32 and
-radius searches (`TRAVERSAL_PLAN.md`): the warp walk wins when a query has
+radius searches (`docs/dev/TRAVERSAL_PLAN.md`): the warp walk wins when a query has
 much work (many neighbors, many dimensions, or a tree whose points outgrow the
 24 MB L2, from about 2M points in 3D), and the stack walk when it has little.
 So `k = 1` takes the stack walk; heavy trees (`dimensions >= 5` or
@@ -239,7 +239,7 @@ Only the Euclidean norm is supported: code for other norms (`pow`) cost every
 kernel 8 to 17 registers. Kernels are compiled for each dimension and
 coordinate type, and use 26 to 41 registers per thread. The warp searches,
 grouped radius searches, query sorting and the CPU searches of 0.3 are kept
-at the git tag `pre-traversal`; `TRAVERSAL_PLAN.md` tracks which of them come
+at the git tag `pre-traversal`; `docs/dev/TRAVERSAL_PLAN.md` tracks which of them come
 back.
 
 ## Device functions
@@ -354,6 +354,20 @@ loop again, which makes a full enumeration slower than `radius_count`.
   are queued (the tile totals of the prefix sum) go through
   `_device.release_after`, which keeps them until an event recorded after
   those kernels completes.
+- **Small calls.** A call of one query spends about 15 microseconds on the
+  GPU, so the fixed Python work of a call (about 25 more for a device k-NN
+  call, 65 for a host one) is kept short. Each public call prepares its stream once (`use_stream`; the
+  engine's searches take the prepared stream), and a readiness event that has
+  completed is not queried again. `_device.numba_context` answers the
+  current-context lookups from a cache keyed by the driver's current context
+  handle, which stays exact when the device or thread changes; the memory
+  resource is read from `cuda.core` at every allocation, because each thread
+  has its own `Device` object, and the application may set its own pool.
+  `launch_kernel` keys its compiled kernels by the current device and by the
+  dtype, dimension and layout of every array, and passes a tree's six arrays as one `LaunchArrays` prepared
+  when the tree is made. Zeros and 32-bit fills are memsets, scalar radii are
+  filled on the device, and results that go to ordinary memory record no
+  events.
 - **Host pipelines.** Searches with NumPy queries (`_pipeline.Pipeline`)
   split the batch into up to 8 chunks of at least 65,536 queries, each on its
   own non-blocking stream (cached per thread and device) that waits for the
@@ -372,8 +386,9 @@ loop again, which makes a full enumeration slower than `radius_count`.
   extension type unboxes them into a struct of the two arrays, so `rows[i]`
   and `len(rows)` compile in `@njit` code. Distances are written by the fill
   kernel itself (`_fill_distance_process`, `_fill_leaf_distances`); sorted
-  rows get them from their keys. `_results.match_distances` serves the
-  scikit-learn interface, which computes distances for index-sorted rows.
+  rows get them from their keys. The scikit-learn interface asks for the
+  same rows (sorted by index, or by distance with `sort_results`) and only
+  turns them into object arrays.
 - **Host results.** Large host results are lent pinned blocks by
   `_device.PinnedPool`. A block's owner is the base of the NumPy array and of
   its views and is held by Numba slices of it, so the block is reused only
@@ -403,17 +418,18 @@ objects. `size` is read natively.
 
 - **New search.** Every batched call goes through `_stack_search.py`; a
   second search needs a rule, decided before the launch, for when to use it
-  (see `TRAVERSAL_PLAN.md`). `tests/test_exactness.py` compares the searches
-  with the brute-force oracle of `tests/_support.py`, including ties,
-  duplicates, zero radii, finite bounds, extreme coordinates and odd sizes.
+  (see `docs/dev/TRAVERSAL_PLAN.md`). `tests/test_neighbors.py` and
+  `tests/test_radius.py` compare the searches with the brute-force oracle of
+  `tests/_support.py`, including ties, duplicates, zero radii, finite bounds,
+  extreme coordinates, odd sizes and every walk.
 - **Layout.** The GPU builder, `build_tree_host` and `build_block` must keep
   producing the same arrays. Any change to the split rule goes into all
   three.
 - **Arithmetic.** The searches, batched and in kernels, rank by
   `_arithmetic.coordinate_squared_distance`, which the test oracle reproduces
   on the CPU; keep them on it. A change to a walk or a result object in
-  `_stack_search.py` changes the device functions too, whose tests
-  (`tests/test_cuda_api.py`) require results identical to the batched ones.
+  `_stack_search.py` changes the device functions too, whose test
+  (`tests/test_kernels.py`) requires results identical to the batched ones.
 - **Kernel cache.** Kernels use `cache=True`. Numba invalidates a cached kernel
   when its own source file changes, but not when a helper in another file
   does. After editing `_arithmetic.py`, `_box_tree.py` or

@@ -27,19 +27,20 @@ for your own kernels.
 ## Install
 
 You need an NVIDIA GPU with a CUDA 12 driver, and Python 3.12 or later.
-gputree depends on NumPy, Numba, `numba-cuda` and `cuda-core`; it does not
-need CuPy, which is only used by the tests and benchmarks.
 
 ```sh
-python -m pip install .
+python -m pip install gputree
 ```
+
+gputree depends on NumPy, Numba, `numba-cuda` and `cuda-core`. It does not
+need CuPy, which only the tests, the benchmarks and the example notebook use.
 
 To work on gputree, create the pinned development environment:
 
 ```sh
 conda create -p "$PWD/.conda/gputree" -c conda-forge python=3.12 pip
 conda activate "$PWD/.conda/gputree"
-python -m pip install -c constraints-khulud.txt -e '.[test]'
+python -m pip install -c docs/dev/constraints-khulud.txt -e '.[test]'
 python -m unittest discover -s tests -v
 ```
 
@@ -48,30 +49,34 @@ The tests need a physical CUDA device.
 ## When is it fast?
 
 Warmed medians on an RTX 4060, uniform float32 data, queries and results on
-the GPU. k-NN rows are unsorted here (sorting adds up to 8%), and radius
-searches find about 32 points per query. [TRAVERSAL_PLAN.md](TRAVERSAL_PLAN.md)
-compares these numbers with cudaKDTree, a Numba port of it and numba-kdtree;
-[benchmarks/RESULTS.md](benchmarks/RESULTS.md) has earlier versions.
+the GPU, `walk="auto"`. k-NN rows are unsorted here (sorting adds up to 8%),
+and radius searches find about 33 points per query.
+[benchmarks/RESULTS.md](benchmarks/RESULTS.md) has every size from 1,000 to
+10,000,000 points, both walks, the cost of Python and `@njit` calls, and
+earlier versions.
 
 | Workload | k = 1 | k = 16 | radius |
 | --- | ---: | ---: | ---: |
-| 1,048,576 × 3D, 262,144 queries | 0.76 ms | 6.7 ms | 9.0 ms |
-| 1,048,576 × 6D, 262,144 queries | 11.3 ms | 72.7 ms | 151 ms |
-| 10,000,000 × 3D, 262,144 queries | 2.5 ms | 16.2 ms | 29.7 ms |
-| 10,000,000 × 6D, 262,144 queries | 43.0 ms | 306 ms | 665 ms |
-| 1,048,576 × 3D, every point as a query | | 22.6 ms | 35.2 ms |
+| 1,048,576 × 3D, 262,144 queries | 0.77 ms | 5.3 ms | 8.5 ms |
+| 1,048,576 × 6D, 262,144 queries | 11.3 ms | 50 ms | 118 ms |
+| 10,000,000 × 3D, 262,144 queries | 2.5 ms | 6.4 ms | 11.1 ms |
+| 10,000,000 × 6D, 262,144 queries | 43.5 ms | 63 ms | 154 ms |
+| 1,048,576 × 3D, every point as a query | | 22 ms | 33 ms |
 
-A 1,048,576 × 6D tree builds in 12.3 ms from device input. Against
-numba-kdtree on 24 CPU threads, with NumPy input and output, builds are 10
-to 16 times faster and queries 1.8 to 10 times faster.
+A 1,048,576 × 3D tree builds in 8.2 ms from device input and a 1,048,576 ×
+6D tree in 11.1 ms. Against numba-kdtree on 24 CPU threads, with NumPy input
+and output, builds were 10 to 16 times faster and queries 1.8 to 10 times
+faster already in 0.3.
 
 Trees are built on the GPU without a global sort, and every search runs on
-the GPU. With host input and output a call also pays the copies to and from
-the GPU, about 0.15 ms even for a single query. Large host batches are split
+the GPU. A call has a fixed cost, which matters only for small batches: a
+k-NN search of one query takes about 0.04 ms on device arrays and 0.08 ms
+from NumPy to NumPy, which includes the copies, and a radius search 0.11 and
+0.15 ms. Large host batches are split
 into up to 8 chunks on their own streams, so the copies of one chunk overlap
 the search of another: with 1,048,576 queries on 1,048,576 points in 3D,
-`query(k=16)` takes 22 ms from NumPy to NumPy against 21 ms of GPU search,
-and `query_radius` 34 ms against 32 ms.
+`query(k=16)` takes 24 ms from NumPy to NumPy against 22 ms of GPU search,
+and `query_radius` 34 ms against 33 ms.
 
 The first call in a fresh environment compiles CUDA kernels, which takes a
 few seconds. Every kernel, including those of the GPU build and of sorted
@@ -211,7 +216,10 @@ counts = SklearnKDTree(points).query_radius(points[:5], 0.05, count_only=True)
 
 It returns float32 squared distances and int32 indices and supports `query` (with
 `sort_results`) and `query_radius`, but not kernel density or two-point
-correlation. Only the Euclidean metric is supported for now: `"euclidean"`,
+correlation. `query_radius` returns object arrays with one array per query,
+ordered by index, or by distance with `sort_results=True`; the rows are
+sorted on the GPU, so sorting costs little. `count_only=True` returns only
+the counts. Only the Euclidean metric is supported for now: `"euclidean"`,
 `"l2"`, or `"minkowski"` and `"p"` with `p = 2`.
 
 ## Device-resident batches
@@ -384,6 +392,13 @@ shape `(2, n)`, int32 `work` of length `n` and int64 `state` of length
 `n // 4 + 16`. One block does all the work, so `KDTree` is faster for large
 trees.
 
+## Examples
+
+[examples/gputree_tour.ipynb](examples/gputree_tour.ipynb) runs gputree in
+every mode (Python with NumPy or device arrays, `@njit` functions and
+`cuda.jit` kernels) on a million points, times each call against scipy and
+numba-kdtree, checks the results and plots them.
+
 ## Benchmarks
 
 ```sh
@@ -392,10 +407,10 @@ python benchmarks/suite.py > suite.json
 python benchmarks/heavy.py > heavy.json
 ```
 
-`benchmarks/cudakdtree.cu traversal` times cudaKDTree on the matrix of
-[TRAVERSAL_PLAN.md](TRAVERSAL_PLAN.md), which records the 0.4 baseline, and
-`benchmarks/cukd_numba.py` is the stand-alone Numba port of cudaKDTree.
-[benchmarks/RESULTS.md](benchmarks/RESULTS.md) records versions up to 0.3.
+[docs/dev/TRAVERSAL_PLAN.md](docs/dev/TRAVERSAL_PLAN.md) records how the
+walks were chosen against cudaKDTree, starting from the 0.4 baseline.
+[benchmarks/RESULTS.md](benchmarks/RESULTS.md) records 0.6 and earlier
+versions.
 [CHANGELOG.md](CHANGELOG.md) lists the changes between versions, including
 breaking ones.
 [DESIGN.md](DESIGN.md) explains the implementation.
