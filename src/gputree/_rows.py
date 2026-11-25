@@ -199,7 +199,10 @@ def _getitem_rows(rows, item):
     def implementation(rows, item):
         """Return row ``item`` as a slice of the values."""
         n = len(rows.offsets) - 1
-        row = item + n if item < 0 else item
+        # As int64: an unsigned index (a prange variable) plus a signed count
+        # would be typed float64.
+        index = np.int64(item)
+        row = index + n if index < 0 else index
         if row < 0 or row >= n:
             raise IndexError("row index out of range")
         return rows.values[rows.offsets[row] : rows.offsets[row + 1]]

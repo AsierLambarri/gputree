@@ -58,7 +58,7 @@ from ._arithmetic import (
     narrow,
 )
 from ._box_tree import bucket_depth, leaf_count, leaf_depth
-from ._device import as_numba, empty, launch_kernel
+from ._device import as_numba, current_device_id, empty, launch_kernel
 
 STACK_DEPTH = 30
 """Pending children per thread, as in cudaKDTree: enough for 2**30 buckets."""
@@ -605,7 +605,7 @@ _sort_heap = _make_sort_heap(_load_key, _store_key)
 
 @cuda.jit(device=True, inline=True)
 def _count_process(values, rows, keys, output, ids, row, squared):
-    """Count the points within the radius (``CountResult`` of cudakdtree.cu)."""
+    """Count the points within the radius (cudaKDTree's ``CountResult``)."""
     if squared <= values[0]:
         rows[0] += int32(1)
     return values[1]
@@ -613,7 +613,7 @@ def _count_process(values, rows, keys, output, ids, row, squared):
 
 @cuda.jit(device=True, inline=True)
 def _fill_process(values, rows, keys, output, ids, row, squared):
-    """List the points within the radius (``FillResult`` of cudakdtree.cu).
+    """List the points within the radius (``FillResult`` of cudaKDTree's benchmark).
 
     The next output slot is ``keys[0]``, an int64 because offsets are.
     """
@@ -1426,11 +1426,11 @@ def select_walk(walk, n_points, dimensions, k=None):
     """Return the walk of one call: ``k`` nearest neighbors, or radius when None.
 
     ``walk`` must be one of :data:`PUBLIC_WALKS`. A named walk is used as is, except
-    that the warp walk refuses ``k > 32``. ``"auto"`` applies the boundaries measured on
-    an RTX 4060 (``TRAVERSAL_PLAN.md``): a single neighbor takes the stack walk; heavy
-    trees (``dimensions >= 5`` or ``n_points >= 2**21``) take the warp walk; light trees
-    take the warp walk for ``16 <= k <= 32`` and the stack walk otherwise, radius
-    searches included. The warp walk never takes ``k > 32``.
+    that the warp walk refuses ``k > 32``. ``"auto"`` applies the boundaries measured
+    on an RTX 4060 (``docs/dev/TRAVERSAL_PLAN.md``): a single neighbor takes the stack
+    walk; heavy trees (``dimensions >= 5`` or ``n_points >= 2**21``) take the warp
+    walk; light trees take the warp walk for ``16 <= k <= 32`` and the stack walk
+    otherwise, radius searches included. The warp walk never takes ``k > 32``.
     """
     if walk not in PUBLIC_WALKS:
         raise ValueError(f"walk must be one of {PUBLIC_WALKS}, got {walk!r}")
@@ -1453,7 +1453,7 @@ _unused_scratch = {}
 
 def no_distances():
     """Return the distances argument of kernels that write none (never used)."""
-    device = cuda.get_current_device().id
+    device = current_device_id()
     unused = _unused_distances.get(device)
     if unused is None:
         unused = _unused_distances[device] = cuda.device_array(1, np.float32)
@@ -1470,29 +1470,28 @@ def _no_scratch():
     so one small array per device serves every call and stream; allocating
     one per call would cost more than a small search.
     """
-    device = cuda.get_current_device().id
+    device = current_device_id()
     scratch = _unused_scratch.get(device)
     if scratch is None:
         scratch = _unused_scratch[device] = cuda.device_array((1, 1), np.int64)
     return scratch
 
 
-def _warp_tree_arguments(index):
-    """Return the warp kernels' arguments of a :class:`~gputree._box_tree.BoxTree`."""
-    points, ids, _, lower, upper, split_axes, split_values = index.views
-    n = ids.shape[0]
+@cache
+def _warp_sizes(n):
+    """Return the leaf count and depth of an ``n``-point tree, for the warp kernels."""
     if n > MAX_POINTS:
         raise OverflowError(f"searches support trees of up to {MAX_POINTS} points")
-    return (
-        points,
-        ids,
-        lower,
-        upper,
-        split_axes,
-        split_values,
-        leaf_count(n),
-        leaf_depth(n),
-    )
+    return leaf_count(n), leaf_depth(n)
+
+
+def _warp_tree_arguments(index):
+    """Return the warp kernels' arguments of a :class:`~gputree._box_tree.BoxTree`.
+
+    The six arrays come as one :class:`~gputree._device.LaunchArrays`, prepared
+    when the tree was made.
+    """
+    return (index.arrays, *_warp_sizes(index.ids.shape[0]))
 
 
 def _warp_blocks(n_queries):
@@ -1500,14 +1499,22 @@ def _warp_blocks(n_queries):
     return (n_queries * WARP + THREADS - 1) // THREADS
 
 
-def _tree_arguments(index):
-    """Return the kernel arguments of a :class:`~gputree._box_tree.BoxTree`."""
-    points, ids, _, lower, upper, split_axes, split_values = index.views
-    if ids.shape[0] > MAX_POINTS:
+@cache
+def _stack_sizes(n):
+    """Return the node count, bucket count and depth of an ``n``-point tree."""
+    if n > MAX_POINTS:
         raise OverflowError(f"searches support trees of up to {MAX_POINTS} points")
-    depth = bucket_depth(ids.shape[0])
-    boxed = 2 * leaf_count(ids.shape[0])
-    return points, ids, lower, upper, split_axes, split_values, boxed, 1 << depth, depth
+    depth = bucket_depth(n)
+    return 2 * leaf_count(n), 1 << depth, depth
+
+
+def _tree_arguments(index):
+    """Return the kernel arguments of a :class:`~gputree._box_tree.BoxTree`.
+
+    The six arrays come as one :class:`~gputree._device.LaunchArrays`, prepared
+    when the tree was made.
+    """
+    return (index.arrays, *_stack_sizes(index.ids.shape[0]))
 
 
 def _blocks(n_queries):

@@ -51,7 +51,9 @@ class KDTree(TreeAdapter):
     >>> tree = KDTree(points)
     >>> distances, indices, counts = tree.query(points[:1], k=2)
     >>> indices
-    array([[0, 1]])
+    array([[0, 1]], dtype=int32)
+    >>> distances
+    array([[0., 1.]], dtype=float32)
     """
 
     def __init__(self, data):

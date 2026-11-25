@@ -37,12 +37,12 @@ def _metric_norm(metric, p):
     return check_p(_METRIC_NORMS[metric])
 
 
-def _object_rows(offsets, values):
-    """Split CSR rows into an object array of NumPy arrays."""
-    rows = np.empty(len(offsets) - 1, dtype=object)
-    for row in range(len(rows)):
-        rows[row] = values[offsets[row] : offsets[row + 1]]
-    return rows
+def _object_rows(rows):
+    """Return :class:`~gputree._rows.Rows` as an object array of NumPy arrays."""
+    result = np.empty(len(rows), dtype=object)
+    for position, row in enumerate(rows):
+        result[position] = row
+    return result
 
 
 class KDTree(TreeAdapter):
@@ -205,22 +205,14 @@ class KDTree(TreeAdapter):
         if count_only:
             counts = self._engine.radius_counts(queries, radii, walk=walk)
             return as_host(counts)
-        offsets, indices = self._engine.radius_lists(
-            queries, radii, order="index", walk=walk
+        found = self._engine.radius_rows(
+            queries,
+            radii,
+            order="distance" if sort_results else "index",
+            walk=walk,
+            distances=bool(return_distance),
         )
-        index_rows = _object_rows(offsets, indices)
         if not return_distance:
-            return index_rows
-        distances = self._engine.radius_distances(queries, offsets, indices)
-        if sort_results:
-            _sort_by_distance(offsets, indices, distances)
-            index_rows = _object_rows(offsets, indices)
-        return index_rows, _object_rows(offsets, distances)
-
-
-def _sort_by_distance(offsets, indices, distances):
-    """Sort every CSR row by ``(distance, index)`` in place."""
-    rows = np.repeat(np.arange(len(offsets) - 1), np.diff(offsets))
-    order = np.lexsort((indices, distances, rows))
-    indices[...] = indices[order]
-    distances[...] = distances[order]
+            return _object_rows(found[0])
+        distances, indices, _ = found
+        return _object_rows(indices), _object_rows(distances)

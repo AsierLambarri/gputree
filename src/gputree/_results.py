@@ -1,4 +1,4 @@
-"""Radius results: sorting CSR rows on the GPU and the distances of matches.
+"""Radius results: sorting CSR rows on the GPU.
 
 A sorted radius search lists every match as an int64 key that packs the
 original index and the bits of the squared distance, in the order of the sort
@@ -20,11 +20,18 @@ over the lanes of a warp (:func:`_sort_lanes`, :func:`_merge_lanes`).
 from functools import cache
 
 import numpy as np
-from numba import cuda, float32, int32, int64
+from numba import cuda, int32, int64
 from numba.cuda import libdevice
 
-from ._arithmetic import coordinate_squared_distance
-from ._device import as_numba, empty, launch, launch_kernel, release_after, zeros
+from ._device import (
+    as_numba,
+    current_device_id,
+    empty,
+    launch,
+    launch_kernel,
+    release_after,
+    zeros,
+)
 from ._stack_search import FULL_MASK, WARP, no_distances
 
 KEY = np.dtype(np.int64)
@@ -349,35 +356,6 @@ def sort_keys(offsets, keys, indices, distances, order, stream):
         *as_numba(long_count, long_rows),
     )
     launch(_sort_short_rows, n_rows * WARP, stream, *arguments, block=WARP_BLOCK)
-    blocks = BLOCKS_PER_MULTIPROCESSOR * _multiprocessors(cuda.get_current_device().id)
+    blocks = BLOCKS_PER_MULTIPROCESSOR * _multiprocessors(current_device_id())
     launch_kernel(_sort_long_rows, blocks, BLOCK_THREADS, stream, *arguments)
     release_after(stream, long_count, long_rows)
-
-
-@cuda.jit(cache=True)
-def _distances_kernel(points, queries, offsets, indices, distances):
-    """Compute the squared Euclidean distance of every match, one query per thread."""
-    query = cuda.grid(1)
-    if query < queries.shape[0]:
-        point = queries[query]
-        for slot in range(offsets[query], offsets[query + 1]):
-            squared = coordinate_squared_distance(
-                points, indices[slot], point, points.shape[1]
-            )
-            distances[slot] = float32(squared)
-
-
-def match_distances(points, queries, offsets, indices, distances, stream):
-    """Write the squared distance of every CSR match to its query into ``distances``.
-
-    ``points`` holds the coordinates in their original order. Distances use
-    the arithmetic of the searches (see :mod:`gputree._stack_search`).
-    """
-    if len(queries):
-        launch_kernel(
-            _distances_kernel,
-            (len(queries) + 127) // 128,
-            128,
-            stream,
-            *as_numba(points, queries, offsets, indices, distances),
-        )

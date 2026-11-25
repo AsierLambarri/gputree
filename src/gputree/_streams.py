@@ -1,8 +1,8 @@
 """Stream ordering and buffer lifetimes of a tree engine.
 
 :class:`StreamOrderingMixin` is mixed into :class:`gputree._engine.Engine`.
-It relies on the engine's ``box_tree``, ``_lock``, ``_ready``, ``_pending``,
-``_derived_cache`` and ``device_id`` members.
+It relies on the engine's ``box_tree``, ``_lock``, ``_ready``, ``_ready_done``,
+``_pending``, ``_derived_cache`` and ``device_id`` members.
 """
 
 from ._device import as_stream, check_device, record, wait_for
@@ -16,16 +16,23 @@ class StreamOrderingMixin:
 
         ``None`` selects the legacy default stream. Also checks that the
         current CUDA device is the tree's and forgets buffers whose work has
-        completed.
+        completed. Call it once per public call: the engine's searches take
+        the stream it returns and do not prepare it again.
         """
         self.box_tree()
         check_device(self.device_id)
         stream = as_stream(stream)
-        wait_for(stream, self._ready)
-        with self._lock:
-            self._pending = [
-                (event, owners) for event, owners in self._pending if not event.is_done
-            ]
+        if not self._ready_done:
+            # Once the readiness event has completed it stays so: no stream
+            # needs to wait for it, nor does anyone need to ask the driver again.
+            self._ready_done = wait_for(stream, self._ready)
+        if self._pending:
+            with self._lock:
+                self._pending = [
+                    (event, owners)
+                    for event, owners in self._pending
+                    if not event.is_done
+                ]
         return stream
 
     def retain(self, stream, *owners):

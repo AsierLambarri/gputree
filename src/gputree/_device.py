@@ -11,15 +11,22 @@
 * Host results that are large come in pinned memory lent by a pool
   (:func:`download`); a block is reused only after every array viewing it
   has been freed.
-* Everything else (fill, gather, scatter, prefix sum, ...) is a small Numba
-  kernel, cached on disk, so no other GPU library is needed. Any object that
-  implements the CUDA Array Interface is accepted as input.
+* Everything else (gather, scatter, prefix sum, ...) is a small Numba kernel,
+  cached on disk, so no other GPU library is needed. Any object that
+  implements the CUDA Array Interface is accepted as input. Fills of zeros
+  and of 32-bit values are the driver's memset.
+* Small calls are dominated by Python, so the helpers here keep their work
+  to a minimum: the current device's Numba context is looked up in a cache
+  (:func:`numba_context`), kernels launch without Numba's type dispatch
+  (:func:`launch_kernel`), and a tree's arrays are prepared once for launches
+  (:class:`LaunchArrays`).
 """
 
-import contextlib
 import ctypes
+import math
 import threading
 import weakref
+from functools import cache
 
 import cuda.core as core
 import numpy as np
@@ -135,7 +142,7 @@ def wait_for(stream, event):
 
 def check_device(device_id):
     """Raise unless ``cuda.core`` and Numba both target CUDA device ``device_id``."""
-    numba_device = cuda.current_context().device.id
+    numba_device = numba_context().device.id
     current = core.Device().device_id
     if current != device_id:
         raise ValueError(
@@ -148,6 +155,45 @@ def check_device(device_id):
             f"but Numba's current device is {numba_device}; select it with "
             f"numba.cuda.select_device({device_id}) or numba.cuda.gpus[{device_id}]"
         )
+
+
+# The current device -------------------------------------------------------------------
+
+_contexts = {}
+"""Numba's context of every CUDA context that was current on some thread."""
+
+
+def numba_context():
+    """Return Numba's context for the CUDA context that is current on this thread.
+
+    This is ``numba.cuda.current_context()``, which also makes Numba's context
+    of the device current on a thread that has none (a new thread, or one whose
+    context stack was emptied), but answered from a cache: Numba spends about
+    2 microseconds per call querying the driver and taking a lock, and the
+    small calls of this package ask for the context a dozen times.
+
+    The cache is keyed by the handle of the current CUDA context, which the
+    driver reports in a fraction of a microsecond. The handle identifies the
+    context whichever way it became current (``numba.cuda.select_device``,
+    ``with numba.cuda.gpus[i]``, another library) and on whichever thread, and
+    contexts are shared between threads, so neither the device nor the thread
+    needs to be part of the key; a thread without a current context finds no
+    entry and takes Numba's path, which creates the context. An entry is
+    trusted only while its context is still the primary context of its device:
+    ``numba.cuda.close()`` and device resets drop that context, and the next
+    ``current_context()`` call makes a new one.
+    """
+    handle = driver.cuCtxGetCurrent()[1]
+    context = _contexts.get(handle)
+    if context is None or context.device.primary_context is not context:
+        context = cuda.current_context()
+        _contexts[driver.cuCtxGetCurrent()[1]] = context
+    return context
+
+
+def current_device_id():
+    """Return the current CUDA device's ordinal, creating Numba's context if needed."""
+    return numba_context().device.id
 
 
 # Pooled allocation -----------------------------------------------------------------
@@ -167,27 +213,42 @@ class _PooledBlock:
 
         The allocation stream may be destroyed by now, the default stream never is.
         """
-        with contextlib.suppress(Exception):  # interpreter shutdown: nothing to free
+        # Not contextlib.suppress: at interpreter shutdown the module's globals
+        # may already be None, and then there is nothing left to free.
+        try:  # noqa: SIM105
             self.buffer.close(default_stream())
+        except Exception:
+            pass
+
+
+_SUCCESS = driver.CUresult.CUDA_SUCCESS
 
 
 def _check(result):
     """Raise on a failed CUDA driver call and return its value, if any."""
-    status, *values = result
-    if status != driver.CUresult.CUDA_SUCCESS:
+    status = result[0]
+    if status != _SUCCESS:
         raise RuntimeError(f"CUDA driver call failed: {status!r}")
-    return values[0] if values else None
+    return result[1] if len(result) > 1 else None
 
 
 def current_device():
     """Return the current ``cuda.core`` device, creating Numba's context if needed."""
-    cuda.current_context()
+    numba_context()
     return core.Device()
 
 
 def _memory_resource():
-    """Return the current device's default stream-ordered memory pool."""
-    return current_device().memory_resource
+    """Return the stream-ordered memory resource of the current device.
+
+    ``cuda.core`` reads the device's resource at every call, so one that the
+    application set with ``Device.memory_resource`` is honored. The caller has
+    made Numba's context current (:func:`numba_context`), which allocating needs.
+    """
+    return core.Device().memory_resource
+
+
+_INTEGERS = (int, np.integer)
 
 
 def empty(shape, dtype, order="C", *, stream=None):
@@ -200,21 +261,30 @@ def empty(shape, dtype, order="C", *, stream=None):
     order : {"C", "F"}, default="C"
     stream : optional
         The allocation is ordered on this stream (the default stream if None).
+
+    Notes
+    -----
+    The buffer comes from the memory resource of the current device
+    (:func:`_memory_resource`) and is wrapped with the Numba context of that
+    device (:func:`numba_context`). Allocating costs a few microseconds, which
+    counts on calls of a single query: keep the work in this function to what
+    that needs.
     """
-    shape = (shape,) if isinstance(shape, int | np.integer) else tuple(shape)
-    shape = tuple(int(extent) for extent in shape)
+    shape = (int(shape),) if isinstance(shape, _INTEGERS) else tuple(map(int, shape))
     dtype = np.dtype(dtype)
-    size = int(np.prod(shape, dtype=np.int64))
-    nbytes = size * dtype.itemsize
+    nbytes = math.prod(shape) * dtype.itemsize
+    context = numba_context()
     buffer = _memory_resource().allocate(max(nbytes, 8), stream=as_stream(stream))
     pointer = MemoryPointer(
-        cuda.current_context(), int(buffer.handle), nbytes, owner=_PooledBlock(buffer)
+        context, int(buffer.handle), nbytes, owner=_PooledBlock(buffer)
     )
     return DeviceNDArray(shape, _strides(shape, dtype, order), dtype, gpu_data=pointer)
 
 
 def _strides(shape, dtype, order):
     """Return the byte strides of a contiguous array in ``order``."""
+    if len(shape) == 1:
+        return (dtype.itemsize,)  # the common case: no loop needed
     strides = []
     step = dtype.itemsize
     for extent in shape if order == "F" else reversed(shape):
@@ -253,7 +323,7 @@ def as_device_array(obj):
     ``obj`` is any object that implements the CUDA Array Interface (Numba,
     CuPy, PyTorch, ...). Numba device arrays are returned unchanged.
     """
-    if isinstance(obj, cuda.cudadrv.devicearray.DeviceNDArray):
+    if isinstance(obj, DeviceNDArray):
         return obj
     return cuda.as_cuda_array(obj, sync=False)
 
@@ -264,7 +334,16 @@ def as_numba(*arrays):
 
 
 def is_device_array(value):
-    """Return True for objects that implement the CUDA Array Interface."""
+    """Return True for objects that implement the CUDA Array Interface.
+
+    Numba device arrays, which every internal call passes, and NumPy arrays are
+    told apart by their type: asking a Numba array for its interface builds a
+    dictionary, half a microsecond that small calls feel.
+    """
+    if isinstance(value, DeviceNDArray):
+        return True
+    if type(value) is np.ndarray:
+        return False
     return hasattr(value, "__cuda_array_interface__")
 
 
@@ -282,7 +361,8 @@ def to_device(host, stream=None):
     """
     stream = as_stream(stream)
     host = np.asarray(host)
-    order = "F" if host.flags.f_contiguous and not host.flags.c_contiguous else "C"
+    flags = host.flags
+    order = "F" if flags.f_contiguous and not flags.c_contiguous else "C"
     if order == "C":
         host = np.ascontiguousarray(host)
     result = empty(host.shape, host.dtype, order, stream=stream)
@@ -338,6 +418,32 @@ class _LentBlock:
         }
 
 
+class _Copies(list):
+    """Events recorded after the copies into one pinned host array.
+
+    The pool lends the array's block again only once these events completed.
+    """
+
+    __slots__ = ()
+
+    def queued(self, stream):
+        """Note that a copy into the array was queued on ``stream``."""
+        self.append(record(stream))
+
+
+class _UntrackedCopies(_Copies):
+    """The copies into an ordinary NumPy array, which nothing waits for.
+
+    A download into pageable memory returns only when it has completed, so
+    there is nothing to track and no event to record (about a microsecond each).
+    """
+
+    __slots__ = ()
+
+    def queued(self, stream):
+        """Ignore the copy."""
+
+
 class PinnedPool:
     """Pinned host blocks that are lent to results and reused once freed.
 
@@ -363,19 +469,20 @@ class PinnedPool:
         return self._pinned
 
     def empty(self, shape, dtype):
-        """Return an uninitialized C-ordered host array and the list of its copies.
+        """Return an uninitialized C-ordered host array and the record of its copies.
 
-        Append an event recorded after every copy into the array to the
-        list: a pinned block is not lent again before those events complete.
-        Small or oversized requests get an ordinary NumPy array.
+        After queueing a copy into the array on a stream, call
+        ``copies.queued(stream)``: a pinned block is not lent again before
+        every such copy has completed. Small or oversized requests get an
+        ordinary NumPy array, for which that call does nothing.
         """
         dtype = np.dtype(dtype)
-        shape = tuple(int(extent) for extent in shape)
-        nbytes = int(np.prod(shape, dtype=np.int64)) * dtype.itemsize
-        copies = []
+        shape = tuple(map(int, shape))
+        nbytes = math.prod(shape) * dtype.itemsize
         block = self._lend(nbytes) if nbytes >= PINNED_MINIMUM else None
         if block is None:
-            return np.empty(shape, dtype), copies
+            return np.empty(shape, dtype), _UntrackedCopies()
+        copies = _Copies()
         owner = _LentBlock(block.ctypes.data, shape, dtype)
         finalizer = weakref.finalize(owner, self._give_back, block, copies)
         finalizer.atexit = False
@@ -425,10 +532,10 @@ _pinned_pool = PinnedPool()
 
 
 def host_empty(shape, dtype):
-    """Return a new host array for downloads, pinned if possible, and its copy list.
+    """Return a new host array for downloads, pinned if possible, and its copy record.
 
-    See :meth:`PinnedPool.empty`: append an event recorded after every copy
-    into the array to the list.
+    See :meth:`PinnedPool.empty`: call ``copies.queued(stream)`` after every
+    copy into the array.
     """
     return _pinned_pool.empty(shape, dtype)
 
@@ -443,7 +550,7 @@ def download(array, stream=None):
     array = as_device_array(array)
     out, copies = _pinned_pool.empty(array.shape, array.dtype)
     to_host(array, stream, out=out, sync=False)
-    copies.append(record(stream))
+    copies.queued(stream)
     stream.sync()
     return out
 
@@ -513,20 +620,55 @@ def as_host(array):
 
 _launchers = {}
 
+_ARRAY = object()
+"""Marks a device array in the layout of a launch."""
+
+_ARRAYS = object()
+"""Marks a :class:`LaunchArrays` group in the layout of a launch."""
+
+
+class LaunchArrays:
+    """Device arrays that many launches pass together, prepared once.
+
+    :func:`launch_kernel` works out, for every array argument, which compiled
+    kernel it needs and the numbers the kernel receives (data pointer, shape,
+    strides, ...). A tree passes the same six arrays to every search, so doing
+    that again on every launch is wasted time on a call of one query. Wrap
+    such arrays in one ``LaunchArrays`` and pass it as a single argument: it
+    stands for the arrays, in order, as separate arguments of the kernel.
+
+    The arrays must stay as they are: a device array never changes its
+    pointer, shape or strides, and this object keeps the arrays alive.
+    """
+
+    __slots__ = ("arrays", "key", "flat")
+
+    def __init__(self, *arrays):
+        """Prepare the Numba device ``arrays``."""
+        self.arrays = arrays
+        self.key = tuple(map(_arg_key, arrays))
+        self.flat = tuple(_flatten((_ARRAY,) * len(arrays), arrays))
+
 
 def _arg_key(value):
     """Return a hashable key that determines the Numba type of ``value``."""
     if isinstance(value, DeviceNDArray):
-        dummy = value._dummy
-        return value.dtype, len(value.shape), dummy.is_c_contig, dummy.is_f_contig
+        layout = value._dummy.flags  # what Numba derives the array type's layout from
+        return value.dtype, value.ndim, layout["C_CONTIGUOUS"], layout["F_CONTIGUOUS"]
+    if isinstance(value, LaunchArrays):
+        return value.key
     return type(value)
 
 
-def _flatten(types_, args):
-    """Flatten ``args`` into the scalar arguments of a Numba kernel."""
+def _flatten(layout, args):
+    """Flatten ``args`` into the scalar arguments of a Numba kernel.
+
+    ``layout`` holds, for every argument, how to pass it: as an array, as a
+    :class:`LaunchArrays` group, or as the ``ctypes`` scalar to convert it to.
+    """
     flat = []
-    for kind, value in zip(types_, args, strict=True):
-        if kind == "array":
+    for kind, value in zip(layout, args, strict=True):
+        if kind is _ARRAY:
             flat += (
                 0,
                 0,
@@ -536,6 +678,8 @@ def _flatten(types_, args):
             )
             flat += value.shape
             flat += value.strides
+        elif kind is _ARRAYS:
+            flat += value.flat
         else:
             flat.append(kind(value))
     return flat
@@ -551,6 +695,45 @@ _SCALARS = {
 }
 
 
+def _expand(args):
+    """Return ``args`` with every :class:`LaunchArrays` replaced by its arrays."""
+    expanded = []
+    for arg in args:
+        if isinstance(arg, LaunchArrays):
+            expanded += arg.arrays
+        else:
+            expanded.append(arg)
+    return expanded
+
+
+def _launch_layout(kernel, args):
+    """Compile ``kernel`` for ``args`` and return ``(handle, layout)``.
+
+    ``layout`` says how :func:`_flatten` passes every argument, or is None when
+    some argument must go through Numba's own launch.
+    """
+    expanded = _expand(args)
+    compiled = kernel.compile(tuple(kernel.typeof_pyval(arg) for arg in expanded))
+    handle = compiled._codelibrary.get_cufunc().kernel
+    kinds = iter(compiled.argument_types)
+    layout = []
+    for arg in args:
+        if isinstance(arg, LaunchArrays):
+            group = [next(kinds) for _ in arg.arrays]
+            if not all(isinstance(kind, types.Array) for kind in group):
+                return handle, None
+            layout.append(_ARRAYS)
+            continue
+        kind = next(kinds)
+        if isinstance(kind, types.Array):
+            layout.append(_ARRAY)
+        elif kind in _SCALARS:
+            layout.append(_SCALARS[kind])
+        else:
+            return handle, None
+    return handle, layout
+
+
 def launch_kernel(kernel, grid, block, stream, *args):
     """Launch the ``cuda.jit`` ``kernel`` on the ``cuda.core`` ``stream``.
 
@@ -558,31 +741,21 @@ def launch_kernel(kernel, grid, block, stream, *args):
     pass every array as meminfo, parent, size, itemsize, data pointer, shape and
     strides) but caches the compiled kernel and skips Numba's per-launch type
     dispatch, which costs more than the launch itself on small calls. Arguments
-    must be Numba device arrays and plain numbers; anything else takes Numba's
-    normal path.
+    must be Numba device arrays, :class:`LaunchArrays` groups and plain numbers;
+    anything else takes Numba's normal path.
     """
-    key = (kernel, tuple(map(_arg_key, args)))
+    # A compiled kernel is loaded once per device, so its handle belongs to
+    # the device that is current: the device is part of the key.
+    key = (core.Device().device_id, kernel, tuple(map(_arg_key, args)))
     entry = _launchers.get(key)
     if entry is None:
-        argument_types = tuple(kernel.typeof_pyval(arg) for arg in args)
-        compiled = kernel.compile(argument_types)
-        kinds = []
-        for kind in compiled.argument_types:
-            if isinstance(kind, types.Array):
-                kinds.append("array")
-            elif kind in _SCALARS:
-                kinds.append(_SCALARS[kind])
-            else:
-                kinds = None
-                break
-        entry = (compiled._codelibrary.get_cufunc().kernel, kinds)
-        _launchers[key] = entry
-    handle, kinds = entry
-    if kinds is None:
-        kernel[grid, block, numba_stream(stream)](*args)
+        entry = _launchers[key] = _launch_layout(kernel, args)
+    handle, layout = entry
+    if layout is None:
+        kernel[grid, block, numba_stream(stream)](*_expand(args))
         return
     config = core.LaunchConfig(grid=grid, block=block)
-    core.launch(stream, config, handle, *_flatten(kinds, args))
+    core.launch(stream, config, handle, *_flatten(layout, args))
 
 
 def launch(kernel, threads, stream, *args, block=BLOCK):
@@ -655,9 +828,34 @@ def _copy_2d_kernel(source, out):
         out[row, column] = source[row, column]
 
 
+def _flat(array):
+    """Return the contiguous device ``array`` as a 1-D view (``array`` if it is one)."""
+    return array if array.ndim == 1 else array.reshape(-1)
+
+
 def fill(array, value, stream=None):
-    """Set every element of the contiguous device ``array`` to ``value``."""
-    launch(_fill_kernel, array.size, as_stream(stream), array.reshape(-1), value)
+    """Set every element of the contiguous device ``array`` to ``value``.
+
+    A value of all-zero bytes (``0``, ``0.0``, but not ``-0.0``) and any value
+    of a 32-bit type are written by the driver's memset, which takes a
+    microsecond to enqueue; every other value by a kernel, which takes ten.
+    """
+    stream = as_stream(stream)
+    if not array.size:
+        return
+    word = np.asarray(value, dtype=array.dtype)
+    if not any(word.tobytes()):
+        nbytes = array.size * array.dtype.itemsize
+        _check(driver.cuMemsetD8Async(pointer(array), 0, nbytes, int(stream.handle)))
+    elif array.dtype.itemsize == 4:
+        bits = int(word.view(np.uint32))
+        _check(
+            driver.cuMemsetD32Async(
+                pointer(array), bits, array.size, int(stream.handle)
+            )
+        )
+    else:
+        launch(_fill_kernel, array.size, stream, _flat(array), value)
 
 
 def gather(source, ids, stream=None):
@@ -698,7 +896,7 @@ def ascontiguous(array, stream=None, dtype=None):
     if array.size == 0:
         return out
     if array.is_c_contiguous():
-        launch(_copy_1d_kernel, array.size, stream, array.reshape(-1), out.reshape(-1))
+        launch(_copy_1d_kernel, array.size, stream, _flat(array), _flat(out))
     elif array.ndim == 1:
         launch(_copy_1d_kernel, array.size, stream, array, out)
     elif array.ndim == 2:
@@ -784,6 +982,15 @@ def _add_tile_offsets(out, scanned_totals, shift, limit):
             out[position + shift] = min(out[position + shift] + base, limit)
 
 
+@cache
+def _largest(dtype):
+    """Return the largest value of the integer ``dtype``, where scans saturate.
+
+    Cached: ``np.iinfo`` takes about two microseconds per call.
+    """
+    return int(np.iinfo(dtype).max)
+
+
 def inclusive_scan(values, out, stream=None, *, shift=0, limit=None):
     """Write the inclusive prefix sum of integer ``values`` into ``out``.
 
@@ -796,21 +1003,31 @@ def inclusive_scan(values, out, stream=None, *, shift=0, limit=None):
     by default, so an overflow shows as that value.
     """
     if limit is None:
-        limit = int(np.iinfo(out.dtype).max)
+        limit = _largest(out.dtype)
     stream = as_stream(stream)
     n = values.size
     if not n:
         return
-    numba = numba_stream(stream)
     if n <= SCAN_TILE and not shift:
-        _scan_single_tile[1, SCAN_THREADS, numba](values, out, limit)
+        launch_kernel(_scan_single_tile, 1, SCAN_THREADS, stream, values, out, limit)
         return
     tiles = (n + SCAN_TILE - 1) // SCAN_TILE
     totals = empty(tiles, np.int64, stream=stream)
-    _scan_tiles[tiles, SCAN_THREADS, numba](values, out, totals, shift, limit)
+    launch_kernel(
+        _scan_tiles, tiles, SCAN_THREADS, stream, values, out, totals, shift, limit
+    )
     if tiles > 1:
         inclusive_scan(totals, totals, stream)
-        _add_tile_offsets[tiles - 1, SCAN_THREADS, numba](out, totals, shift, limit)
+        launch_kernel(
+            _add_tile_offsets,
+            tiles - 1,
+            SCAN_THREADS,
+            stream,
+            out,
+            totals,
+            shift,
+            limit,
+        )
     release_after(stream, totals)
 
 
@@ -826,8 +1043,14 @@ def exclusive_offsets(counts, offsets, stream=None):
         fill(offsets, 0, stream)
         return
     if counts.size <= SCAN_TILE:
-        _scan_offsets_single_tile[1, SCAN_THREADS, numba_stream(stream)](
-            counts, offsets, int(np.iinfo(offsets.dtype).max)
+        launch_kernel(
+            _scan_offsets_single_tile,
+            1,
+            SCAN_THREADS,
+            stream,
+            counts,
+            offsets,
+            _largest(offsets.dtype),
         )
         return
     inclusive_scan(counts, offsets, stream, shift=1)

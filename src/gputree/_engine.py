@@ -83,6 +83,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         self.device_id = current_device().device_id
         self._view = device_view(tree)
         self._ready = record(stream)
+        self._ready_done = False
         self._pending.append((self._ready, owners))
         self._tree = tree
 
@@ -176,8 +177,10 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         walk : {"auto", "stack", "warp"}, default="auto"
             How the search walks the tree
             (:func:`gputree._stack_search.select_walk`).
-        stream : optional
-            Stream for device queries; the legacy default stream by default.
+        stream : cuda.core.Stream, optional
+            Stream for device queries, as returned by :meth:`use_stream`
+            (which the caller has called once for this search); by default
+            the legacy default stream, prepared here.
         out : tuple of three CUDA arrays, optional
             Caller-owned ``(distances, indices, counts)`` for device queries.
 
@@ -192,7 +195,8 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         walk = _stack_search.select_walk(walk, self.n, self.m, k)
         if isinstance(queries, np.ndarray) and stream is None and out is None:
             return self._nearest_host(queries, k, bound, sort, walk)
-        stream = self.use_stream(stream)
+        if stream is None:
+            stream = self.use_stream()
         device_queries = ensure_device(queries, stream)
         distances, indices, counts = self._nearest_outputs(
             len(queries), k, out, device_queries, stream
@@ -255,7 +259,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
             for chunk, results in staged:
                 for (host, copies), device in zip(outputs, results, strict=True):
                     to_host(device, chunk.stream, out=chunk.rows(host), sync=False)
-                    copies.append(record(chunk.stream))
+                    copies.queued(chunk.stream)
         return tuple(host for host, _ in outputs)
 
     def _nearest_outputs(self, n_queries, k, out, queries, stream):

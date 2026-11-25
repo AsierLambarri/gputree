@@ -46,6 +46,7 @@ from ._box_tree import (
     widest_axis,
 )
 from ._device import (
+    LaunchArrays,
     arange,
     as_numba,
     empty,
@@ -1367,8 +1368,18 @@ def make_box_tree(points, ids, lower, upper, split_axes, split_values, ranges):
     """Return the :class:`BoxTree` of device arrays, with its kernel views."""
     depth = leaf_depth(points.shape[0])
     views = as_numba(points, ids, ranges, lower, upper, split_axes, split_values)
+    arrays = LaunchArrays(*views[:2], *views[3:])
     return BoxTree(
-        points, ids, lower, upper, split_axes, split_values, ranges, depth, views
+        points,
+        ids,
+        lower,
+        upper,
+        split_axes,
+        split_values,
+        ranges,
+        depth,
+        views,
+        arrays,
     )
 
 

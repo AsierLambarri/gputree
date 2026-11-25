@@ -1,8 +1,8 @@
 """Radius searches of the engine: counts, rows and CSR results.
 
 :class:`RadiusSearchMixin` is mixed into :class:`gputree._engine.Engine` and
-relies on its ``n``, ``m``, ``dtype``, ``use_stream``, ``retain``, ``box_tree``
-and ``original_points`` members. Every result is counted, then listed, on the
+relies on its ``n``, ``m``, ``dtype``, ``use_stream``, ``retain`` and
+``box_tree`` members. Every result is counted, then listed, on the
 GPU, with the walk that ``walk`` selects
 (:func:`gputree._stack_search.select_walk`). Host queries run as a pipeline
 (:mod:`gputree._pipeline`); host results are :class:`~gputree._rows.Rows`,
@@ -25,7 +25,7 @@ from ._device import (
     to_host,
 )
 from ._pipeline import Pipeline
-from ._results import KEY, match_distances, sort_keys
+from ._results import KEY, sort_keys
 from ._rows import Rows
 from ._validation import FLOAT, INDEX, INDEX_MAX, check_disjoint, check_output
 
@@ -37,11 +37,14 @@ class RadiusSearchMixin:
         """Count the points within ``radii[i]`` of every query ``i``.
 
         NumPy queries and radii give a NumPy result, device ones a Numba
-        device array.
+        device array. A ``stream`` is the one :meth:`use_stream` returned for
+        this call, which is not prepared again; by default it is the legacy
+        default stream.
         """
         if isinstance(queries, np.ndarray) and stream is None:
             return self._counts_host(queries, radii, walk)
-        stream = self.use_stream(stream)
+        if stream is None:
+            stream = self.use_stream()
         device_queries = ensure_device(queries, stream)
         device_radii = ensure_device(radii, stream)
         counts = self._count_device(device_queries, device_radii, stream, walk)
@@ -65,7 +68,7 @@ class RadiusSearchMixin:
                 staged.append((chunk, device_counts))
             for chunk, device_counts in staged:
                 to_host(device_counts, chunk.stream, out=chunk.rows(counts), sync=False)
-                copies.append(record(chunk.stream))
+                copies.queued(chunk.stream)
         return counts
 
     def _count_device(self, queries, radii, stream, walk):
@@ -79,16 +82,6 @@ class RadiusSearchMixin:
     def _walk(self, walk):
         """Return the walk of a radius search on this tree."""
         return _stack_search.select_walk(walk, self.n, self.m)
-
-    def radius_lists(self, queries, radii, *, order=None, walk="auto"):
-        """List radius matches as host ``(offsets, indices)`` arrays.
-
-        Queries and radii may live on the host or the device. Rows are sorted
-        as :meth:`radius_csr` says.
-        """
-        offsets, indices, _, _ = self.radius_csr(queries, radii, order=order, walk=walk)
-        stream = as_stream()
-        return to_host(offsets, stream, sync=False), to_host(indices, stream)
 
     def radius_rows(self, queries, radii, *, order=None, walk="auto", distances=False):
         """List radius matches on the host as :class:`~gputree._rows.Rows`.
@@ -162,7 +155,7 @@ class RadiusSearchMixin:
                 for (host, copies), device in zip(outputs, found, strict=False):
                     rows = host[start : start + len(device)]
                     to_host(device, chunk.stream, out=rows, sync=False)
-                    copies.append(record(chunk.stream))
+                    copies.queued(chunk.stream)
         rows = [Rows(host, offsets) for host, _ in outputs]
         if distances:
             return rows[1], rows[0], counts
@@ -263,6 +256,9 @@ class RadiusSearchMixin:
         one int64 key per match, as many as ``indices`` holds, which are
         sorted and unpacked into both (:func:`gputree._results.sort_keys`).
 
+        A ``stream`` is the one :meth:`use_stream` returned for this call, which
+        is not prepared again; by default it is the legacy default stream.
+
         With a caller-provided ``indices`` buffer (and ``distances`` buffer of
         the same shape), counting, scanning, filling and sorting run without a
         host synchronization. Offsets are int32: more than ``INDEX_MAX - 1``
@@ -271,7 +267,8 @@ class RadiusSearchMixin:
         ``indices`` and ``distances`` untouched.
         """
         n_queries = len(queries)
-        stream = self.use_stream(stream)
+        if stream is None:
+            stream = self.use_stream()
         device_queries = ensure_device(queries, stream)
         device_radii = ensure_device(radii, stream)
         offsets, indices = _csr_outputs(
@@ -310,28 +307,6 @@ class RadiusSearchMixin:
             keys,
         )
         return offsets, indices, counts, distances
-
-    def radius_distances(self, queries, offsets, indices):
-        """Return the squared distance of every CSR match to its query, on the host.
-
-        Distances have the tree's dtype and the arithmetic of the searches.
-        """
-        stream = self.use_stream()
-        device_offsets = ensure_device(offsets, stream)
-        device_indices = ensure_device(indices, stream)
-        device_queries = ensure_device(queries, stream)
-        distances = empty(len(device_indices), self.dtype, stream=stream)
-        match_distances(
-            self.original_points(stream),
-            device_queries,
-            device_offsets,
-            device_indices,
-            distances,
-            stream,
-        )
-        distances = to_host(distances, stream)
-        self.retain(stream, device_offsets, device_indices, device_queries)
-        return distances
 
 
 def _total(offsets, stream):

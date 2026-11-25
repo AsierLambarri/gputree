@@ -163,13 +163,15 @@ def __getattr__(name):
 
 BoxTree = namedtuple(
     "BoxTree",
-    "points ids lower upper split_axes split_values ranges depth views",
+    "points ids lower upper split_axes split_values ranges depth views arrays",
 )
 BoxTree.__doc__ = """Device arrays of a box tree and its kernel views.
 
 ``ranges`` (int32, shape ``(leaves, 2)``) holds the packed rows of every leaf
 for the warp kernels, and ``views`` the Numba views of ``points, ids, ranges,
-lower, upper, split_axes, split_values`` in that order.
+lower, upper, split_axes, split_values`` in that order. ``arrays`` is the
+:class:`~gputree._device.LaunchArrays` of ``points, ids, lower, upper,
+split_axes, split_values``, the arrays that every search kernel takes.
 """
 
 

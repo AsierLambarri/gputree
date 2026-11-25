@@ -12,6 +12,7 @@ from ._device import (
     as_stream,
     ascontiguous,
     empty,
+    full,
     is_device_array,
     launch,
     pointer,
@@ -194,13 +195,29 @@ def as_queries(X, dimensions, dtype=FLOAT, *, flatten):
             )
         batch_shape = array.shape[:-1]
     if device:
-        queries = ascontiguous(array, dtype=dtype).reshape(-1, dimensions)
+        return _as_rows(ascontiguous(array, dtype=dtype), dimensions), batch_shape
+    if array.dtype == dtype:
+        queries = np.ascontiguousarray(array)
     else:
+        # Values too large for float32 become infinite and are rejected below.
         with np.errstate(over="ignore"):
-            queries = np.ascontiguousarray(array, dtype=dtype).reshape(-1, dimensions)
-    if not device and not np.isfinite(queries).all():
+            queries = np.ascontiguousarray(array, dtype=dtype)
+    queries = _as_rows(queries, dimensions)
+    # Counting is faster than ``.all()`` on the small arrays of small calls.
+    if np.count_nonzero(np.isfinite(queries)) != queries.size:
         raise ValueError("queries must contain only finite coordinates")
     return queries, batch_shape
+
+
+def _as_rows(array, dimensions):
+    """Return the contiguous ``array`` as rows of ``dimensions`` coordinates.
+
+    Reshaping a Numba device array takes microseconds, so an array that
+    already has that shape is returned as it is.
+    """
+    if array.ndim == 2 and array.shape[1] == dimensions:
+        return array
+    return array.reshape(-1, dimensions)
 
 
 @cuda.jit(cache=True)
@@ -232,7 +249,8 @@ def as_radii(r, batch_shape, p, *, device, keep_sign=False, stream=None):
             f"r must be a float or a floating array, got {dtype or type(r)}"
         )
     mode = 2 if keep_sign else int(p == 2.0)
-    if device and is_device_array(r) and r.size == int(np.prod(batch_shape)):
+    size = math.prod(batch_shape)
+    if device and is_device_array(r) and r.size == size:
         source = ascontiguous(r, stream).reshape(-1)
         radii = empty(source.size, FLOAT, stream=stream)
         stream = as_stream(stream)
@@ -242,8 +260,17 @@ def as_radii(r, batch_shape, p, *, device, keep_sign=False, stream=None):
     if is_device_array(r):
         r = as_host(r)
     with np.errstate(over="ignore"):
-        radii = np.broadcast_to(np.asarray(r, dtype=FLOAT), batch_shape)
-    radii = np.ascontiguousarray(radii).reshape(-1)
+        radii = np.asarray(r, dtype=FLOAT)
+    if device and radii.ndim == 0:
+        # One radius for every query: fill the device array instead of
+        # building and uploading a host array of copies.
+        value = float(radii)
+        if keep_sign:
+            value = math.nan if value < 0 else value
+        elif p == 2.0:
+            value = abs(value)
+        return full(size, FLOAT.type(value), FLOAT, stream=stream)
+    radii = np.ascontiguousarray(np.broadcast_to(radii, batch_shape)).reshape(-1)
     if keep_sign:
         radii = np.where(radii < 0, np.nan, radii)
     elif p == 2.0:

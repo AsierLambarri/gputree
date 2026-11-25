@@ -134,6 +134,38 @@ before and after the changes below:
   `walk="stack"`, and a complete `device_query_radius` for `radius_next`.
   `nearest_k` heaps in local arrays; heaps in rows of global arrays are
   slower for larger `k`.
+- Small calls cost about half as much. A call of one query spends about
+  15 µs on the GPU; the rest was Python, mostly allocating outputs (11 µs
+  each, now 3-4 µs), looking up Numba's context, preparing the tree's
+  arguments for every launch and preparing the stream twice. On a 1M-point
+  3D tree:
+
+  | Call, one query | Before | Now |
+  | --- | ---: | ---: |
+  | `device_query(k=1)` | 86 µs | 40 µs |
+  | `query(k=1)`, NumPy in and out | 146 µs | 80 µs |
+  | `device_query_radius` | 233 µs | 114 µs |
+  | `query_radius`, NumPy in and out | 276 µs | 147 µs |
+  | `query_radius(return_sorted=True)` | 363 µs | 171 µs |
+  | `device_query_length` | 103 µs | 51 µs |
+
+  Calls of 100 queries are 22-48% faster; calls of a million queries are
+  unchanged.
+- scikit-learn's `query_radius` runs one search that returns the distances
+  and, with `sort_results=True`, sorts the rows by distance on the GPU,
+  instead of a second pass for the distances and a sort on the CPU. With
+  1M queries on 1M points: 14.7 s to 0.40 s with `sort_results=True`,
+  518 to 404 ms with `return_distance=True`, and 272 to 228 ms for the
+  indices alone; most of what remains is building the object arrays that
+  scikit-learn's interface returns.
+- `walk="auto"`: the public calls used the stack walk in 0.5. With
+  `"auto"`, heavy work moves to the warp walk: on an RTX 4060, k-NN with
+  `k = 16` and radius searches are 1.1-4.7x faster on trees in 6D and on 3D
+  trees of 2M points or more (for example 307 to 66 ms for 262,144 queries
+  with `k = 16` on 10M points in 6D). The measured cases where the rule
+  picks the slower walk lose at most 11% (6D, `k = 4`, 262,144 queries on
+  10K-100K points), except `k = 1` on 6D trees of 4M points or more, which
+  keeps the stack walk although the warp walk is up to 1.7x faster.
 
 ### Fixed
 
@@ -141,15 +173,13 @@ before and after the changes below:
   could return to the memory pool while their kernels were still queued on
   a non-blocking stream, which could corrupt radius offsets. They now stay
   alive until those kernels finish.
-
-The public calls used the stack walk in 0.5. With `"auto"`, heavy work
-moves to the warp walk: on an RTX 4060, k-NN with `k = 16` and radius
-searches are 1.1-4.7x faster on trees in 6D and on 3D trees of 2M points or
-more (for example 307 to 66 ms for 262,144 queries with `k = 16` on 10M
-points in 6D). The measured cases where the rule picks the slower walk lose
-at most 11% (6D, `k = 4`, 262,144 queries on 10K-100K points), except `k = 1`
-on 6D trees of 4M points or more, which keeps the stack walk although the
-warp walk is up to 1.7x faster.
+- Compiled kernels were cached without their device, so on a machine with
+  several GPUs a kernel loaded for one device could be launched on another.
+- Exiting Python no longer prints "Exception ignored" messages from device
+  buffers freed during interpreter shutdown.
+- `rows[i]` on radius `Rows` failed to compile inside a `prange` loop of an
+  `@njit(parallel=True)` function, whose unsigned loop index made the row
+  number a float.
 
 ## 0.5.0
 
@@ -162,7 +192,7 @@ until a rule picks the best walk for each call. There are no API changes.
 
 ### Performance
 
-On the matrix of `TRAVERSAL_PLAN.md` (RTX 4060, 1M and 10M uniform float32
+On the matrix of `docs/dev/TRAVERSAL_PLAN.md` (RTX 4060, 1M and 10M uniform float32
 points in 3D and 6D):
 
 - CCT is 1.5-2.1x faster than the stack walk on 10M points in 6D, and takes
@@ -206,7 +236,7 @@ the GPU, through the public calls on the same data:
   3.2-3.5x in 6D (for example 3.5 to 12.3 ms for 16,384 queries in 6D).
   Bringing a warp search back is the next step of the rework.
 - Against cudaKDTree compiled with nvcc on its own tree, gputree takes
-  0.72-0.97x its time on most of the cases in `TRAVERSAL_PLAN.md` and up to
+  0.72-0.97x its time on most of the cases in `docs/dev/TRAVERSAL_PLAN.md` and up to
   1.11x on a few. Against numba-kdtree on 24 CPU threads, with NumPy input
   and output, builds are 10-16x and queries 1.8-10x faster.
 - The search kernels use 26 to 41 registers per thread; the thread searches
