@@ -16,8 +16,8 @@ import math
 import os
 import time
 
-import numpy as np
 import numba_kdtree
+import numpy as np
 from numba import cuda
 from pykdtree.kdtree import KDTree as PyKDTree
 from scipy.spatial import cKDTree
@@ -31,7 +31,7 @@ K = 16
 
 
 def radius_for(n, m, matches=32):
-    """Return the radius that holds about ``matches`` uniform points in ``m`` dimensions."""
+    """Return the radius holding about ``matches`` uniform points in ``m`` dims."""
     ball = math.pi ** (m / 2) / math.gamma(m / 2 + 1)
     return (matches / (n * ball)) ** (1 / m)
 
@@ -51,10 +51,12 @@ def median_ms(action, repeat):
 
 def emit(library, n, m, operation, ms):
     """Print one result as a JSON line."""
-    print(json.dumps({"library": library, "n": n, "m": m, "op": operation, "ms": ms}), flush=True)
+    record = {"library": library, "n": n, "m": m, "op": operation, "ms": ms}
+    print(json.dumps(record), flush=True)
 
 
 def main():
+    """Run the CPU-vs-GPU comparison matrix and emit JSONL results."""
     rng = np.random.default_rng(0)
     print(json.dumps({"threads": os.cpu_count()}), flush=True)
     for n, m in CASES:
@@ -62,46 +64,137 @@ def main():
         queries = rng.random((QUERIES, m), dtype=np.float32)
         r = radius_for(n, m)
         repeat = 3 if n >= 10_000_000 else 5
-        device_points, device_queries = cuda.to_device(points), cuda.to_device(queries)
+        device_points = cuda.to_device(points)
+        device_queries = cuda.to_device(queries)
 
         tree = gputree.KDTree(points)
-        emit("gputree", n, m, "build", median_ms(lambda: gputree.KDTree(points), repeat))
-        emit("gputree", n, m, "knn", median_ms(lambda: tree.query(queries, K), repeat))
-        emit("gputree", n, m, "radius", median_ms(lambda: tree.query_radius(queries, r), repeat))
-
-        device_tree = gputree.KDTree(device_points)
-        emit("gputree device", n, m, "build", median_ms(lambda: gputree.KDTree(device_points), repeat))
         emit(
-            "gputree device", n, m, "knn",
-            median_ms(lambda: gpu.device_query(device_tree, device_queries, K), repeat),
+            "gputree",
+            n,
+            m,
+            "build",
+            median_ms(lambda pts=points: gputree.KDTree(pts), repeat),
         )
         emit(
-            "gputree device", n, m, "radius",
-            median_ms(lambda: gpu.device_query_radius(device_tree, device_queries, r), repeat),
+            "gputree",
+            n,
+            m,
+            "knn",
+            median_ms(lambda t=tree, q=queries: t.query(q, K), repeat),
+        )
+        emit(
+            "gputree",
+            n,
+            m,
+            "radius",
+            median_ms(lambda t=tree, q=queries, rad=r: t.query_radius(q, rad), repeat),
+        )
+
+        device_tree = gputree.KDTree(device_points)
+        emit(
+            "gputree device",
+            n,
+            m,
+            "build",
+            median_ms(lambda pts=device_points: gputree.KDTree(pts), repeat),
+        )
+        emit(
+            "gputree device",
+            n,
+            m,
+            "knn",
+            median_ms(
+                lambda t=device_tree, q=device_queries: gpu.device_query(t, q, K),
+                repeat,
+            ),
+        )
+        emit(
+            "gputree device",
+            n,
+            m,
+            "radius",
+            median_ms(
+                lambda t=device_tree, q=device_queries, rad=r: gpu.device_query_radius(
+                    t, q, rad
+                ),
+                repeat,
+            ),
         )
         del tree, device_tree, device_points, device_queries
 
         scipy_tree = cKDTree(points)
-        emit("scipy", n, m, "build", median_ms(lambda: cKDTree(points), repeat))
-        emit("scipy", n, m, "knn", median_ms(lambda: scipy_tree.query(queries, K, workers=-1), repeat))
         emit(
-            "scipy", n, m, "radius",
-            median_ms(lambda: scipy_tree.query_ball_point(queries, r, workers=-1), repeat),
+            "scipy",
+            n,
+            m,
+            "build",
+            median_ms(lambda pts=points: cKDTree(pts), repeat),
+        )
+        emit(
+            "scipy",
+            n,
+            m,
+            "knn",
+            median_ms(
+                lambda t=scipy_tree, q=queries: t.query(q, K, workers=-1), repeat
+            ),
+        )
+        emit(
+            "scipy",
+            n,
+            m,
+            "radius",
+            median_ms(
+                lambda t=scipy_tree, q=queries, rad=r: t.query_ball_point(
+                    q, rad, workers=-1
+                ),
+                repeat,
+            ),
         )
         del scipy_tree
 
         numba_tree = numba_kdtree.KDTree(points)
-        emit("numba-kdtree", n, m, "build", median_ms(lambda: numba_kdtree.KDTree(points), repeat))
-        emit("numba-kdtree", n, m, "knn", median_ms(lambda: numba_tree.query_parallel(queries, K), repeat))
         emit(
-            "numba-kdtree", n, m, "radius",
-            median_ms(lambda: numba_tree.query_radius_parallel(queries, r), repeat),
+            "numba-kdtree",
+            n,
+            m,
+            "build",
+            median_ms(lambda pts=points: numba_kdtree.KDTree(pts), repeat),
+        )
+        emit(
+            "numba-kdtree",
+            n,
+            m,
+            "knn",
+            median_ms(lambda t=numba_tree, q=queries: t.query_parallel(q, K), repeat),
+        )
+        emit(
+            "numba-kdtree",
+            n,
+            m,
+            "radius",
+            median_ms(
+                lambda t=numba_tree, q=queries, rad=r: t.query_radius_parallel(q, rad),
+                repeat,
+            ),
         )
         del numba_tree
 
         py_tree = PyKDTree(points)
-        emit("pykdtree", n, m, "build", median_ms(lambda: PyKDTree(points), repeat))
-        emit("pykdtree", n, m, "knn", median_ms(lambda: py_tree.query(queries, K), repeat))
+        emit(
+            "pykdtree",
+            n,
+            m,
+            "build",
+            median_ms(lambda pts=points: PyKDTree(pts), repeat),
+        )
+        emit(
+            "pykdtree",
+            n,
+            m,
+            "knn",
+            median_ms(lambda t=py_tree, q=queries: t.query(q, K), repeat),
+        )
         del py_tree
 
 

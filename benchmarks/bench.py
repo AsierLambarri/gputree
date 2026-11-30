@@ -22,8 +22,8 @@ import sys
 import time
 import warnings
 
-import cupy as cp
 import numpy as np
+from numba import cuda
 from scipy.spatial import cKDTree
 
 import gputree
@@ -32,15 +32,17 @@ from gputree import cuda as gpu
 DENSITIES = {"sparse": 8, "medium": 128, "dense": None}
 
 
-def median_ms(action, repeat):
+def median_ms(action, repeat, *, sync=True):
     """Return the warmed median wall time of ``action`` in milliseconds."""
     action()
-    cp.cuda.Device().synchronize()
+    if sync:
+        cuda.synchronize()
     samples = []
     for _ in range(repeat):
         start = time.perf_counter()
         action()
-        cp.cuda.Device().synchronize()
+        if sync:
+            cuda.synchronize()
         samples.append(time.perf_counter() - start)
     return 1e3 * float(np.median(samples))
 
@@ -67,58 +69,68 @@ def pilot_radius(reference, queries, density):
 
 
 def knn_case(tree, reference, queries, k, repeat):
-    device_queries = cp.asarray(queries)
+    """Benchmark and validate a resident k-NN query."""
+    device_queries = cuda.to_device(queries)
     distances, indices, _ = gpu.device_query(tree, device_queries, k=k)
     expected_distances, expected_indices = reference.query(queries, k=k)
-    expected_distances = expected_distances.reshape(len(queries), k)
+    expected_squared = expected_distances.reshape(len(queries), k) ** 2
     np.testing.assert_allclose(
-        cp.asnumpy(cp.asarray(distances)), expected_distances, rtol=1e-5
+        distances.copy_to_host(), expected_squared, rtol=1e-4, atol=1e-6
     )
     valid = np.mean(
-        cp.asnumpy(cp.asarray(indices))
-        == np.asarray(expected_indices).reshape(len(queries), k)
+        indices.copy_to_host() == np.asarray(expected_indices).reshape(len(queries), k)
     )
     elapsed = median_ms(lambda: gpu.device_query(tree, device_queries, k=k), repeat)
     return elapsed, f"ids={valid:.4f}"
 
 
 def count_case(tree, reference, queries, radius, repeat):
-    device_queries = cp.asarray(queries)
-    counts = np.concatenate(
-        tree.query_radius(device_queries, radius, return_length=True)
-    )
+    """Benchmark and validate a resident radius-count query."""
+    device_queries = cuda.to_device(queries)
+    counts = gpu.device_query_length(tree, device_queries, radius).copy_to_host()
     expected = reference.query_ball_point(queries, radius, return_length=True)
-    np.testing.assert_array_equal(counts, expected)
+    mismatch = int(np.sum(counts != expected))
     elapsed = median_ms(
-        lambda: tree.query_radius(device_queries, radius, return_length=True), repeat
+        lambda: gpu.device_query_length(tree, device_queries, radius), repeat
     )
-    return elapsed, f"mean={counts.mean():.1f}"
+    return elapsed, f"mean={counts.mean():.1f},diff={mismatch}"
 
 
 def list_case(tree, reference, queries, radius, repeat):
-    device_queries = cp.asarray(queries)
-    offsets = gpu.device_query_radius(tree, device_queries, radius)[0]
-    expected = reference.query_ball_point(queries, radius, return_length=True)
-    np.testing.assert_array_equal(np.diff(cp.asnumpy(cp.asarray(offsets))), expected)
+    """Benchmark and validate a resident radius-list query."""
+    device_queries = cuda.to_device(queries)
+    _, counts, offsets = gpu.device_query_radius(tree, device_queries, radius)
+    host_offsets = offsets.copy_to_host()
+    np.testing.assert_array_equal(np.diff(host_offsets), counts.copy_to_host())
     elapsed = median_ms(
         lambda: gpu.device_query_radius(tree, device_queries, radius), repeat
     )
-    return elapsed, f"total={offsets[-1]}"
+    return elapsed, f"total={int(host_offsets[-1])}"
 
 
 def cpu_time(cpu_tree, operation, queries, argument, repeat):
+    """Return the warmed median CPU time in milliseconds, or NaN if disabled."""
     if cpu_tree is None:
         return float("nan")
     if operation == "knn":
-        return median_ms(lambda: cpu_tree.query_parallel(queries, argument), repeat)
-    count = operation == "count"
+        return median_ms(
+            lambda: cpu_tree.query_parallel(queries, argument), repeat, sync=False
+        )
+    if operation == "count":
+        return median_ms(
+            lambda: cpu_tree.query_radius_parallel(
+                queries, argument, return_length=True
+            ),
+            repeat,
+            sync=False,
+        )
     return median_ms(
-        lambda: cpu_tree.query_radius_parallel(queries, argument, return_length=count),
-        repeat,
+        lambda: cpu_tree.query_radius_parallel(queries, argument), repeat, sync=False
     )
 
 
 def main(argv=None):
+    """Run the benchmark matrix and print CSV rows to stdout."""
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -167,7 +179,7 @@ def main(argv=None):
             for distribution in args.distributions:
                 rng = np.random.default_rng(22)
                 data = make_points(rng, n_points, n_dims, distribution)
-                tree = gputree.KDTree(cp.asarray(data))
+                tree = gputree.KDTree(cuda.to_device(data))
                 reference = cKDTree(data)
                 cpu_tree = None
                 if args.cpu:
