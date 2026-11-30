@@ -28,6 +28,9 @@ information that the type of a `DeviceView` carries.
 
 ### New
 
+- `benchmarks/compare.py` times builds, k-NN and radius searches against
+  scipy, numba-kdtree and pykdtree on all CPU threads; the README shows its
+  results and a comparison with cudaKDTree.
 - `DeviceView.for_dimensions(m)` returns the view class of trees in `m`
   dimensions, and `DeviceView.dimensions` (`None` for `DeviceView` itself) and
   `view.dimensions` give it. A `DeviceView(...)` made on the host with

@@ -27,6 +27,7 @@ dependencies = ["numpy>=1.26,<2.5", "numba>=0.65", "numba-cuda[cu12]>=0.30", "cu
 [project.optional-dependencies]
 test = ["scipy>=1.14", "scikit-learn>=1.5", "numba-kdtree==0.6.0", "cupy-cuda12x>=13"]
 examples = ["scipy>=1.14", "numba-kdtree==0.6.0", "cupy-cuda12x>=13", "matplotlib>=3.8", "jupyter"]
+benchmarks = ["scipy>=1.14", "numba-kdtree==0.6.0", "pykdtree>=1.3"]
 
 [project.urls]
 Homepage = "https://github.com/AsierLambarri/gputree"
