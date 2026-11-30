@@ -1,5 +1,7 @@
 """The scikit-learn compatible interface against ``sklearn.neighbors.KDTree``."""
 
+import copy
+import pickle
 import unittest
 
 import cupy as cp
@@ -95,7 +97,9 @@ class ScikitLearnCompatibility(unittest.TestCase):
                 self.assertEqual(counts.dtype, np.int32)
                 np.testing.assert_array_equal(counts, [len(row) for row in rows])
                 self.assertLessEqual(
-                    np.abs(counts - theirs.query_radius(queries, r, count_only=True)).max(),
+                    np.abs(
+                        counts - theirs.query_radius(queries, r, count_only=True)
+                    ).max(),
                     1,
                 )
         with self.subTest(queries="CuPy"):
@@ -106,6 +110,28 @@ class ScikitLearnCompatibility(unittest.TestCase):
                 ours.query(cp.asarray(queries), 4)[1], ours.query(queries, 4)[1]
             )
         self.check_metrics_and_arguments(data, queries)
+        self.check_pickle_and_copy(data, queries)
+
+    def check_pickle_and_copy(self, data, queries):
+        """Pickling and copying preserve metric, p and search results."""
+        self.assertEqual(KDTree.valid_metrics, ("euclidean", "l2", "minkowski", "p"))
+        tree = KDTree(data, metric="euclidean")
+        want_q = tree.query(queries, 4)
+        want_r = tree.query_radius(queries, 0.1)
+        for label, clone in (
+            ("pickle", pickle.loads(pickle.dumps(tree))),
+            ("copy", copy.copy(tree)),
+            ("deepcopy", copy.deepcopy(tree)),
+        ):
+            with self.subTest(clone=label):
+                self.assertEqual(clone.metric, "euclidean")
+                self.assertEqual(clone.p, 2.0)
+                got_q = clone.query(queries, 4)
+                np.testing.assert_array_equal(got_q[0], want_q[0])
+                np.testing.assert_array_equal(got_q[1], want_q[1])
+                got_r = clone.query_radius(queries, 0.1)
+                for row, expected in zip(got_r, want_r, strict=True):
+                    np.testing.assert_array_equal(row, expected)
 
     def check_metrics_and_arguments(self, data, queries):
         """Euclidean metrics are accepted; other norms and bad arguments raise."""

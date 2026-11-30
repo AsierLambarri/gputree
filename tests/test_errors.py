@@ -31,11 +31,129 @@ class InvalidArguments(unittest.TestCase):
         shared[: 3 * n] = device_queries.ravel()
         cases = {
             "k = 0": (lambda: tree.query(queries, 0), ValueError, "positive"),
-            "k = -3": (lambda: gpu.device_query(tree, device_queries, -3), ValueError, "positive"),
+            "k = -3": (
+                lambda: gpu.device_query(tree, device_queries, -3),
+                ValueError,
+                "positive",
+            ),
+            "k = True": (lambda: tree.query(queries, True), TypeError, "k"),
+            "k = False": (lambda: tree.query(queries, False), TypeError, "k"),
+            "k = np.bool_": (
+                lambda: tree.query(queries, np.bool_(True)),
+                TypeError,
+                "k",
+            ),
             "k not an integer": (lambda: tree.query(queries, 2.5), TypeError, "k"),
+            "r = True": (lambda: tree.query_radius(queries, True), TypeError, "r"),
+            "r = complex": (lambda: tree.query_radius(queries, 1 + 2j), TypeError, "r"),
+            "r = bool list": (
+                lambda: tree.query_radius(queries, [True] * n),
+                TypeError,
+                "floating",
+            ),
+            "r = int list": (
+                lambda: tree.query_radius(queries, [1] * n),
+                TypeError,
+                "floating",
+            ),
+            "device r wrong shape": (
+                lambda: gpu.device_query_length(
+                    tree, device_queries, cp.ones(n + 2, cp.float32)
+                ),
+                ValueError,
+                "",
+            ),
+            "non-tree to device_view": (
+                lambda: gpu.device_view(object()),
+                TypeError,
+                "KDTree",
+            ),
+            "non-tree to device_query": (
+                lambda: gpu.device_query("not a tree", device_queries, 1),
+                TypeError,
+                "KDTree",
+            ),
+            "non-tree to device_query_radius": (
+                lambda: gpu.device_query_radius(None, device_queries, 0.1),
+                TypeError,
+                "KDTree",
+            ),
+            "non-tree to device_query_length": (
+                lambda: gpu.device_query_length(123, device_queries, 0.1),
+                TypeError,
+                "KDTree",
+            ),
+            "non-CUDA indices buffer": (
+                lambda: gpu.device_query_radius(
+                    tree, device_queries, 0.1, indices=np.empty(100, np.int32)
+                ),
+                TypeError,
+                "CUDA",
+            ),
+            "non-CUDA distances buffer": (
+                lambda: gpu.device_query_radius(
+                    tree,
+                    device_queries,
+                    0.1,
+                    return_distance=True,
+                    indices=cp.empty(100, cp.int32),
+                    distances=np.empty(100, np.float32),
+                ),
+                TypeError,
+                "CUDA",
+            ),
+            "non-tuple out": (
+                lambda: gpu.device_query(tree, device_queries, 1, out="abc"),
+                ValueError,
+                "tuple",
+            ),
+            "short out tuple": (
+                lambda: gpu.device_query(
+                    tree,
+                    device_queries,
+                    1,
+                    out=(cp.empty((n, 1), cp.float32), cp.empty((n, 1), cp.int32)),
+                ),
+                ValueError,
+                "tuple",
+            ),
+            "out buffers overlapping each other": (
+                lambda: gpu.device_query(
+                    tree,
+                    device_queries,
+                    1,
+                    out=(
+                        cp.empty((n, 1), cp.float32),
+                        shared[:n].view(cp.int32).reshape(n, 1),
+                        shared[:n].view(cp.int32),
+                    ),
+                ),
+                ValueError,
+                "overlap",
+            ),
+            "1-D points to DeviceView": (
+                lambda: gpu.DeviceView(
+                    np.zeros(5, np.float32),
+                    np.zeros(5, np.int32),
+                    np.zeros((1, 2), np.float32),
+                    np.zeros((1, 2), np.float32),
+                    np.zeros(1, np.int32),
+                    np.zeros(1, np.float32),
+                ),
+                ValueError,
+                "2-D",
+            ),
             "p = 1": (lambda: tree.query(queries, 2, p=1), ValueError, "p"),
-            "p = 3, radius": (lambda: tree.query_radius(queries, 0.1, p=3), ValueError, "p"),
-            "p = 0.5": (lambda: tree.query_length(queries, 0.1, p=0.5), ValueError, "p"),
+            "p = 3, radius": (
+                lambda: tree.query_radius(queries, 0.1, p=3),
+                ValueError,
+                "p",
+            ),
+            "p = 0.5": (
+                lambda: tree.query_length(queries, 0.1, p=0.5),
+                ValueError,
+                "p",
+            ),
             "negative eps": (lambda: tree.query(queries, 2, eps=-1), ValueError, "eps"),
             "NaN bound": (
                 lambda: tree.query(queries, 2, distance_upper_bound=np.nan),
@@ -47,9 +165,13 @@ class InvalidArguments(unittest.TestCase):
                 ValueError,
                 "",
             ),
-            "unknown walk": (lambda: tree.query(queries, 2, walk="fast"), ValueError, "walk"),
-            "warp with k > 32": (
-                lambda: tree.query(queries, 33, walk="warp"),
+            "unknown walk": (
+                lambda: tree.query(queries, 2, walk="fast"),
+                ValueError,
+                "walk",
+            ),
+            "warp with k > 64": (
+                lambda: tree.query(queries, 65, walk="warp"),
                 ValueError,
                 "warp",
             ),

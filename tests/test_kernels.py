@@ -1,5 +1,6 @@
 """Device functions in ``@cuda.jit`` kernels: searches, views and in-kernel builds."""
 
+import pickle
 import unittest
 from functools import cache
 
@@ -36,7 +37,9 @@ def search_kernel(k):
         position = offsets[q]
         node, previous, row = 0, -1, 0
         while node >= 0:
-            match, node, previous, row = gpu.radius_next(tree, point, r, node, previous, row)
+            match, node, previous, row = gpu.radius_next(
+                tree, point, r, node, previous, row
+            )
             if match >= 0:
                 if position < matches.shape[0]:
                     matches[position] = match
@@ -50,11 +53,24 @@ def run_searches(tree, queries, k, bound, r, offsets, total):
     """Launch :func:`search_kernel` and return its results on the host."""
     n = len(queries)
     nearest = (cp.empty(n, cp.float32), cp.empty(n, cp.int32))
-    knn = (cp.empty((n, k), cp.float32), cp.empty((n, k), cp.int32), cp.empty(n, cp.int32))
+    knn = (
+        cp.empty((n, k), cp.float32),
+        cp.empty((n, k), cp.int32),
+        cp.empty(n, cp.int32),
+    )
     counts, ends = cp.empty(n, cp.int32), cp.empty(n, cp.int32)
     matches = cp.full(max(total, 1), -7, cp.int32)
     search_kernel(k)[(n + 63) // 64, 64](
-        tree, cp.asarray(queries), bound, r, offsets, nearest, knn, counts, matches, ends
+        tree,
+        cp.asarray(queries),
+        bound,
+        r,
+        offsets,
+        nearest,
+        knn,
+        counts,
+        matches,
+        ends,
     )
     return get(nearest), get(knn), counts.get(), matches.get()[:total], ends.get()
 
@@ -65,12 +81,19 @@ def get(arrays):
 
 
 @cuda.jit
-def build_and_search(sources, sizes, points, ids, lower, upper, axes, values, knn, counts):
+def build_and_search(
+    sources, sizes, points, ids, lower, upper, axes, values, knn, counts
+):
     """Block b builds a tree of its first sizes[b] sources and searches it."""
     block = cuda.blockIdx.x
     n = sizes[block]
     view = View3(
-        points[block, :n], ids[block, :n], lower[block], upper[block], axes[block], values[block]
+        points[block, :n],
+        ids[block, :n],
+        lower[block],
+        upper[block],
+        axes[block],
+        values[block],
     )
     tree = gpu.build_block(sources[block, :n], view)
     distances = cuda.local.array(4, float32)
@@ -84,7 +107,9 @@ def build_and_search(sources, sizes, points, ids, lower, upper, axes, values, kn
 
 
 @cuda.jit
-def build_large_and_search(sources, points, ids, lower, upper, axes, values, scratch, counts):
+def build_large_and_search(
+    sources, points, ids, lower, upper, axes, values, scratch, counts
+):
     """One block builds a tree of any size in global scratch memory and searches it."""
     view = View3(points, ids, lower, upper, axes, values)
     tree = gpu.build_block_into(sources, view, *scratch)
@@ -151,8 +176,9 @@ class Kernels(unittest.TestCase):
         else:
             np.testing.assert_array_equal(
                 counts,
-                gpu.device_query_length(tree, device_queries, r, walk="stack")
-                .copy_to_host(),
+                gpu.device_query_length(
+                    tree, device_queries, r, walk="stack"
+                ).copy_to_host(),
             )
         np.testing.assert_array_equal(ends, offsets.get()[1:])
         np.testing.assert_array_equal(matches, want_matches)
@@ -172,26 +198,59 @@ class Kernels(unittest.TestCase):
         for m in (1, 2, 3, 4, 5, 8):
             for n in (1, 7, 8, 9, 100, 3000):
                 data = tricky_points(rng, n, m)
-                queries = np.concatenate([rng.random((40, m)), data[:10]]).astype(np.float32)
+                queries = np.concatenate([rng.random((40, m)), data[:10]]).astype(
+                    np.float32
+                )
                 tree = gputree.KDTree(data)
                 radius = 0.3 if m < 5 else 0.6
                 cases = [(5, np.inf, radius), (5, 0.2, 0.0)]
                 if m == 3:
-                    cases += [(33, np.inf, -radius), (5, np.nan, radius), (5, 0.3, np.nan)]
+                    cases += [
+                        (1, np.inf, radius),
+                        (33, np.inf, -radius),
+                        (5, -np.inf, radius),
+                        (5, np.nan, radius),
+                        (5, 0.3, np.nan),
+                    ]
                 for k, bound, r in cases:
                     for name, view in (("tree", tree), ("view", gpu.device_view(tree))):
                         with self.subTest(m=m, n=n, k=k, bound=bound, r=r, passed=name):
-                            self.check_against_batched(tree, view, data, queries, k, bound, r)
+                            self.check_against_batched(
+                                tree, view, data, queries, k, bound, r
+                            )
         self.check_empty_view()
+        self.check_zero_k()
         self.check_in_kernel_builds(rng)
         self.check_misuse()
+
+    def check_zero_k(self):
+        """``nearest_k`` with an empty output array returns 0 cleanly."""
+
+        @cuda.jit(extensions=[gpu.tree_argument])
+        def zero_k_kernel(tree, queries, out):
+            q = cuda.grid(1)
+            if q < queries.shape[0]:
+                d = cuda.local.array(1, float32)[:0]
+                idx = cuda.local.array(1, int32)[:0]
+                out[q] = gpu.nearest_k(tree, queries[q], d, idx)
+
+        pts = np.random.default_rng(77).random((50, 3)).astype(np.float32)
+        tree = gputree.KDTree(pts)
+        out = cp.full(8, -1, cp.int32)
+        zero_k_kernel[1, 32](tree, cp.asarray(pts[:8]), out)
+        np.testing.assert_array_equal(out.get(), 0)
 
     def check_empty_view(self):
         """A view of no points finds nothing."""
         empty = gpu.DeviceView(*view_arrays((), 0))
         nearest, knn, counts, _, ends = run_searches(
-            empty, np.zeros((3, 3), np.float32), 5, np.inf, 1.0,
-            cp.zeros(4, cp.int32), 0,
+            empty,
+            np.zeros((3, 3), np.float32),
+            5,
+            np.inf,
+            1.0,
+            cp.zeros(4, cp.int32),
+            0,
         )
         np.testing.assert_array_equal(nearest[0], np.inf)
         np.testing.assert_array_equal(nearest[1], -1)
@@ -205,15 +264,23 @@ class Kernels(unittest.TestCase):
         for threads, size in ((32, 5), (128, 300), (256, 1024), (512, 1024)):
             with self.subTest(build="build_block", threads=threads, size=size):
                 sources = rng.random((4, size, 3)).astype(np.float32)
-                sizes = np.array([size, max(size - 37, 1), max(size // 2, 1), 1], np.int32)
-                knn = (cp.empty((4, size, 4), cp.float32), cp.full((4, size, 4), -9, cp.int32))
+                sizes = np.array([size, max(size - 37, 1), 1, 0], np.int32)
+                knn = (
+                    cp.empty((4, size, 4), cp.float32),
+                    cp.full((4, size, 4), -9, cp.int32),
+                )
                 counts = cp.empty((4, size), cp.int32)
                 build_and_search[4, threads](
-                    cp.asarray(sources), cp.asarray(sizes), *view_arrays((4,), size),
-                    knn, counts,
+                    cp.asarray(sources),
+                    cp.asarray(sizes),
+                    *view_arrays((4,), size),
+                    knn,
+                    counts,
                 )
                 distances, indices, counts = knn[0].get(), knn[1].get(), counts.get()
                 for block, n in enumerate(sizes):
+                    if n == 0:
+                        continue
                     points = sources[block, :n]
                     result = (
                         distances[block, :n],
@@ -243,20 +310,30 @@ class Kernels(unittest.TestCase):
     def check_misuse(self):
         """Device functions are for kernels, and views must carry the dimension."""
         point = np.zeros(3, np.float32)
-        tree = gputree.KDTree(np.random.default_rng(0).random((50, 3)).astype(np.float32))
+        tree = gputree.KDTree(
+            np.random.default_rng(0).random((50, 3)).astype(np.float32)
+        )
         for function, arguments in (
             (gpu.nearest, (tree, point)),
-            (gpu.nearest_k, (tree, point, np.empty(2, np.float32), np.empty(2, np.int32))),
+            (
+                gpu.nearest_k,
+                (tree, point, np.empty(2, np.float32), np.empty(2, np.int32)),
+            ),
             (gpu.radius_count, (tree, point, 0.1)),
             (gpu.radius_next, (tree, point, 0.1)),
         ):
-            with self.subTest(function=function.__name__):
-                with self.assertRaisesRegex(TypeError, "device function"):
-                    function(*arguments)
+            with (
+                self.subTest(function=function.__name__),
+                self.assertRaisesRegex(TypeError, "device function"),
+            ):
+                function(*arguments)
         with self.assertRaisesRegex(TypingError, "for_dimensions"):
             plain_view_kernel[1, 1](*view_arrays((), 50), cp.empty(1, cp.int32))
         with self.assertRaisesRegex(ValueError, "dimensions"):
             gpu.DeviceView.for_dimensions(2)(*view_arrays((), 10))
+        with self.assertRaisesRegex(ValueError, "at least 1"):
+            gpu.DeviceView.for_dimensions(0)
+        self.assertIs(pickle.loads(pickle.dumps(View3)), View3)
 
 
 if __name__ == "__main__":

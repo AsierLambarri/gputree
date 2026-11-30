@@ -81,7 +81,8 @@ def squared_distances(data, queries):
     ndarray of float32, shape (q, n)
     """
     return _squared_distances(
-        np.ascontiguousarray(data, np.float32), np.ascontiguousarray(queries, np.float32)
+        np.ascontiguousarray(data, np.float32),
+        np.ascontiguousarray(queries, np.float32),
     )
 
 

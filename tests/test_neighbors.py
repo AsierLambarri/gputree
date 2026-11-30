@@ -47,9 +47,7 @@ class NearestNeighbors(unittest.TestCase):
         bound = options.get("distance_upper_bound", np.inf)
         unsorted = not options.get("return_sorted", True)
         found = tree.query(queries, k, walk=walk, **options)
-        check_neighbors(
-            self, data, queries, found, k, bound, ordered=not unsorted
-        )
+        check_neighbors(self, data, queries, found, k, bound, ordered=not unsorted)
         for other in (
             tree.query_parallel(queries, k, walk=walk, **options),
             tree.query(device_queries, k, walk=walk, **options),
@@ -78,7 +76,7 @@ class NearestNeighbors(unittest.TestCase):
             device_queries = cuda.to_device(queries)
             for k in (*NEIGHBORS, n + 1):
                 for walk in WALKS:
-                    if walk == "warp" and k > 32:
+                    if walk == "warp" and k > 64:
                         continue
                     with self.subTest(n=n, m=m, k=k, walk=walk):
                         self.check_search(tree, data, queries, device_queries, k, walk)
@@ -92,8 +90,59 @@ class NearestNeighbors(unittest.TestCase):
                             return_sorted=False,
                         )
         self.check_bounds(rng)
+        self.check_edge_cases(rng)
         self.check_caller_buffers(rng)
         self.check_large_batches(rng)
+
+    def check_edge_cases(self, rng):
+        """Empty trees/queries, flattened shapes, -inf bound, high dims and ties."""
+        empty_tree = gputree.KDTree(np.empty((0, 3), np.float32))
+        queries = rng.random((10, 3)).astype(np.float32)
+        for walk in WALKS:
+            for k in (1, 16, 40):
+                d, idx, cnt = empty_tree.query(queries, k, walk=walk)
+                np.testing.assert_array_equal(d, np.inf)
+                np.testing.assert_array_equal(idx, -1)
+                np.testing.assert_array_equal(cnt, 0)
+        data = tricky_points(rng, 200, 3)
+        tree = gputree.KDTree(data)
+        empty_q = np.empty((0, 3), np.float32)
+        for walk in WALKS:
+            d, idx, cnt = tree.query(empty_q, 16, walk=walk)
+            self.assertEqual((d.shape, idx.shape, cnt.shape), ((0, 16), (0, 16), (0,)))
+        # Flattened 1-D and 3-D queries and -inf bound.
+        d1, i1, c1 = tree.query(queries[0], 4)
+        d_ref, i_ref, c_ref = tree.query(queries[:1], 4)
+        np.testing.assert_array_equal(i1, i_ref)
+        np.testing.assert_array_equal(d1, d_ref)
+        np.testing.assert_array_equal(c1, c_ref)
+        q3 = rng.random((2, 3, 3)).astype(np.float32)
+        np.testing.assert_array_equal(
+            tree.query(q3, 4)[1], tree.query(q3.reshape(-1, 3), 4)[1]
+        )
+        np.testing.assert_array_equal(
+            tree.query(queries, 4, distance_upper_bound=-np.inf)[1],
+            tree.query(queries, 4, distance_upper_bound=np.inf)[1],
+        )
+        # Stack and warp agree bit-for-bit on distances and counts on ties.
+        lattice = lattice_points(rng, 400, 3, steps=6)
+        ltree = gputree.KDTree(lattice)
+        lq = query_points(rng, lattice, 32)
+        for k in (1, 16, 33, 64):
+            s_res = ltree.query(lq, k, walk="stack")
+            w_res = ltree.query(lq, k, walk="warp")
+            np.testing.assert_array_equal(w_res[0], s_res[0])
+            np.testing.assert_array_equal(w_res[2], s_res[2])
+            check_neighbors(self, lattice, lq, w_res, k)
+            check_neighbors(self, lattice, lq, s_res, k)
+        # High dimension (m > 32) with stack and warp.
+        hi_data = rng.random((200, 35)).astype(np.float32)
+        hi_q = rng.random((16, 35)).astype(np.float32)
+        hi_tree = gputree.KDTree(hi_data)
+        hi_dq = cuda.to_device(hi_q)
+        for k in (1, 16, 40):
+            for walk in ("stack", "warp"):
+                self.check_search(hi_tree, hi_data, hi_q, hi_dq, k, walk)
 
     def check_bounds(self, rng):
         """A point at the bound does not count; the sign of the bound is not used."""

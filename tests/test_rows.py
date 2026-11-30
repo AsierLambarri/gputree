@@ -3,6 +3,7 @@
 import unittest
 
 import numpy as np
+from numba import njit
 
 import gputree
 from _support import require_gpu
@@ -42,9 +43,13 @@ class RowsSequence(unittest.TestCase):
             self.assertEqual([row.tolist() for row in part], want)
             self.assertEqual(part.counts.tolist(), [len(row) for row in want])
         self.assertEqual(repr(rows), "Rows(n=4, total=6, dtype=int32)")
+        self.assertEqual(repr(rows[1:3]), "Rows(n=2, total=1, dtype=int32)")
+        self.assertEqual(repr(rows[3:1]), "Rows(n=0, total=0, dtype=int32)")
 
         rows[3][:] = -1  # a row is a view: writing it changes only that row
-        self.assertEqual([row.tolist() for row in rows], [[4, 7], [], [1], [-1, -1, -1]])
+        self.assertEqual(
+            [row.tolist() for row in rows], [[4, 7], [], [1], [-1, -1, -1]]
+        )
 
         for index in (4, -5):
             with self.subTest(index=index), self.assertRaises(IndexError):
@@ -58,11 +63,20 @@ class RowsSequence(unittest.TestCase):
             (values, np.zeros((2, 2), np.int32)),
             (values, np.empty(0, np.int32)),
         ):
-            with self.subTest(construction=[np.shape(part) for part in bad]):
-                with self.assertRaises(ValueError):
-                    Rows(*bad)
+            with (
+                self.subTest(construction=[np.shape(part) for part in bad]),
+                self.assertRaises(ValueError),
+            ):
+                Rows(*bad)
         empty = Rows(np.empty(0, np.float32), np.zeros(1, np.int32))
         self.assertEqual((len(empty), list(empty), empty.counts.tolist()), (0, [], []))
+
+        @njit(cache=True)
+        def sum_row(data, idx):
+            return data[idx].sum(), len(data), data.counts[idx]
+
+        self.assertEqual(sum_row(rows, 0), (11, 4, 2))
+        self.assertEqual(sum_row(rows, -1), (-3, 4, 3))
 
         rng = np.random.default_rng(91)
         points = rng.random((3000, 3)).astype(np.float32)

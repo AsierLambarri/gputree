@@ -1,4 +1,4 @@
-"""Radius searches: every row order, distances, counts, radii, buffers and batch size."""
+"""Radius searches: every row order, distances, counts, radii, buffers and batches."""
 
 import unittest
 
@@ -104,13 +104,14 @@ class RadiusSearches(unittest.TestCase):
             tree.query_length(queries, radii, walk=walk), want_counts
         )
         np.testing.assert_array_equal(
-            gpu.device_query_length(tree, device_queries, radii, walk=walk)
-            .copy_to_host(),
+            gpu.device_query_length(
+                tree, device_queries, radii, walk=walk
+            ).copy_to_host(),
             want_counts,
         )
 
     def test_radius_searches(self):
-        """``query_radius``, ``query_length`` and their device calls against brute force.
+        """``query_radius``, ``query_length`` and device calls against brute force.
 
         Covers every ``return_sorted`` value with and without distances, every
         walk, scalar and per-query radii (zero, negative, everything), lattice
@@ -136,8 +137,60 @@ class RadiusSearches(unittest.TestCase):
             with self.subTest(data="lattice", radius=radius):
                 self.check_search(tree, lattice, queries, radius, "auto")
         self.check_row_lengths(rng)
+        self.check_edge_cases(rng)
         self.check_caller_buffers(rng)
         self.check_large_batches(rng)
+
+    def check_edge_cases(self, rng):
+        """Empty inputs, high dims, device radii variants, NaN scalar, flattened X."""
+        empty_tree = gputree.KDTree(np.empty((0, 3), np.float32))
+        queries = rng.random((12, 3)).astype(np.float32)
+        for walk in WALKS:
+            rows, counts = empty_tree.query_radius(queries, 0.5, walk=walk)
+            self.assertEqual((len(rows), len(rows.values)), (len(queries), 0))
+            np.testing.assert_array_equal(counts, 0)
+        data = tricky_points(rng, 250, 3)
+        tree = gputree.KDTree(data)
+        rows, counts = tree.query_radius(np.empty((0, 3), np.float32), 0.5)
+        self.assertEqual((len(rows), len(rows.values), len(counts)), (0, 0, 0))
+        # Scalar NaN radius matches nothing.
+        for walk in WALKS:
+            rows, counts = tree.query_radius(queries, np.nan, walk=walk)
+            np.testing.assert_array_equal(counts, 0)
+            self.assertEqual(len(rows.values), 0)
+        # Flattened 1-D and 3-D queries.
+        r1, c1 = tree.query_radius(queries[0], 0.25, return_sorted=True)
+        r_ref, c_ref = tree.query_radius(queries[:1], 0.25, return_sorted=True)
+        np.testing.assert_array_equal(r1.values, r_ref.values)
+        np.testing.assert_array_equal(c1, c_ref)
+        q3 = rng.random((2, 3, 3)).astype(np.float32)
+        r3, c3 = tree.query_radius(q3, 0.25, return_sorted=True)
+        r3_ref, c3_ref = tree.query_radius(q3.reshape(-1, 3), 0.25, return_sorted=True)
+        np.testing.assert_array_equal(r3.values, r3_ref.values)
+        np.testing.assert_array_equal(c3, c3_ref)
+        # Device radii: float32, float64, strided, and 1-element broadcast.
+        dq = cuda.to_device(queries)
+        per_q = rng.uniform(0.05, 0.3, len(queries)).astype(np.float32)
+        want_per = tree.query_length(queries, per_q)
+        want_scalar = tree.query_length(queries, 0.2)
+        strided_base = np.empty(2 * len(queries), np.float32)
+        strided_base[::2] = per_q
+        strided_base[1::2] = 99.0
+        for label, d_r, want in (
+            ("f32", cuda.to_device(per_q), want_per),
+            ("f64", cuda.to_device(per_q.astype(np.float64)), want_per),
+            ("strided", cuda.to_device(strided_base)[::2], want_per),
+            ("broadcast-1", cuda.to_device(np.array([0.2], np.float32)), want_scalar),
+        ):
+            with self.subTest(device_r=label):
+                got = gpu.device_query_length(tree, dq, d_r).copy_to_host()
+                np.testing.assert_array_equal(got, want)
+        # High dimensions (m > 32).
+        hi_data = rng.random((200, 35)).astype(np.float32)
+        hi_q = rng.random((16, 35)).astype(np.float32)
+        hi_tree = gputree.KDTree(hi_data)
+        for walk in ("stack", "warp"):
+            self.check_search(hi_tree, hi_data, hi_q, 2.2, walk)
 
     def check_row_lengths(self, rng):
         """Rows from empty to 9,000 matches come out complete and sorted."""

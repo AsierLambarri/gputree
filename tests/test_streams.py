@@ -66,6 +66,7 @@ class StreamsAndMemory(unittest.TestCase):
         self.check_searches_right_after_a_build()
         self.check_lifetimes()
         self.check_threads()
+        self.check_fresh_thread_build()
 
     def check_stream_kinds(self):
         """Every kind of stream object is accepted and orders the work."""
@@ -74,13 +75,16 @@ class StreamsAndMemory(unittest.TestCase):
         device = Device()
         device.set_current()
         # The streams behind the raw handles must stay alive while they are used.
-        raw, protocol = cp.cuda.Stream(non_blocking=True), cp.cuda.Stream(non_blocking=True)
+        raw, protocol = cp.cuda.Stream(non_blocking=True), cp.cuda.Stream(
+            non_blocking=True
+        )
         streams = {
             "Numba": cuda.stream(),
             "CuPy": cp.cuda.Stream(non_blocking=True),
             "cuda.core": device.create_stream(),
             "raw handle": raw.ptr,
             "__cuda_stream__": StreamProtocol(protocol.ptr),
+            "per-thread default": 2,
         }
         for name, stream in streams.items():
             with self.subTest(stream=name):
@@ -88,7 +92,9 @@ class StreamsAndMemory(unittest.TestCase):
                 csr = gpu.device_query_radius(
                     self.tree, queries, 0.02, return_sorted=True, stream=stream
                 )
-                counts = gpu.device_query_length(self.tree, queries, 0.02, stream=stream)
+                counts = gpu.device_query_length(
+                    self.tree, queries, 0.02, stream=stream
+                )
                 cuda.synchronize()
                 cp.cuda.Device().synchronize()
                 for got, want in zip(host(knn), expected[0], strict=True):
@@ -96,6 +102,25 @@ class StreamsAndMemory(unittest.TestCase):
                 for got, want in zip(host(csr), expected[1], strict=True):
                     np.testing.assert_array_equal(got, want)
                 np.testing.assert_array_equal(cp.asarray(counts).get(), expected[2])
+        # Non-contiguous & float64 queries and 1-element device r on a stream.
+        nb = cp.cuda.Stream(non_blocking=True)
+        with nb:
+            wide = cp.asarray(self.queries[:40_000].astype(np.float64))[::2]
+            one_r = cp.array([0.02], dtype=cp.float32)
+        knn_nb = gpu.device_query(self.tree, wide, 8, stream=nb)
+        cnt_nb = gpu.device_query_length(self.tree, wide, one_r, stream=nb)
+        nb.synchronize()
+        want_nb = self.reference(self.tree, wide.astype(cp.float32), 0.02)
+        np.testing.assert_array_equal(host(knn_nb)[1], want_nb[0][1])
+        np.testing.assert_array_equal(cp.asarray(cnt_nb).get(), want_nb[2])
+        # Many rapid async calls exercise amortized O(1) stream retention cleanup.
+        fast = cp.cuda.Stream(non_blocking=True)
+        small = queries[:32]
+        last = None
+        for _ in range(500):
+            last = gpu.device_query(self.tree, small, 4, stream=fast)
+        fast.synchronize()
+        np.testing.assert_array_equal(host(last)[1], expected[0][1][:32, :4])
 
     def check_queued_work(self):
         """Work queued behind a long search on a non-blocking stream stays correct."""
@@ -131,7 +156,9 @@ class StreamsAndMemory(unittest.TestCase):
                             )
                         )
                     results.append(
-                        gpu.device_query(self.tree, self.device_queries, 4, stream=stream)
+                        gpu.device_query(
+                            self.tree, self.device_queries, 4, stream=stream
+                        )
                     )
                 stream.synchronize()
                 for position, (_, csr, counts) in enumerate(expected):
@@ -162,7 +189,9 @@ class StreamsAndMemory(unittest.TestCase):
                         cp.cuda.Device().synchronize()
                         expected = (
                             *host(gpu.device_query(tree, queries, 4)),
-                            cp.asarray(gpu.device_query_length(tree, queries, 0.01)).get(),
+                            cp.asarray(
+                                gpu.device_query_length(tree, queries, 0.01)
+                            ).get(),
                         )
                     for got, want in zip(result, expected, strict=True):
                         np.testing.assert_array_equal(got, want)
@@ -185,7 +214,7 @@ class StreamsAndMemory(unittest.TestCase):
             np.testing.assert_array_equal(got, want)
 
         host_queries = queries.get()
-        rows, counts = self.tree.query_radius(host_queries, 0.02, return_sorted=True)
+        rows, _ = self.tree.query_radius(host_queries, 0.02, return_sorted=True)
         values, offsets = rows.values.copy(), rows.offsets.copy()
         kept = rows[5:9]
         del rows
@@ -193,10 +222,14 @@ class StreamsAndMemory(unittest.TestCase):
             later, _ = self.tree.query_radius(host_queries, r, return_sorted=True)
             del later
             gc.collect()
-        distances, indices, _ = self.tree.query_radius(host_queries, 0.025, return_distance=True)
+        distances, indices, _ = self.tree.query_radius(
+            host_queries, 0.025, return_distance=True
+        )
         np.testing.assert_array_equal(kept.values, values)
         for position, row in enumerate(kept, start=5):
-            np.testing.assert_array_equal(row, values[offsets[position] : offsets[position + 1]])
+            np.testing.assert_array_equal(
+                row, values[offsets[position] : offsets[position + 1]]
+            )
         self.assertEqual(len(distances.values), len(indices.values))
 
     def check_threads(self):
@@ -214,12 +247,16 @@ class StreamsAndMemory(unittest.TestCase):
                 for _ in range(3):
                     results[position] = (
                         self.tree.query(queries[position], 8),
-                        self.tree.query_radius(queries[position], 0.02, return_sorted=True),
+                        self.tree.query_radius(
+                            queries[position], 0.02, return_sorted=True
+                        ),
                     )
             except Exception as error:  # reported by the main thread
                 errors.append(error)
 
-        threads = [threading.Thread(target=work, args=(i,)) for i in range(len(queries))]
+        threads = [
+            threading.Thread(target=work, args=(i,)) for i in range(len(queries))
+        ]
         for thread in threads:
             thread.start()
         for thread in threads:
@@ -232,6 +269,35 @@ class StreamsAndMemory(unittest.TestCase):
                 np.testing.assert_array_equal(got, want)
             np.testing.assert_array_equal(rows.values, want_rows.values)
             np.testing.assert_array_equal(counts, want_counts)
+
+    def check_fresh_thread_build(self):
+        """A worker thread can build, query and download a tree on its own."""
+        result = []
+        errors = []
+
+        def run():
+            try:
+                pts = self.points[:4000]
+                tree = gputree.KDTree(pts)
+                knn = tree.query(pts[:32], 4)
+                rows, counts = tree.query_radius(pts[:32], 0.05, return_sorted=True)
+                result.append((knn, rows.values, counts))
+            except Exception as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        thread.join()
+        self.assertEqual(errors, [])
+        knn, values, counts = result[0]
+        ref = gputree.KDTree(self.points[:4000])
+        want_knn = ref.query(self.points[:32], 4)
+        want_rows, want_counts = ref.query_radius(
+            self.points[:32], 0.05, return_sorted=True
+        )
+        np.testing.assert_array_equal(knn[1], want_knn[1])
+        np.testing.assert_array_equal(values, want_rows.values)
+        np.testing.assert_array_equal(counts, want_counts)
 
 
 if __name__ == "__main__":

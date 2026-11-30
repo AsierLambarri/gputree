@@ -71,7 +71,11 @@ class NumbaKDTreeCompatibility(unittest.TestCase):
             for k in (1, 6, 40):
                 with self.subTest(n=n, m=m, k=k):
                     same_neighbors(
-                        data, queries, ours.query(queries, k), theirs.query(queries, k), k
+                        data,
+                        queries,
+                        ours.query(queries, k),
+                        theirs.query(queries, k),
+                        k,
                     )
                     same_neighbors(
                         data,
@@ -82,8 +86,12 @@ class NumbaKDTreeCompatibility(unittest.TestCase):
                     )
             radius = 0.25
             with self.subTest(n=n, m=m, search="radius"):
-                rows, counts = ours.query_radius_parallel(queries, radius, return_sorted=True)
-                upstream = theirs.query_radius_parallel(queries, radius, return_sorted=True)
+                rows, counts = ours.query_radius_parallel(
+                    queries, radius, return_sorted=True
+                )
+                upstream = theirs.query_radius_parallel(
+                    queries, radius, return_sorted=True
+                )
                 same_radius_rows(self, data, queries, radius, rows, upstream)
                 np.testing.assert_array_equal(counts, rows.counts)
                 # numba-kdtree's return_length is gputree's query_length; both
@@ -91,9 +99,12 @@ class NumbaKDTreeCompatibility(unittest.TestCase):
                 lengths = theirs.query_radius(queries, radius, return_length=True)
                 upstream_lengths = np.array([row[0] for row in lengths])
                 self.assertLessEqual(
-                    np.abs(ours.query_length(queries, radius) - upstream_lengths).max(), 1
+                    np.abs(ours.query_length(queries, radius) - upstream_lengths).max(),
+                    1,
                 )
-                np.testing.assert_array_equal(ours.query_length(queries, radius), counts)
+                np.testing.assert_array_equal(
+                    ours.query_length(queries, radius), counts
+                )
         self.check_signatures()
         self.check_attributes_and_aliases(rng)
         self.check_pickling(rng)
@@ -102,7 +113,12 @@ class NumbaKDTreeCompatibility(unittest.TestCase):
         """Arguments that both libraries have keep numba-kdtree's names and defaults."""
         # numba_kdtree.KDTree is a factory; its trees are KDTreeType instances.
         upstream_class = type(UpstreamKDTree(np.zeros((2, 3), np.float32)))
-        for name in ("query", "query_parallel", "query_radius", "query_radius_parallel"):
+        for name in (
+            "query",
+            "query_parallel",
+            "query_radius",
+            "query_radius_parallel",
+        ):
             ours = inspect.signature(getattr(gputree.KDTree, name)).parameters
             theirs = inspect.signature(getattr(upstream_class, name)).parameters
             shared = [parameter for parameter in theirs if parameter in ours]
@@ -166,8 +182,9 @@ class NumbaKDTreeCompatibility(unittest.TestCase):
             path = Path(directory) / "tree.pkl"
             path.write_bytes(pickle.dumps(tree))
             script = (
-                "import pickle; import numpy as np; "
-                f"tree = pickle.load(open({str(path)!r}, 'rb')); "
+                "import pickle; "
+                f"f = open({str(path)!r}, 'rb'); "
+                "tree = pickle.load(f); f.close(); "
                 "print(tree.query(tree.data[:3], 1)[1].ravel().tolist())"
             )
             output = subprocess.run(

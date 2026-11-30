@@ -19,7 +19,9 @@ def build_and_return(points):
 @njit
 def search(tree, queries, k, radius):
     nearest = tree.query(queries, k)
-    unsorted = tree.query_parallel(queries, k, distance_upper_bound=0.2, return_sorted=False)
+    unsorted = tree.query_parallel(
+        queries, k, distance_upper_bound=0.2, return_sorted=False
+    )
     by_index = tree.query_radius(queries, radius, return_sorted=True)
     by_distance = tree.query_radius_parallel(
         queries, radius, return_sorted="distance", return_distance=True
@@ -120,7 +122,9 @@ class NjitCallers(unittest.TestCase):
                 np.testing.assert_array_equal(lengths, counts)
             for walk in ("auto", "stack", "warp"):
                 with self.subTest(n=n, m=m, walk=walk):
-                    nearest, rows, counts, lengths = search_with_walk(tree, queries, walk)
+                    nearest, rows, counts, lengths = search_with_walk(
+                        tree, queries, walk
+                    )
                     want = tree.query(queries, 4, walk=walk)
                     for got_array, want_array in zip(nearest, want, strict=True):
                         np.testing.assert_array_equal(got_array, want_array)
@@ -150,7 +154,9 @@ class NjitCallers(unittest.TestCase):
         np.testing.assert_array_equal(first, rows[0])
         np.testing.assert_array_equal(second, rows[1])
 
-        np.testing.assert_array_equal(row_sizes(tree, queries), tree.query_length(queries, 0.2))
+        np.testing.assert_array_equal(
+            row_sizes(tree, queries), tree.query_length(queries, 0.2)
+        )
 
         with self.assertRaisesRegex(TypingError, "constant"):
             flag_from_argument(tree, queries, True)

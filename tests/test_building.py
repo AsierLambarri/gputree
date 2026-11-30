@@ -40,7 +40,10 @@ def degenerate_cases(rng):
         "lattice with equal distances": (lattice.astype(np.float32), True),
         "signed zeros": (zeros.astype(np.float32), True),
         "far clusters": (clusters.astype(np.float32), True),
-        "denormal magnitudes": ((rng.random((400, 3)) * 1e-40).astype(np.float32), True),
+        "denormal magnitudes": (
+            (rng.random((400, 3)) * 1e-40).astype(np.float32),
+            True,
+        ),
         "tiny magnitudes": ((rng.random((400, 3)) * 1e-30).astype(np.float32), True),
         "large magnitudes": ((rng.random((400, 3)) * 1e15).astype(np.float32), True),
         "far from the origin": ((1e4 + rng.random((500, 3))).astype(np.float32), True),
@@ -81,14 +84,16 @@ class Building(unittest.TestCase):
             np.testing.assert_array_equal(
                 view.points.copy_to_host(), expected[tree.idx]
             )
-            np.testing.assert_array_equal(view.lower.copy_to_host()[:, 1], expected.min(0))
-            np.testing.assert_array_equal(view.upper.copy_to_host()[:, 1], expected.max(0))
+            np.testing.assert_array_equal(
+                view.lower.copy_to_host()[:, 1], expected.min(0)
+            )
+            np.testing.assert_array_equal(
+                view.upper.copy_to_host()[:, 1], expected.max(0)
+            )
         if search:
             rng = np.random.default_rng(seed)
             queries = query_points(rng, expected, 8)
-            check_neighbors(
-                self, expected, queries, tree.query(queries, 3), 3
-            )
+            check_neighbors(self, expected, queries, tree.query(queries, 3), 3)
         return tree
 
     def test_building(self):
@@ -107,9 +112,24 @@ class Building(unittest.TestCase):
         for name, (data, search) in degenerate_cases(rng).items():
             with self.subTest(degenerate=name):
                 self.check_tree(data, data, search)
+        self.check_high_dimensions_and_parity(rng)
         self.check_input_types(rng)
         self.check_independence_from_the_input(rng)
         self.check_invalid_data()
+
+    def check_high_dimensions_and_parity(self, rng):
+        """High dimensions (> 32 and > 64) and bit-exact parity with CPU build."""
+        from gputree._box_tree import build_tree_host
+
+        for n, m in ((0, 3), (1, 3), (7, 3), (63, 3), (64, 3), (500, 33), (5000, 65)):
+            with self.subTest(parity_n=n, m=m):
+                data = tricky_points(rng, n, m)
+                tree = self.check_tree(data, data, seed=n + m)
+                view = gpu.device_view(tree)
+                got = tuple(array.copy_to_host() for array in view)
+                want = build_tree_host(data)
+                for g, w in zip(got, want, strict=True):
+                    np.testing.assert_array_equal(g, w)
 
     def check_input_types(self, rng):
         """Float64, integer, list, strided, read-only and device inputs."""
@@ -144,14 +164,15 @@ class Building(unittest.TestCase):
             "cupy columns with a stride": cp.asarray(wide)[:, 1:7:2],
             "cupy Fortran order": cp.asfortranarray(cp.asarray(reals)),
             "Numba device array": cuda.to_device(reals.astype(np.float32)),
-            "Numba device array with a stride": cuda.to_device(
-                wide.astype(np.float32)
-            )[::2],
+            "Numba device array with a stride": cuda.to_device(wide.astype(np.float32))[
+                ::2
+            ],
         }
         for name, source in device.items():
             with self.subTest(device=name):
                 expected = (
-                    source.get() if isinstance(source, cp.ndarray)
+                    source.get()
+                    if isinstance(source, cp.ndarray)
                     else source.copy_to_host()
                 ).astype(np.float32)
                 self.check_tree(source, expected)
