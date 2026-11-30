@@ -1,6 +1,62 @@
 # Benchmark results
 
-## 0.6
+## 0.7.0
+
+NVIDIA GeForce RTX 4060 (driver 580.178.04, CUDA 12.9, 8 GiB), 24-thread CPU,
+Numba 0.65.1, `numba-cuda` 0.30.4, `cuda-core` 1.3.1, uniform float32 points,
+warmed medians in ms.
+
+### Against CPU libraries and cudaKDTree (1,048,576 queries, k = 16, ~32 radius matches)
+
+Reproduced with `NUMBA_NUM_THREADS=24 OMP_NUM_THREADS=24 python benchmarks/compare.py`:
+
+| Points | Library | Build | k-NN, k = 16 | Radius | Total |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 100,000 × 3D | **gputree (NumPy)** | **1.03** | **19.8** | **28.3** | **49.1** |
+|  | **gputree (device)** | **0.84** | **15.3** | **25.2** | **41.3** |
+|  | scipy cKDTree (24T) | 17.2 | 163 | 1,177 | 1,357 (28×) |
+|  | numba-kdtree (24T) | 9.66 | 203 | 387 | 600 (12×) |
+|  | pykdtree (24T) | 7.03 | 137 | — | — |
+| 1,048,576 × 3D | **gputree (NumPy)** | **8.06** | **21.5** | **31.7** | **61.3** |
+|  | **gputree (device)** | **6.25** | **17.0** | **30.0** | **53.2** |
+|  | scipy cKDTree (24T) | 251 | 287 | 1,386 | 1,924 (31×) |
+|  | numba-kdtree (24T) | 129 | 268 | 592 | 989 (16×) |
+|  | pykdtree (24T) | 91.6 | 236 | — | — |
+| 10,000,000 × 3D | **gputree (NumPy)** | **79.3** | **24.2** | **42.9** | **146** |
+|  | **gputree (device)** | **69.2** | **22.1** | **40.9** | **132** |
+|  | scipy cKDTree (24T) | 4,123 | 488 | 1,611 | 6,221 (43×) |
+|  | numba-kdtree (24T) | 1,593 | 468 | 869 | 2,931 (20×) |
+|  | pykdtree (24T) | 1,269 | 449 | — | — |
+| 1,048,576 × 6D | **gputree (NumPy)** | **11.7** | **114** | **239** | **365** |
+|  | **gputree (device)** | **8.64** | **110** | **240** | **359** |
+|  | scipy cKDTree (24T) | 304 | 2,854 | 4,799 | 7,957 (22×) |
+|  | numba-kdtree (24T) | 135 | 2,267 | 4,123 | 6,526 (18×) |
+|  | pykdtree (24T) | 99.1 | 1,926 | — | — |
+
+### 0.6.0 baseline vs 0.7.0 (`benchmarks/suite.py` & `benchmarks/heavy.py`)
+
+| Case | 0.6.0 (ms) | 0.7.0 (ms) | Speedup |
+| --- | ---: | ---: | ---: |
+| `build_dev_1048576_3_float32` | 8.72 | 6.98 | 1.25× |
+| `build_dev_1048576_6_float32` | 11.73 | 9.50 | 1.23× |
+| `build_dev_4194304_3_float32` | 36.04 | 27.88 | 1.29× |
+| `build_clustered_1M_3` | 10.01 | 7.56 | 1.32× |
+| `knn_1048576_6_2048_k1` | 0.603 | 0.168 | 3.59× |
+| `knn_1048576_6_2048_k16` | 0.492 | 0.332 | 1.48× |
+| `knn_1048576_6_2048_k64` | 6.622 | 0.588 | 11.26× |
+| `knn_1048576_6_16384_k16` | 3.047 | 1.788 | 1.70× |
+| `knn_1048576_6_16384_k64` | 14.71 | 3.598 | 4.09× |
+| `radius_1048576_6_16384` | 13.20 | 7.992 | 1.65× |
+| `knn_65536_3_16384_k64` | 1.832 | 0.535 | 3.43× |
+| `self_radius_1048576_3` | 10.55 | 9.488 | 1.11× |
+| `self_knn16_1048576_3` | 20.24 | 16.71 | 1.21× |
+| `self_radius_1048576_6` | 176.5 | 83.01 | 2.13× |
+| `self_knn16_1048576_6` | 191.4 | 110.4 | 1.73× |
+| `self_knn16_262144_2` | 3.439 | 2.387 | 1.44× |
+| `thread_knn_k100_1M_6` | 20.57 | 17.24 | 1.19× |
+| `host_sorted_lists_8192` | 2.125 | 1.375 | 1.55× |
+
+## 0.6.0
 
 NVIDIA GeForce RTX 4060 (driver 580.178.04), Numba 0.65.1, numba-cuda 0.30.4,
 float32 points and queries drawn uniformly from the unit cube, warmed medians
@@ -380,6 +436,8 @@ JIT (about 2 s), which is not cached across processes.
 - Iteration 3: leaf size, fanout and query order sweeps; nothing kept.
 - Iteration 4: spatial query order for leaf radius searches on trees of at least 2^18 points with large batches.
 
+## 0.2 (historical)
+
 All measurements below come from one RTX 4060 (driver 580.178.04, CUDA 12.9, 8 GiB) with a 24-thread
 CPU, numba 0.65.1, numba-cuda 0.30.4, CuPy 13.6.0 and numba-kdtree 0.6.0.
 Times are warmed wall-clock medians. Every GPU result was checked against SciPy before it was timed.
@@ -390,7 +448,7 @@ Times are warmed wall-clock medians. Every GPU result was checked against SciPy 
 `device_query_radius`, and `query_radius(..., return_length=True)` on device queries). Rerun with
 `benchmarks/bench.py --cpu`.
 
-## Summary
+### Summary
 
 | Area | Result |
 | --- | --- |
@@ -403,7 +461,7 @@ Times are warmed wall-clock medians. Every GPU result was checked against SciPy 
 | Cold start | 1.2 s per process with a warm kernel cache, against 3.2–3.6 s every time before. The first run takes 4.8 s. |
 | Sorted host radius lists (65,536 × 6D, 2,048 queries, dense) | Unsorted 21.6 ms (was 42.3 ms). Sorted 39.0 ms (was 559 ms). Rows are sorted on the GPU with one radix sort, downloaded through pinned memory and split in parallel. |
 
-## Remaining regressions
+### Remaining regressions
 
 The query regressions are all under 0.2 ms in absolute terms:
 
@@ -423,7 +481,7 @@ dimension and block size, and adds a synchronizing pass that checks finiteness a
 box. Fusing that pass and inlining the compare-exchange recovered most of the 6D gap, from 35.0 to 27.8 ms
 at 1,048,576 points against 28.4 ms before.
 
-## Design measurements
+### Design measurements
 
 Each of these was measured in isolation with CUDA events on the leaf kernels
 (65,536 × 6D, 2,048 queries, k = 1 / 16 / 64, times in ms):
@@ -435,7 +493,7 @@ Each of these was measured in isolation with CUDA events on the leaf kernels
 | Compile-time dimension in box and point screens | k = 16 went from 1.10 to 0.90 | Kept |
 | FMA instead of separate IEEE multiply and add in exact distances | No measurable change on the GPU, and it makes the CPU match bit for bit | Kept |
 
-## Host fallback crossover
+### Host fallback crossover
 
 Python-API time in ms for the CPU route against the GPU route (host input and output):
 
@@ -448,7 +506,7 @@ Python-API time in ms for the CPU route against the GPU route (host input and ou
 
 The route rule `queries * log2(points) * dims <= 2**17` follows this crossover.
 
-## Construction
+### Construction
 
 Build time from device input and resident k = 16 query time for 2,048 queries (ms):
 
@@ -496,7 +554,7 @@ From host input, trees of up to 8,192 points are built on the CPU. Times in ms:
 | 8,192 | 1.536 | 1.802 |
 | 16,384 | 3.186 | 2.068 |
 
-## Device functions in user kernels
+### Device functions in user kernels
 
 8,192 queries against 65,536 points, one thread per query:
 
@@ -507,7 +565,7 @@ From host input, trees of up to 8,192 points are built on the CPU. Times in ms:
 | 6D `nearest` | 7.733 | 2.004 |
 | 6D `radius_count`, r = 0.18 | 53.925 | 4.778 |
 
-## All k-NN cases
+### All k-NN cases
 
 Uniform float32 data. `self-knn` queries indexed points with k = 1.
 
@@ -598,7 +656,7 @@ Uniform float32 data. `self-knn` queries indexed points with k = 1.
 
 </details>
 
-## All radius cases
+### All radius cases
 
 The radius is the median distance to the 8th (sparse) or 128th (medium) neighbor, or to the
 neighbor at one tenth of the points (dense), over 32 pilot queries.

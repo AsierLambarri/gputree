@@ -5,20 +5,21 @@ and `@numba.cuda.jit` kernels.**
 
 [![PyPI](https://img.shields.io/pypi/v/gpu-kdtree)](https://pypi.org/project/gpu-kdtree/)
 [![Python](https://img.shields.io/pypi/pyversions/gpu-kdtree)](https://pypi.org/project/gpu-kdtree/)
-[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)](https://github.com/AsierLambarri/gputree/blob/main/LICENSE)
 
 - **A drop-in replacement for [numba-kdtree](https://github.com/mortacious/numba-kdtree)**,
-  with a [scikit-learn](https://scikit-learn.org) interface too: k nearest
-  neighbors, radius searches and radius counts, built and searched on the GPU.
-- **Everywhere you write Python**: NumPy arrays, CuPy/PyTorch/Numba device
-  arrays, inside `@njit` functions, and as device functions in your own CUDA
-  kernels.
-- **Fast**: on an RTX 4060, with a million points and a million queries
-  (NumPy in and out), building takes 10 ms, a 16-nearest-neighbor search
-  25 ms and a radius search with about 32 matches per query 32 ms. That is
-  31 times faster than scipy and 16 times faster than numba-kdtree for all
-  three together, and 10 times faster than pykdtree for building and k-NN
-  ([details](#performance)).
+  plus a zero-dependency [scikit-learn](https://scikit-learn.org)-compatible
+  interface (`gputree.sklearn.KDTree`): exact k nearest neighbors, radius
+  searches and radius counts, built and searched on the GPU.
+- **Everywhere you write Python**: NumPy arrays, Numba/CuPy/PyTorch CUDA
+  arrays, inside `@njit` functions, and as device functions inside your own
+  `@cuda.jit` kernels.
+- **Fast**: on an RTX 4060, with a million 3D points and a million queries
+  (NumPy in and out), building takes **8 ms**, 16-nearest-neighbor search
+  **22 ms** and radius search (~32 matches per query) **32 ms** — **31× faster
+  than scipy** and **16× faster than numba-kdtree** end to end, **11× faster
+  than pykdtree** for build + k-NN, and up to **43× faster than scipy** at 10M
+  points ([details](#performance)).
 
 ## Contents
 
@@ -37,19 +38,20 @@ and `@numba.cuda.jit` kernels.**
 python -m pip install gpu-kdtree
 ```
 
-The package is published as `gpu-kdtree` (the name `gputree` belongs to an
-unrelated project on PyPI) and imported as `gputree`.
+The package is published on PyPI as `gpu-kdtree` (the name `gputree` belongs to
+an unrelated project) and imported as `gputree`.
 
-| Requirement | |
+| Requirement | Details |
 | --- | --- |
-| GPU | An NVIDIA GPU with a CUDA 12 driver |
+| OS | Linux (POSIX) |
+| GPU | NVIDIA GPU with a CUDA 12 driver |
 | Python | 3.12 or later |
-| Dependencies | NumPy (below 2.5, which `numba-cuda` 0.30 does not support yet), Numba, `numba-cuda`, `cuda-core` |
-| Optional | CuPy is not needed; the tests, the benchmarks and the example notebook use it: `pip install "gpu-kdtree[test]"` or `"gpu-kdtree[examples]"` |
+| Dependencies | NumPy (`>=1.26,<2.5`), Numba (`>=0.65`), `numba-cuda[cu12]` (`>=0.30`), `cuda-core` (`>=1.3`) |
+| Optional extras | CuPy is **not** required by `gputree`; optional test, benchmark and notebook extras can be installed with `pip install "gpu-kdtree[test]"`, `"[benchmarks]"` or `"[examples]"` |
 
-The first call in a fresh environment compiles CUDA kernels, which takes a
-few seconds. Numba caches every kernel on disk (in `NUMBA_CACHE_DIR` or next
-to the package), so later processes start quickly.
+The first call in a fresh environment compiles CUDA kernels, which takes a few
+seconds. Numba caches every kernel on disk (in `NUMBA_CACHE_DIR` or alongside
+the package), so later processes start quickly.
 
 ## Quick start
 
@@ -67,108 +69,112 @@ neighbors[0]                                            # a NumPy view
 counts = tree.query_length(queries, r=0.02)             # counts only
 ```
 
-Every distance gputree returns is a **squared** Euclidean distance, unlike
-numba-kdtree, scipy and scikit-learn; the radius `r` and
-`distance_upper_bound` you pass stay plain distances.
+> **Important:** Every distance `gputree` returns is a **squared** Euclidean
+> distance, unlike `numba-kdtree`, `scipy` and `scikit-learn` (take `np.sqrt`
+> if you need plain distances). The inputs `r` and `distance_upper_bound`
+> remain plain distances.
 
 ## Performance
 
-Warm medians on an RTX 4060 with a 24-thread CPU; uniform float32 points,
-1,048,576 random queries, k = 16 and a radius that holds about 32 points per
-query. Build times include the copy of the points to the GPU; query times
-include the copies of the queries and results. Every CPU library uses all 24
-threads (scipy `workers=-1`, numba-kdtree's parallel methods,
-pykdtree with OpenMP); pykdtree has no radius search. The ratio after a
-total is how many times longer it takes than gputree.
-`benchmarks/compare.py` reproduces this table.
+![gputree benchmark comparison on RTX 4060 against 24-thread CPU libraries and C++ cudaKDTree](https://raw.githubusercontent.com/AsierLambarri/gputree/main/docs/assets/benchmark.png)
+
+Warm medians on an NVIDIA GeForce RTX 4060 with a 24-thread CPU; uniform
+float32 points, 1,048,576 random queries, `k = 16` and a radius holding about
+32 matches per query. Build times include copying points to the GPU; query
+times include copying queries and results. Every CPU library uses all 24
+threads (`scipy` with `workers=-1`, `numba-kdtree`'s parallel methods,
+`pykdtree` with OpenMP); `pykdtree` has no radius search. The ratio after a
+total is how many times longer it takes than `gputree`. Reproduce with
+[`benchmarks/compare.py`](https://github.com/AsierLambarri/gputree/blob/main/benchmarks/compare.py).
 
 ### Against CPU libraries (NumPy in, NumPy out)
 
 | Points | Library | Build | k-NN, k = 16 | Radius | Total |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 100,000 × 3D | **gputree** | **1.2 ms** | **24.0 ms** | **27.6 ms** | **52.8 ms** |
-|  | scipy cKDTree | 17.0 ms | 168 ms | 1.25 s | 1.44 s (27×) |
-|  | numba-kdtree | 9.7 ms | 193 ms | 390 ms | 593 ms (11×) |
-|  | pykdtree | 7.0 ms | 156 ms | — | — |
-| 1,048,576 × 3D | **gputree** | **9.8 ms** | **25.4 ms** | **32.4 ms** | **67.6 ms** |
-|  | scipy cKDTree | 267 ms | 330 ms | 1.49 s | 2.08 s (31×) |
-|  | numba-kdtree | 142 ms | 328 ms | 594 ms | 1.06 s (16×) |
-|  | pykdtree | 99.5 ms | 248 ms | — | — |
-| 10,000,000 × 3D | **gputree** | **98.7 ms** | **26.6 ms** | **43.6 ms** | **169 ms** |
-|  | scipy cKDTree | 4.18 s | 487 ms | 1.69 s | 6.36 s (38×) |
-|  | numba-kdtree | 1.62 s | 473 ms | 837 ms | 2.93 s (17×) |
-|  | pykdtree | 1.29 s | 448 ms | — | — |
-| 1,048,576 × 6D | **gputree** | **14.0 ms** | **192 ms** | **428 ms** | **634 ms** |
-|  | scipy cKDTree | 305 ms | 2.85 s | 4.83 s | 7.98 s (13×) |
-|  | numba-kdtree | 133 ms | 2.38 s | 4.10 s | 6.61 s (10×) |
-|  | pykdtree | 97.1 ms | 1.62 s | — | — |
+| 100,000 × 3D | **gputree** | **1.0 ms** | **19.8 ms** | **28.3 ms** | **49.1 ms** |
+|  | scipy cKDTree | 17.2 ms | 163 ms | 1.18 s | 1.36 s (28×) |
+|  | numba-kdtree | 9.7 ms | 203 ms | 387 ms | 600 ms (12×) |
+|  | pykdtree | 7.0 ms | 137 ms | — | — |
+| 1,048,576 × 3D | **gputree** | **8.1 ms** | **21.5 ms** | **31.7 ms** | **61.3 ms** |
+|  | scipy cKDTree | 251 ms | 287 ms | 1.39 s | 1.92 s (31×) |
+|  | numba-kdtree | 129 ms | 268 ms | 592 ms | 989 ms (16×) |
+|  | pykdtree | 91.6 ms | 236 ms | — | — |
+| 10,000,000 × 3D | **gputree** | **79.3 ms** | **24.2 ms** | **42.9 ms** | **146 ms** |
+|  | scipy cKDTree | 4.12 s | 488 ms | 1.61 s | 6.22 s (43×) |
+|  | numba-kdtree | 1.59 s | 468 ms | 869 ms | 2.93 s (20×) |
+|  | pykdtree | 1.27 s | 449 ms | — | — |
+| 1,048,576 × 6D | **gputree** | **11.7 ms** | **114 ms** | **239 ms** | **365 ms** |
+|  | scipy cKDTree | 304 ms | 2.85 s | 4.80 s | 7.96 s (22×) |
+|  | numba-kdtree | 135 ms | 2.27 s | 4.12 s | 6.53 s (18×) |
+|  | pykdtree | 99.1 ms | 1.93 s | — | — |
 
 ### Against cudaKDTree (data on the GPU)
 
-[cudaKDTree](https://github.com/ingowald/cudaKDTree) (commit `37ce4c3`)
-timed from C++, against gputree's device calls (`KDTree` on a device array,
-`gputree.cuda.device_query` and `device_query_radius`), with the same points
-and queries. Each cudaKDTree cell is its fastest variant: candidate list
-(fixed or heap) and walk (stack or closest-corner tracking); its fastest
-k-NN variant, the fixed list, returns sorted rows like gputree. Its radius
-search is the count, scan and fill that a CSR result needs, like gputree's.
-The ratio after a total is how many times longer it takes than gputree.
+[cudaKDTree](https://github.com/ingowald/cudaKDTree) (commit `37ce4c3`) timed
+from C++, against `gputree`'s device calls (`KDTree` on a device array,
+`gputree.cuda.device_query` and `device_query_radius`), on the same points and
+queries. Each cudaKDTree cell is its fastest variant (fixed or heap candidate
+list; stack or closest-corner tracking walk); its fastest k-NN variant returns
+sorted rows like `gputree`, and its radius search runs the count, scan and fill
+that a CSR result needs.
 
 | Points | Library | Build | k-NN, k = 16 | Radius | Total |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 100,000 × 3D | **gputree** | **1.0 ms** | **19.3 ms** | **25.3 ms** | **45.7 ms** |
-|  | cudaKDTree | 3.5 ms | 14.6 ms | 29.7 ms | 47.8 ms (1.0×) |
-| 1,048,576 × 3D | **gputree** | **7.8 ms** | **20.5 ms** | **30.1 ms** | **58.3 ms** |
-|  | cudaKDTree | 52.9 ms | 15.4 ms | 32.2 ms | 101 ms (1.7×) |
-| 10,000,000 × 3D | **gputree** | **88.5 ms** | **24.5 ms** | **40.4 ms** | **153 ms** |
-|  | cudaKDTree | 671 ms | 52.4 ms | 106 ms | 830 ms (5.4×) |
-| 1,048,576 × 6D | **gputree** | **11.3 ms** | **192 ms** | **420 ms** | **623 ms** |
-|  | cudaKDTree | 225 ms | 371 ms | 665 ms | 1.26 s (2.0×) |
+| 100,000 × 3D | **gputree** | **0.8 ms** | **15.3 ms** | **25.2 ms** | **41.3 ms** |
+|  | cudaKDTree | 3.5 ms | 14.6 ms | 29.7 ms | 47.8 ms (1.2×) |
+| 1,048,576 × 3D | **gputree** | **6.3 ms** | **17.0 ms** | **30.0 ms** | **53.2 ms** |
+|  | cudaKDTree | 52.9 ms | 15.4 ms | 32.2 ms | 101 ms (1.9×) |
+| 10,000,000 × 3D | **gputree** | **69.2 ms** | **22.1 ms** | **40.9 ms** | **132 ms** |
+|  | cudaKDTree | 671 ms | 52.4 ms | 106 ms | 830 ms (6.3×) |
+| 1,048,576 × 6D | **gputree** | **8.6 ms** | **110 ms** | **240 ms** | **359 ms** |
+|  | cudaKDTree | 225 ms | 371 ms | 665 ms | 1.26 s (3.5×) |
 
 ### Small batches
 
-A call has a fixed cost, which matters only for small batches: a k-NN
-search of one query takes about 0.04 ms on device arrays and 0.08 ms from
-NumPy to NumPy, which includes the copies, and a radius search 0.11 and
-0.15 ms. Large host batches are split into up to 8 chunks on their own
-streams, so the copies of one chunk overlap the search of another.
+A call has a small fixed overhead that matters only for tiny batches: a single
+k-NN query takes ~0.06 ms on device arrays and ~0.10 ms from NumPy to NumPy
+(including host–device copies), and a single radius query ~0.11 ms. Large host
+batches are split into up to 8 chunks on concurrent streams so copies and
+kernels overlap; small host batches bypass pipelining to keep latency low.
 
-[benchmarks/RESULTS.md](benchmarks/RESULTS.md) has every size from 1,000 to
-10,000,000 points, both walks, the cost of Python and `@njit` calls, the
-device functions and earlier versions.
+See [`benchmarks/RESULTS.md`](https://github.com/AsierLambarri/gputree/blob/main/benchmarks/RESULTS.md)
+for sizes from 1,000 to 10,000,000 points, both walks, Python vs `@njit` vs
+device timings, device functions and release history.
 
 ## Usage
 
 ### NumPy arrays
 
-`gputree.KDTree` follows `numba_kdtree.KDTree`:
+`gputree.KDTree` follows `numba_kdtree.KDTree` and supports standard `pickle`
+and `copy`:
 
 | Call | Returns |
 | --- | --- |
 | `KDTree(data)` | A tree of the `(n, m)` points, built on the GPU |
 | `query(X, k=1, p=2.0, eps=0.0, distance_upper_bound=inf, return_sorted=True, walk="auto")` | `(distances, indices, counts)` of shapes `(q, k)`, `(q, k)`, `(q,)`; missing neighbors are `inf` and `-1` |
-| `query_radius(X, r, p=2.0, eps=0.0, return_sorted=False, walk="auto", return_distance=False)` | `(indices, counts)`, or `(distances, indices, counts)` with `return_distance=True`; the rows are [`Rows`](#radius-results-rows) |
-| `query_length(X, r, p=2.0, eps=0.0, walk="auto")` | The `counts` alone, several times faster than listing the matches (numba-kdtree's `return_length=True`) |
-| `query_parallel`, `query_radius_parallel` | Aliases: every query already runs in parallel |
-| `data`, `idx`, `size` | The points, the original index of every stored point in tree order, and their number |
+| `query_radius(X, r, p=2.0, eps=0.0, return_sorted=False, walk="auto", return_distance=False)` | `(indices, counts)`, or `(distances, indices, counts)` with `return_distance=True`; rows are [`Rows`](#radius-results-rows) |
+| `query_length(X, r, p=2.0, eps=0.0, walk="auto")` | `counts` alone, several times faster than listing matches (replaces `return_length=True`) |
+| `query_parallel`, `query_radius_parallel` | Aliases: every query already runs in parallel on the GPU |
+| `data`, `idx`, `size` | Cached float32 points in original order (do not mutate), original indices in tree order, and point count |
 
-- `X` holds the query points: NumPy or device arrays, read as rows of `m`
-  coordinates. `r` is one radius, or one per query; its magnitude is used.
-- `return_sorted` orders each row. For `query`, rows are sorted by distance
-  unless it is `False`. For `query_radius`, `False` (the default) leaves the
-  order unspecified, which is fastest; `True` and `"index"` sort by original
-  index, and `"distance"` by squared distance, equal distances by index.
-  Rows are sorted on the GPU; any other value raises `ValueError`.
-- `walk` chooses how the GPU walks the tree (see [Conventions](#walks)).
+- `X` holds the query points (NumPy or CUDA arrays), read as rows of `m`
+  coordinates. `r` is a scalar radius or one per query; its magnitude is used.
+- `return_sorted` orders each row. For `query`, rows are sorted by squared
+  distance unless `False`. For `query_radius`, `False` (default) leaves order
+  unspecified (fastest); `True` or `"index"` sorts by original index, and
+  `"distance"` sorts by squared distance, breaking ties by original index.
+  Sorting runs on the GPU; any other value raises `ValueError`.
+- `walk` chooses how the GPU walks the tree (see [Walks](#walks)).
 
 ### Radius results: `Rows`
 
-`query_radius` returns `gputree.Rows`: an `(n,)` sequence of 1-D arrays, the
-same rows as numba-kdtree's list, without one Python object per query. It
-holds one flat array (`rows.values`) cut at `rows.offsets`: `rows[i]` is a
-NumPy view, `rows[a:b]` a `Rows`, and `rows.counts` the row lengths. Writing
-to a row changes only that row, and any row you keep keeps the whole result
-in memory (copy it to keep it alone).
+`query_radius` returns `gputree.Rows`: an `(n,)` sequence of 1-D NumPy views,
+matching `numba-kdtree`'s per-query list semantics without allocating one
+Python object per query. It stores one flat array (`rows.values`) sliced at
+`rows.offsets`: `rows[i]` is a writable NumPy view, `rows[a:b]` returns a
+sliced `Rows`, and `rows.counts` returns the row lengths. Rows do not overlap,
+so writing to one never affects another; any retained view keeps the backing
+buffer alive (call `rows[i].copy()` to keep one row alone).
 
 ### Inside `@njit` functions
 
@@ -184,11 +190,11 @@ def neighbors(points, radius):
 tree, (rows, counts) = neighbors(points, 0.01)
 ```
 
-Trees can be passed to, built in and returned from `@njit` functions; the
-searches call back into Python in object mode and run on the GPU, as fast as
-from Python. `Rows` work in compiled code too, where `rows[i]` and
-`len(rows)` cost a slice and a subtraction. There, `return_distance` must be
-a constant.
+Trees can be passed to, constructed in and returned from `@njit` functions;
+searches dispatch onto the GPU at full speed. `Rows` unboxes natively in
+compiled code, where `rows[i]`, `len(rows)` and `rows.counts` compile to direct
+array operations. Inside `@njit`, `return_distance` must be a compile-time
+constant.
 
 ### The scikit-learn interface
 
@@ -197,21 +203,24 @@ from gputree.sklearn import KDTree as SklearnKDTree
 
 tree = SklearnKDTree(points)
 distances, indices = tree.query(queries, k=16)
-indices, distances = tree.query_radius(queries, 0.02, return_distance=True, sort_results=True)
+indices, distances = tree.query_radius(
+    queries, 0.02, return_distance=True, sort_results=True
+)
 counts = tree.query_radius(queries, 0.02, count_only=True)
 ```
 
-It follows `sklearn.neighbors.KDTree` for `query` (with `sort_results`) and
-`query_radius`, but not kernel density or two-point correlation. Distances
-are float32 and squared, indices int32. `query_radius` returns object arrays
-with one array per query, ordered by index, or by distance with
-`sort_results=True`; the rows are sorted on the GPU, so sorting costs little.
-Only the Euclidean metric is supported for now: `"euclidean"`, `"l2"`, or
-`"minkowski"` and `"p"` with `p = 2`.
+`gputree.sklearn.KDTree` follows `sklearn.neighbors.KDTree` for `query`,
+`query_radius`, `pickle` and `copy` — **without requiring `scikit-learn` to be
+installed** (kernel density and two-point correlation are not included).
+Distances are float32 and squared, indices are int32, and negative radii match
+no points. `query_radius` returns object arrays of 1-D views ordered by
+original index (or by squared distance with `sort_results=True`), sorted on the
+GPU. Only the Euclidean metric is supported for now: `"euclidean"`, `"l2"`, or
+`"minkowski"` / `"p"` with `p = 2`.
 
 ### Device arrays
 
-`gputree.cuda` keeps whole batches on the GPU:
+`gputree.cuda` keeps whole batches resident on the GPU:
 
 ```python
 from numba import cuda
@@ -231,28 +240,27 @@ counts_only = gpu.device_query_length(tree, device_points[:1000], 0.01)
 | Call | Returns |
 | --- | --- |
 | `device_query(tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=inf, *, stream=None, out=None, return_sorted=True, walk="auto")` | `(distances, indices, counts)` as Numba device arrays |
-| `device_query_radius(tree, X, r, p=2.0, eps=0.0, *, stream=None, offsets=None, indices=None, return_sorted=False, walk="auto", return_distance=False, distances=None)` | `(indices, counts, offsets)`, or `(distances, indices, counts, offsets)`: CSR rows, where `offsets` has one entry per query plus the total |
-| `device_query_length(tree, X, r, p=2.0, eps=0.0, *, stream=None, walk="auto")` | `counts` |
+| `device_query_radius(tree, X, r, p=2.0, eps=0.0, *, stream=None, offsets=None, indices=None, return_sorted=False, walk="auto", return_distance=False, distances=None)` | `(indices, counts, offsets)`, or `(distances, indices, counts, offsets)` in CSR form (`offsets[-1]` is the total) |
+| `device_query_length(tree, X, r, p=2.0, eps=0.0, *, stream=None, walk="auto")` | `counts` as a Numba device array |
 
-- Inputs can be any objects that implement the CUDA Array Interface (Numba,
-  CuPy, PyTorch, ...). Results are Numba device arrays; `cupy.asarray(result)`
-  converts one without copying.
-- `stream` accepts any stream object (Numba, CuPy, PyTorch, `cuda.core`, or
-  one with `__cuda_stream__`) or a raw handle; without one, work runs on the
-  legacy default stream. Make sure your inputs are ready on that stream.
-- Device coordinates are not checked for NaN, to avoid a synchronization.
+- Inputs accept any object implementing the CUDA Array Interface (Numba, CuPy,
+  PyTorch, …). Results are Numba device arrays (view zero-copy via
+  `cupy.asarray(result)` or `torch.as_tensor(result)`).
+- `stream` accepts Numba, CuPy, PyTorch, `cuda.core` streams, objects with
+  `__cuda_stream__`, or raw handles (defaults to the legacy default stream).
+- Device coordinates are not checked for NaN to avoid host synchronization.
 - Caller buffers: `out=(distances, indices, counts)` for `device_query`, and
-  `offsets`, `indices` and `distances` for `device_query_radius`. Passing
-  `indices` avoids reading the result size on the host. If it is too small,
-  it is left untouched; `offsets` stays valid and `offsets[-1] > len(indices)`
-  signals the overflow.
-- Sorting runs on the GPU, needs a temporary int64 buffer of the size of
-  `indices` and does not wait for the results.
+  `offsets`, `indices` and `distances` for `device_query_radius`. Supplying
+  `indices` keeps the entire call asynchronous; on overflow (`offsets[-1] >
+  indices.size`), `indices` and `distances` are left untouched and `offsets`
+  stays valid.
+- Sorting runs on the GPU without host synchronization and uses a temporary
+  int64 buffer sized to `indices`.
 
 ### Inside CUDA kernels
 
 ```python
-import cupy as cp
+import numpy as np
 from numba import cuda, float32, int32
 from gputree import cuda as gpu
 
@@ -268,22 +276,21 @@ def search(tree, queries, output):
         output[i, 0] = indices[0]
         output[i, 1] = gpu.radius_count(tree, queries[i], 0.01)
 
-output = cp.empty((1000, 2), dtype=cp.int32)
+output = cuda.device_array((1000, 2), dtype=np.int32)
 search[8, 128](tree, device_points[:1000], output)
 ```
 
 Device functions, called by one thread per query:
 
-| Function | Returns |
+| Function | Behavior |
 | --- | --- |
-| `nearest(view, point, distance_upper_bound=inf)` | `(squared distance, index)` as `(float32, int32)`, or `(inf, -1)` if no point is strictly closer than the bound |
-| `nearest_k(view, point, distances, indices, distance_upper_bound=inf)` | Fills float32 `distances` (squared) and int32 `indices` of the same length `k`, sorted by distance, and returns the number found; unused slots hold `inf` and `-1` |
-| `radius_count(view, point, r)` | The number of points within `r`, as an int32 |
-| `radius_next(view, point, r, node=0, previous=-1, row=0)` | `(index, node, previous, row)`, all int32: the next match and the state to pass back |
+| `nearest(view, point, distance_upper_bound=inf)` | Returns `(squared_distance, index)` as `(float32, int32)`, or `(inf, -1)` |
+| `nearest_k(view, point, distances, indices, distance_upper_bound=inf)` | Fills float32 `distances` (squared) and int32 `indices` of length `k`, sorted by distance, and returns the count found (`inf` / `-1` in unused slots) |
+| `radius_count(view, point, r)` | Returns the number of points within `r` as `int32` |
+| `radius_next(view, point, r, node=0, previous=-1, row=0)` | Returns `(index, node, previous, row)` as `int32`: the next match and updated walk state |
 
-`radius_next` visits the matches one at a time. Start with the state
-`(0, -1, 0)`, pass the returned state back and stop when `node` is negative,
-which comes with index `-1`:
+`radius_next` yields matches one at a time in constant state (start at
+`(0, -1, 0)` and stop when `node < 0`, which comes with `index == -1`):
 
 ```python
 node, previous, row = 0, -1, 0
@@ -293,51 +300,38 @@ while node >= 0:
         ...  # use match
 ```
 
-- `point` is any 1-D array of at least `m` coordinates of any real dtype: a
-  row of a global array or a local array. Coordinates are converted to the
-  tree's dtype, and the bound and the radius to float32; their magnitude is
-  used.
-- `k` is not limited: the heap of candidates lives in your two arrays, so
-  local arrays (`cuda.local.array`) are the faster choice for a small `k`.
-- `nearest`, `nearest_k` and `radius_count` run the stack walk of the batched
-  searches with the same result objects, so they return exactly what
-  `device_query(..., walk="stack")` and `device_query_length(...,
-  walk="stack")` return, and are as fast. (`device_query` answers `k = 1`
-  with a closest-point search, so `nearest_k` with `k = 1` can pick another
-  of several tied points; `nearest` matches it.)
-- `radius_next` cannot keep a stack between calls: it runs the stack-free
-  walk, which remembers only a node, the node it came from and the row it
-  stopped at inside a bucket. Its matches come in the order of an unsorted
-  `device_query_radius(..., walk="stack")`.
-- The functions exist only for CUDA kernels; in `@njit` code use
-  `gputree.KDTree`.
+- `point` is any 1-D array of at least `m` coordinates of any real dtype
+  (global row or local array), converted to float32.
+- `k` in `nearest_k` has no upper limit because the candidate heap lives in
+  your `(distances, indices)` arrays; `cuda.local.array` is fastest for small
+  `k`.
+- `nearest`, `nearest_k` and `radius_count` share the exact stack walk and
+  result objects of `device_query(..., walk="stack")` and
+  `device_query_length(..., walk="stack")`, producing bit-identical results at
+  the same speed (`nearest` and `nearest_k(k=1)` also agree on ties).
+- `radius_next` runs the stack-free walk and visits matches in the order of an
+  unsorted `device_query_radius(..., walk="stack")`.
+- Without `tree_argument`, pass `gpu.device_view(tree, stream)` and keep `tree`
+  alive until the kernel completes. Inside kernels that build or slice views
+  directly, construct the view with `gpu.DeviceView.for_dimensions(m)` bound to
+  a module-level name so Numba compiles for dimension `m`.
 
-**Views.** Without the launch extension, pass `gpu.device_view(tree, stream)`,
-and keep the tree alive until kernels that use it finish. A `DeviceView` is
-a named tuple of the tree's arrays: `points, indices, lower, upper,
-split_axes, split_values`. Its *type* also carries the tree's dimension `m`,
-which the device functions are compiled for. Views from `device_view`, from
-the `tree_argument` extension and built on the host with `gpu.DeviceView(...)`
-take it from `points.shape[1]`. Inside a kernel, construct views with
-`gpu.DeviceView.for_dimensions(m)`, bound to a module-level name; a plain
-`gpu.DeviceView(...)` there has no dimension, and calling a device function
-with it raises a `TypingError` that says so.
+<details>
+<summary><strong>Advanced: building trees inside a CUDA kernel (<code>build_block</code> / <code>build_block_into</code>)</strong></summary>
 
-**Trees built inside a kernel.** `gpu.build_block(points, view)` builds a
-tree of up to 1,024 points with all threads of one block, using shared
-memory. It fills a `DeviceView` of arrays you allocate, sized with
-`gpu.leaf_count(n)` and `gpu.bucket_count(n)` (indices are int32), and
-returns it, ready for the device functions. The block needs a multiple of 32
-threads, and `view.points` must not overlap `points`.
+`gpu.build_block(points, view)` builds a tree of up to 1,024 finite points
+cooperatively across all threads of one block (block size must be a multiple of
+32; `view.points` must not overlap `points`), sized with `gpu.leaf_count(n)`
+and `gpu.bucket_count(n)`:
 
 ```python
 import numpy as np
-from numba import cuda
+from numba import cuda, float32, int32
 from gputree import cuda as gpu
 
 n, m = 1000, 3
 leaves, buckets = gpu.leaf_count(n), gpu.bucket_count(n)
-view = gpu.DeviceView(  # made on the host: the type carries m = 3
+view = gpu.DeviceView(  # host-built: type carries m = 3
     points=cuda.device_array((n, m), np.float32),
     indices=cuda.device_array(n, np.int32),
     lower=cuda.device_array((m, 2 * leaves), np.float32),
@@ -347,18 +341,21 @@ view = gpu.DeviceView(  # made on the host: the type carries m = 3
 )
 
 @cuda.jit
-def build_and_search(source, view, found):
+def build_and_search(source, view, nearest_other):
     tree = gpu.build_block(source, view)
+    d2 = cuda.local.array(2, float32)
+    idx = cuda.local.array(2, int32)
     for row in range(cuda.threadIdx.x, source.shape[0], cuda.blockDim.x):
-        _, found[row] = gpu.nearest(tree, source[row])
+        gpu.nearest_k(tree, source[row], d2, idx)  # idx[0] is self, idx[1] is nearest neighbor
+        nearest_other[row] = idx[1]
 
 source = cuda.to_device(np.random.default_rng(1).random((n, m), dtype=np.float32))
-found = cuda.device_array(n, np.int32)
-build_and_search[1, 256](source, view, found)
+nearest_other = cuda.device_array(n, np.int32)
+build_and_search[1, 256](source, view, nearest_other)
 ```
 
-A kernel that slices the arrays of the view itself, for example one tree per
-block, makes the view with the class of its dimension:
+To build one tree per block from sliced arrays, bind the dimension class at
+module scope:
 
 ```python
 View3 = gpu.DeviceView.for_dimensions(3)
@@ -366,118 +363,106 @@ View3 = gpu.DeviceView.for_dimensions(3)
 @cuda.jit
 def build_per_block(sources, points, indices, lower, upper, axes, values):
     block = cuda.blockIdx.x
-    view = View3(points[block], indices[block], lower[block], upper[block],
-                 axes[block], values[block])
+    view = View3(
+        points[block], indices[block], lower[block], upper[block],
+        axes[block], values[block],
+    )
     tree = gpu.build_block(sources[block], view)
     ...
 ```
 
-`gpu.build_block_into(points, view, positions, work, state)` builds a tree of
-any size in caller-provided global scratch memory: int32 `positions` of
-shape `(2, n)`, int32 `work` of length `n` and int64 `state` of length
-`n // 4 + 16`. One block does all the work, so `KDTree` is faster for large
-trees.
+For trees larger than 1,024 points inside one block, call
+`gpu.build_block_into(points, view, positions, work, state)` with per-block
+global scratch: `positions` (`int32`, shape `(2, n)`), `work` (`int32`, length
+`n`) and `state` (`int64`, length `n // 4 + 16`).
+
+</details>
 
 ## Conventions
 
 ### Types
 
-gputree works in float32 and int32 throughout. Points and queries may be
-any real (float or integer) arrays, on the host or the device, and are
-converted to float32; radii may be Python numbers or floating arrays of any
-precision and are converted to float32. Values too large for float32 become
-infinite and are rejected as non-finite. Booleans and complex numbers raise
-`TypeError`.
+`gputree` uses `float32` and `int32` throughout. Points and queries may be any
+real (floating or integer) arrays on host or device and are converted to
+`float32`; radii may be Python numbers or floating arrays of any precision and
+are converted to `float32`. Values overflowing `float32` become infinite and
+are rejected as non-finite; booleans and complex numbers raise `TypeError`.
 
-Everything returned is float32 (`data`, distances) or int32 (indices,
-counts, `idx`, radius offsets), on every interface: Python, `@njit`,
-scikit-learn and `gputree.cuda`. Trees hold at most 2**31 - 1 points, and a
-radius search returns at most 2**31 - 2 matches; more raises
-`OverflowError`. Pickles of float64 trees from earlier versions are
-converted on load.
+Every output is `float32` (`data`, distances) or `int32` (indices, counts,
+`idx`, radius offsets) across Python, `@njit`, scikit-learn and `gputree.cuda`.
+Trees hold at most `2**31 - 1` points, and radius queries return at most
+`2**31 - 2` total matches; exceeding either raises `OverflowError`. Pickles of
+`float64` trees from earlier versions convert automatically on load.
 
 ### Distances and ties
 
-The searches are a port of cudaKDTree's stack-based traversal and use its
-arithmetic, as numba-kdtree does for float32 trees:
-
-- Points are ranked by their squared Euclidean distance, computed in
-  float32 with fused multiply-adds. **Every distance gputree returns is that
-  squared distance**, from every interface (k-NN and radius, host and
-  device, scikit-learn and `cuda.jit`). numba-kdtree, scipy and
-  scikit-learn return plain distances; take `np.sqrt` for those.
-- Equal distances come in tree order. A point exactly at
-  `distance_upper_bound` does not count; a point at distance `r` does.
+- Points are ranked by squared Euclidean distance evaluated in `float32` with
+  fused multiply-adds. **Every returned distance is that squared distance**
+  across every interface (take `np.sqrt` for plain distances).
+- Equal distances are returned in tree order. `distance_upper_bound` is strict
+  (`d < bound`); radius `r` is inclusive (`d <= r`).
 - Only the Euclidean norm (`p = 2`) is supported for now; other values raise
   `ValueError`.
 
-Results do not depend on the batch size. Two libraries that round
-differently, such as gputree and numba-kdtree, can disagree about points
-within rounding error of a radius or of a tie.
+Results are independent of batch size. Libraries with different rounding (e.g.
+float64 `scipy` or `numba-kdtree`) can disagree on points within float32
+rounding error of a radius boundary or tie.
 
 ### Walks
 
-Every batched search takes `walk="auto"`: `query`, `query_radius` (also in
-`@njit` code), the scikit-learn methods and `gputree.cuda.device_query` and
-`device_query_radius`. All walks return the same results:
+Every batched search (`query`, `query_radius`, `query_length`, scikit-learn
+methods, and `gputree.cuda.device_*`, including in `@njit`) accepts
+`walk="auto"`:
 
 | `walk` | How the GPU walks the tree |
 | --- | --- |
-| `"stack"` | One GPU thread per query (cudaKDTree's stack walk) |
-| `"warp"` | One warp of 32 threads per query; serves `k <= 32` and radius searches, and raises `ValueError` for larger `k` |
-| `"auto"` (default) | `k = 1` takes the stack walk; heavy trees (5 or more dimensions, or 2,097,152 points or more) take the warp walk, and the stack walk for `k > 32`; other trees take the warp walk for `16 <= k <= 32` and the stack walk otherwise, radius searches included |
-
-The warp walk is up to 4.7 times faster on heavy trees. The stack walk is
-faster for a single neighbor and for little work per query: few neighbors,
-or radius searches, on small 3D trees.
+| `"stack"` | One CUDA thread per query (cudaKDTree's stack walk) |
+| `"warp"` | One 32-thread warp per query; serves `k <= 64` (up to 2 sorted keys per lane) and all radius searches; raises `ValueError` for `k > 64` |
+| `"auto"` (default) | `"stack"` for `k > 64`; `"warp"` for small k-NN batches (`<= 4,096` queries), for heavy trees (`m >= 5` or `n >= 2**21`, except large `k = 1` batches on light-count 5D+ trees), and for `16 <= k <= 64` on light trees; `"stack"` otherwise |
 
 ### Differences from numba-kdtree
 
-- The constructor is `KDTree(data)`: there are no `leafsize`, `compact`,
-  `balanced` or `root_bbox` arguments and no `leafsize` or `root_bbox`
-  attributes. The layout is fixed: leaves of 32 to 63 points split into
-  buckets of 4 to 7, tight boxes, every node split at the median of its
-  widest axis, and equal coordinates broken by original index.
-- Distances are squared, and results are float32 and int32.
-- `query_radius` returns `(indices, counts)` (and the distances first with
-  `return_distance=True`), with the rows as `Rows`; `query_length` replaces
-  `return_length=True`.
-- `query` and `query_radius` also take `walk`, and `query` takes
-  `return_sorted` (sorted by default).
-- `idx` is the original index of every stored point, in the tree's bucket
-  order.
-- `eps` is validated and ignored, and `p` must be 2 for now.
+- The constructor is `KDTree(data)` with a fixed balanced box-tree layout
+  (leaves of 32–64 points, buckets of 4–8, widest-axis median splits, ties
+  broken by original index); `leafsize`, `compact`, `balanced` and `root_bbox`
+  are not used.
+- Returned distances are squared `float32`, and indices/counts are `int32`.
+- `query_radius` returns `(indices, counts)` (or `(distances, indices, counts)`
+  when `return_distance=True`) as [`Rows`](#radius-results-rows);
+  `query_length` replaces `return_length=True`.
+- `query` and `query_radius` accept `walk`; `query` also accepts
+  `return_sorted` (True by default).
+- `eps` is validated and ignored; `p` must be `2`.
 
 ## Examples
 
-[examples/gputree_tour.ipynb](examples/gputree_tour.ipynb) runs gputree in
-every mode (Python with NumPy or device arrays, `@njit` functions and
-`cuda.jit` kernels) on a million points, times each call against scipy and
-numba-kdtree, checks the results and plots them.
+[`examples/gputree_tour.ipynb`](https://github.com/AsierLambarri/gputree/blob/main/examples/gputree_tour.ipynb)
+exercises every mode (Python NumPy, `gputree.sklearn`, device arrays, `@njit`
+and `@cuda.jit` kernels including `build_block`) on a million points, validates
+results against `scipy`, and plots timings and scaling.
 
 ## Development
 
 ```sh
 conda create -p "$PWD/.conda/gputree" -c conda-forge python=3.12 pip
 conda activate "$PWD/.conda/gputree"
-python -m pip install -c docs/dev/constraints-khulud.txt -e '.[test]'
-python -m unittest discover -s tests -v                 # needs a CUDA device
-python -m pip install -e '.[benchmarks]'
+python -m pip install -e ".[test]"
+python -m unittest discover -s tests -v                 # requires a CUDA GPU
+python -m pip install -e ".[benchmarks]"
 NUMBA_NUM_THREADS=24 OMP_NUM_THREADS=24 python benchmarks/compare.py
 ```
 
-- [CHANGELOG.md](CHANGELOG.md) lists the changes between versions, including
-  breaking ones.
-- [DESIGN.md](DESIGN.md) explains the implementation.
-- [benchmarks/RESULTS.md](benchmarks/RESULTS.md) records the benchmarks of
-  0.6 and earlier versions;
-  [docs/dev/TRAVERSAL_PLAN.md](docs/dev/TRAVERSAL_PLAN.md) records how the
-  walks were chosen against cudaKDTree.
+- [`CHANGELOG.md`](https://github.com/AsierLambarri/gputree/blob/main/CHANGELOG.md) — version history and migration guides.
+- [`DESIGN.md`](https://github.com/AsierLambarri/gputree/blob/main/DESIGN.md) — architecture, tree layout, GPU builder, traversals and stream pipeline.
+- [`benchmarks/RESULTS.md`](https://github.com/AsierLambarri/gputree/blob/main/benchmarks/RESULTS.md) — detailed benchmark tables across sizes, walks and versions.
 
 ## License
 
-gputree is free software under the GNU General Public License, version 3
-([LICENSE](LICENSE)). Its tree walks are ported from
-[cudaKDTree](https://github.com/ingowald/cudaKDTree) by Ingo Wald, which is
-licensed under the Apache License 2.0; [NOTICE](NOTICE) lists what was taken
-and [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt) holds that license.
+`gputree` is free software under the GNU General Public License, version 3
+([`LICENSE`](https://github.com/AsierLambarri/gputree/blob/main/LICENSE)). Its
+thread-per-query walks and candidate lists are ported from
+[cudaKDTree](https://github.com/ingowald/cudaKDTree) by Ingo Wald under the
+Apache License 2.0; [`NOTICE`](https://github.com/AsierLambarri/gputree/blob/main/NOTICE)
+lists what was adapted and
+[`LICENSES/Apache-2.0.txt`](https://github.com/AsierLambarri/gputree/blob/main/LICENSES/Apache-2.0.txt)
+holds that license.
