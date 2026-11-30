@@ -1,3 +1,4 @@
 include CHANGELOG.md
 graft tests
-global-exclude __pycache__ *.py[cod]
+global-exclude *.py[cod] *.nb[ci]
+prune tests/__pycache__
