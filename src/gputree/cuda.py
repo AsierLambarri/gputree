@@ -25,12 +25,17 @@ Inside ``@numba.cuda.jit`` kernels
 """
 
 from math import inf
+from typing import Any, Literal, overload
 
+from numpy.typing import ArrayLike
+
+from ._adapter import TreeAdapter
 from ._box_tree import DeviceView, bucket_count, leaf_count
 from ._build import build_block, build_block_into
 from ._cuda_support import tree_argument
 from ._device import ensure_device
 from ._device_functions import nearest, nearest_k, radius_count, radius_next
+from ._engine import Engine
 from ._validation import (
     as_queries,
     as_radii,
@@ -41,25 +46,38 @@ from ._validation import (
     check_upper_bound,
 )
 
+Walk = Literal["auto", "stack", "warp"]
+RadiusSort = bool | Literal["index", "distance"]
+
 __all__ = [
     "DeviceView",
     "bucket_count",
     "build_block",
     "build_block_into",
+    "device_query",
+    "device_query_length",
+    "device_query_radius",
     "device_view",
     "leaf_count",
     "nearest",
     "nearest_k",
-    "device_query",
-    "device_query_length",
-    "device_query_radius",
     "radius_count",
     "radius_next",
     "tree_argument",
 ]
 
 
-def device_view(tree, stream=None):
+def _engine_of(tree: TreeAdapter) -> Engine:
+    """Return the :class:`~gputree._engine.Engine` of a public tree."""
+    if not isinstance(tree, TreeAdapter):
+        raise TypeError(
+            f"expected a gputree.KDTree or gputree.sklearn.KDTree, "
+            f"got {type(tree).__name__}"
+        )
+    return tree._engine
+
+
+def device_view(tree: TreeAdapter, stream: Any = None) -> DeviceView:
     """Return the tree's device arrays for use as one kernel argument.
 
     Parameters
@@ -72,37 +90,46 @@ def device_view(tree, stream=None):
 
     Returns
     -------
-    DeviceView
+    gputree.cuda.DeviceView
+
+    Raises
+    ------
+    TypeError
+        If ``tree`` is not a :class:`gputree.KDTree` or
+        :class:`gputree.sklearn.KDTree`.
     """
-    engine = tree._engine
+    engine = _engine_of(tree)
     engine.use_stream(stream)
     return engine.view
 
 
-def _device_queries(engine, X, stream):
-    """Return validated queries as a device array."""
-    queries, _ = as_queries(X, engine.m, flatten=True)
-    return ensure_device(queries, stream)
+def _device_queries(engine: Engine, X: ArrayLike | Any, stream: Any) -> Any:
+    """Return validated queries as a device array and retain any host source."""
+    queries, _ = as_queries(X, engine.m, flatten=True, stream=stream)
+    device_queries = ensure_device(queries, stream)
+    if device_queries is not queries:
+        engine.retain(stream, queries)
+    return device_queries
 
 
 def device_query(
-    tree,
-    X,
-    k=1,
-    p=2.0,
-    eps=0.0,
-    distance_upper_bound=inf,
+    tree: TreeAdapter,
+    X: ArrayLike | Any,
+    k: int = 1,
+    p: float = 2.0,
+    eps: float = 0.0,
+    distance_upper_bound: float = inf,
     *,
-    stream=None,
-    out=None,
-    return_sorted=True,
-    walk="auto",
-):
-    """Find the ``k`` nearest neighbors of every query and keep the results on the GPU.
+    stream: Any = None,
+    out: tuple[Any, Any, Any] | None = None,
+    return_sorted: bool = True,
+    walk: Walk = "auto",
+) -> tuple[Any, Any, Any]:
+    """Find the ``k`` nearest neighbors of every query and keep results on the GPU.
 
     Parameters
     ----------
-    tree : gputree tree
+    tree : gputree.KDTree or gputree.sklearn.KDTree
         The tree.
     X : array_like or CUDA array
         Query points, read as rows of ``m`` coordinates and converted to
@@ -116,14 +143,14 @@ def device_query(
         default.
     out : tuple of CUDA arrays, optional
         Caller-owned ``(distances, indices, counts)`` of shapes ``(q, k)``,
-        ``(q, k)`` and ``(q,)``, of float32, int32 and int32. They
-        must be writable, C-contiguous and must not overlap the queries.
+        ``(q, k)`` and ``(q,)``, of float32, int32 and int32. They must be
+        writable, C-contiguous, and must not overlap ``X`` or each other.
     return_sorted : bool, default=True
-        Sort every row by distance, nearest first, as in
-        :meth:`gputree.KDTree.query`. Otherwise the neighbors of a row come
-        in an unspecified order, which is slightly faster.
+        Sort every row by squared distance (equal distances stay in tree
+        order), as in :meth:`gputree.KDTree.query`. Otherwise the neighbors of
+        a row come in an unspecified order, which is slightly faster.
     walk : {"auto", "stack", "warp"}, default="auto"
-        As in :meth:`gputree.KDTree.query`.
+        As in :meth:`gputree.KDTree.query` (``"warp"`` supports ``k <= 64``).
 
     Returns
     -------
@@ -131,8 +158,22 @@ def device_query(
         As in :meth:`gputree.KDTree.query`: **squared** distances, original
         indices and the number found. Convert with ``cupy.asarray`` or
         ``torch.as_tensor`` without copying.
+
+    Raises
+    ------
+    TypeError
+        If ``tree`` is not a gputree tree, ``k`` is not an integer, or ``out``
+        elements are not CUDA arrays.
+    ValueError
+        If ``k < 1``, ``p != 2``, ``eps < 0``, ``distance_upper_bound`` is
+        NaN, ``walk`` is invalid (or ``"warp"`` with ``k > 64``), or ``out``
+        has wrong length, shape, dtype, contiguity, writability or overlaps.
+
+    Notes
+    -----
+    Work runs asynchronously on ``stream`` without synchronizing the host.
     """
-    engine = tree._engine
+    engine = _engine_of(tree)
     k = check_positive_int(k, "k")
     p = check_p(p)
     check_eps(eps)
@@ -140,42 +181,79 @@ def device_query(
     stream = engine.use_stream(stream)
     queries = _device_queries(engine, X, stream)
     return engine.nearest(
-        queries, k, bound, sort=return_sorted, walk=walk, stream=stream, out=out
+        queries, k, bound, sort=bool(return_sorted), walk=walk, stream=stream, out=out
     )
 
 
+@overload
 def device_query_radius(
-    tree,
-    X,
-    r,
-    p=2.0,
-    eps=0.0,
+    tree: TreeAdapter,
+    X: ArrayLike | Any,
+    r: float | ArrayLike | Any,
+    p: float = 2.0,
+    eps: float = 0.0,
     *,
-    stream=None,
-    offsets=None,
-    indices=None,
-    return_sorted=False,
-    walk="auto",
-    return_distance=False,
-    distances=None,
-):
+    stream: Any = None,
+    offsets: Any = None,
+    indices: Any = None,
+    return_sorted: RadiusSort = False,
+    walk: Walk = "auto",
+    return_distance: Literal[False] = False,
+    distances: None = None,
+) -> tuple[Any, Any, Any]: ...
+
+
+@overload
+def device_query_radius(
+    tree: TreeAdapter,
+    X: ArrayLike | Any,
+    r: float | ArrayLike | Any,
+    p: float = 2.0,
+    eps: float = 0.0,
+    *,
+    stream: Any = None,
+    offsets: Any = None,
+    indices: Any = None,
+    return_sorted: RadiusSort = False,
+    walk: Walk = "auto",
+    return_distance: Literal[True] = ...,
+    distances: Any = None,
+) -> tuple[Any, Any, Any, Any]: ...
+
+
+def device_query_radius(
+    tree: TreeAdapter,
+    X: ArrayLike | Any,
+    r: float | ArrayLike | Any,
+    p: float = 2.0,
+    eps: float = 0.0,
+    *,
+    stream: Any = None,
+    offsets: Any = None,
+    indices: Any = None,
+    return_sorted: RadiusSort = False,
+    walk: Walk = "auto",
+    return_distance: bool = False,
+    distances: Any = None,
+) -> tuple[Any, Any, Any] | tuple[Any, Any, Any, Any]:
     """Find every point within ``r`` of each query and return CSR arrays on the GPU.
 
     Parameters
     ----------
-    tree : gputree tree
+    tree : gputree.KDTree or gputree.sklearn.KDTree
         The tree.
     X : array_like or CUDA array
         Query points, read as rows of ``m`` coordinates and converted to
         float32.
-    r : float or floating array_like
+    r : float or floating array_like or CUDA array
         Radius, or one radius per query; the magnitude is used for ``p == 2``.
     p, eps
         As in :meth:`gputree.KDTree.query_radius`.
     stream : optional
         Stream for all work.
     offsets : CUDA array of int32, shape (q + 1,), optional
-        Caller-owned offsets.
+        Caller-owned offsets (writable, C-contiguous, disjoint from other
+        inputs and outputs).
     indices : CUDA array of int32, optional
         Caller-owned output. Supplying it avoids reading the result size on
         the host. If it is too small, it is left untouched; ``offsets`` stays
@@ -199,7 +277,7 @@ def device_query_radius(
     -------
     distances : numba.cuda.devicearray.DeviceNDArray of float32
         The **squared** distance of every match, in the order of
-        ``indices``. Returned first, only when ``return_distance``.
+        ``indices``. Returned first, only when ``return_distance`` is True.
     indices : numba.cuda.devicearray.DeviceNDArray of int32
         Original indices of the matches, query after query.
     counts : numba.cuda.devicearray.DeviceNDArray of int32, shape (q,)
@@ -208,6 +286,25 @@ def device_query_radius(
         Matches of query ``i`` are ``indices[offsets[i]:offsets[i + 1]]``;
         ``offsets[-1]`` is the total number of matches.
 
+    Raises
+    ------
+    TypeError
+        If ``tree`` is not a gputree tree, ``X`` / ``r`` have invalid element
+        types, or caller buffers are not CUDA arrays.
+    ValueError
+        If ``p != 2``, ``eps < 0``, ``return_sorted`` or ``walk`` is invalid,
+        ``distances`` is supplied without ``return_distance`` and ``indices``,
+        or buffer shapes/dtypes/overlaps are invalid.
+    OverflowError
+        If the total number of matches exceeds ``2**31 - 2`` (checked when
+        allocating ``indices``).
+
+    Notes
+    -----
+    Fully asynchronous on ``stream`` when ``indices`` is provided; otherwise
+    synchronizes ``stream`` once to read the total match count and allocate
+    the output arrays.
+
     See Also
     --------
     device_query_length : Only the counts, without listing the matches.
@@ -215,7 +312,7 @@ def device_query_radius(
     order = check_radius_order(return_sorted)
     if distances is not None and not (return_distance and indices is not None):
         raise ValueError("a distances buffer needs return_distance and indices")
-    engine = tree._engine
+    engine = _engine_of(tree)
     p = check_p(p)
     check_eps(eps)
     stream = engine.use_stream(stream)
@@ -237,7 +334,16 @@ def device_query_radius(
     return indices, counts, offsets
 
 
-def device_query_length(tree, X, r, p=2.0, eps=0.0, *, stream=None, walk="auto"):
+def device_query_length(
+    tree: TreeAdapter,
+    X: ArrayLike | Any,
+    r: float | ArrayLike | Any,
+    p: float = 2.0,
+    eps: float = 0.0,
+    *,
+    stream: Any = None,
+    walk: Walk = "auto",
+) -> Any:
     """Count the points within ``r`` of each query and keep the counts on the GPU.
 
     The same search as :func:`device_query_radius` without listing the
@@ -252,8 +358,17 @@ def device_query_length(tree, X, r, p=2.0, eps=0.0, *, stream=None, walk="auto")
     -------
     counts : numba.cuda.devicearray.DeviceNDArray of int32, shape (q,)
         The number of matches of every query.
+
+    Raises
+    ------
+    TypeError, ValueError
+        On invalid inputs, as in :func:`device_query_radius`.
+
+    Notes
+    -----
+    Work runs asynchronously on ``stream`` without synchronizing the host.
     """
-    engine = tree._engine
+    engine = _engine_of(tree)
     p = check_p(p)
     check_eps(eps)
     stream = engine.use_stream(stream)

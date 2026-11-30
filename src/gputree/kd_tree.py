@@ -1,9 +1,14 @@
 """The numba-kdtree compatible tree, usable from Python and ``@njit`` code."""
 
 from math import inf
+from typing import Any, Literal, overload
+
+import numpy as np
+from numpy.typing import ArrayLike, NDArray
 
 from ._adapter import TreeAdapter
 from ._engine import Engine
+from ._rows import Rows
 from ._validation import (
     as_queries,
     as_radii,
@@ -14,6 +19,11 @@ from ._validation import (
     check_upper_bound,
     is_device_array,
 )
+
+Walk = Literal["auto", "stack", "warp"]
+RadiusSort = bool | Literal["index", "distance"]
+FloatArray = NDArray[np.float32]
+IntArray = NDArray[np.int32]
 
 
 class KDTree(TreeAdapter):
@@ -30,9 +40,20 @@ class KDTree(TreeAdapter):
         and every query, radius and distance is float32; indices and counts
         are int32.
 
+    Raises
+    ------
+    TypeError
+        If ``data`` has boolean, complex or non-numeric elements.
+    ValueError
+        If ``data`` is not 2-D, has zero columns, or contains non-finite
+        coordinates (including values that overflow float32).
+    OverflowError
+        If ``data`` has more than ``2**31 - 1`` points.
+
     See Also
     --------
     gputree.sklearn.KDTree : The same tree with scikit-learn's interface.
+    gputree.cuda : Device-resident queries and CUDA kernel device functions.
 
     Notes
     -----
@@ -56,35 +77,38 @@ class KDTree(TreeAdapter):
     array([[0., 1.]], dtype=float32)
     """
 
-    def __init__(self, data):
+    def __init__(self, data: ArrayLike | Any) -> None:
         """Build the tree; see the class docstring for the parameters."""
         self._engine = Engine(data)
 
     @property
-    def data(self):
-        """ndarray, shape (n, m): the indexed points in their original order."""
+    def data(self) -> FloatArray:
+        """ndarray of float32, shape (n, m): cached indexed points in original order.
+
+        Do not mutate the returned array in place.
+        """
         return self._engine.data
 
     @property
-    def idx(self):
+    def idx(self) -> IntArray:
         """ndarray of int32, shape (n,): the original index of every stored point."""
         return self._engine.host_arrays()[1].copy()
 
     @property
-    def size(self):
+    def size(self) -> int:
         """int: the number of indexed points."""
         return self._engine.n
 
     def query(
         self,
-        X,
-        k=1,
-        p=2.0,
-        eps=0.0,
-        distance_upper_bound=inf,
-        return_sorted=True,
-        walk="auto",
-    ):
+        X: ArrayLike | Any,
+        k: int = 1,
+        p: float = 2.0,
+        eps: float = 0.0,
+        distance_upper_bound: float = inf,
+        return_sorted: bool = True,
+        walk: Walk = "auto",
+    ) -> tuple[FloatArray, IntArray, IntArray]:
         """Find the ``k`` nearest neighbors of every query point.
 
         Parameters
@@ -101,23 +125,36 @@ class KDTree(TreeAdapter):
         distance_upper_bound : float, default=inf
             Return only neighbors strictly closer than this.
         return_sorted : bool, default=True
-            Sort every row by distance, then original index. Otherwise the
-            neighbors of a row come in an unspecified order, which is faster.
+            Sort every row by squared distance (equal distances stay in tree
+            order). Otherwise the neighbors of a row come in an unspecified
+            order, which is faster.
         walk : {"auto", "stack", "warp"}, default="auto"
             How the search walks the tree: one thread per query (``"stack"``)
-            or one warp per query (``"warp"``, which serves ``k <= 32``; a
-            larger ``k`` raises ``ValueError``). ``"auto"`` picks one from the
-            tree's size and dimension and from ``k`` (see the README).
+            or one warp per query (``"warp"``, supporting ``k <= 64``; a
+            larger ``k`` raises ``ValueError``). ``"auto"`` picks ``"stack"``
+            for ``k > 64``, ``"warp"`` for small batches (``<= 4,096``
+            queries) or heavy trees (``m >= 5`` or ``n >= 2**21``, except
+            large ``k = 1`` batches on light-count 5D+ trees), and ``"warp"``
+            for ``16 <= k <= 64`` on light trees.
 
         Returns
         -------
-        distances : ndarray, shape (queries, k)
-            float32 **squared** distances; ``inf`` for missing neighbors.
+        distances : ndarray of float32, shape (queries, k)
+            **Squared** distances; ``inf`` for missing neighbors.
         indices : ndarray of int32, shape (queries, k)
-            Original indices; ``-1`` for missing neighbors. Equal distances come
-            in tree order.
+            Original indices; ``-1`` for missing neighbors. Equal distances
+            come in tree order.
         counts : ndarray of int32, shape (queries,)
             Number of neighbors found.
+
+        Raises
+        ------
+        TypeError
+            If ``k`` is not an integer or ``X`` has invalid element types.
+        ValueError
+            If ``k < 1``, ``p != 2``, ``eps < 0``, ``distance_upper_bound`` is
+            NaN, ``walk`` is invalid (or ``"warp"`` with ``k > 64``), or ``X``
+            has an incompatible shape or non-finite host values.
         """
         k = check_positive_int(k, "k")
         p = check_p(p)
@@ -131,34 +168,58 @@ class KDTree(TreeAdapter):
 
     def query_parallel(
         self,
-        X,
-        k=1,
-        p=2.0,
-        eps=0.0,
-        distance_upper_bound=inf,
-        return_sorted=True,
-        walk="auto",
-    ):
+        X: ArrayLike | Any,
+        k: int = 1,
+        p: float = 2.0,
+        eps: float = 0.0,
+        distance_upper_bound: float = inf,
+        return_sorted: bool = True,
+        walk: Walk = "auto",
+    ) -> tuple[FloatArray, IntArray, IntArray]:
         """Same as :meth:`query`; every query runs in parallel."""
         return self.query(X, k, p, eps, distance_upper_bound, return_sorted, walk)
 
+    @overload
     def query_radius(
         self,
-        X,
-        r,
-        p=2.0,
-        eps=0.0,
-        return_sorted=False,
-        walk="auto",
-        return_distance=False,
-    ):
+        X: ArrayLike | Any,
+        r: float | ArrayLike | Any,
+        p: float = 2.0,
+        eps: float = 0.0,
+        return_sorted: RadiusSort = False,
+        walk: Walk = "auto",
+        return_distance: Literal[False] = False,
+    ) -> tuple[Rows, IntArray]: ...
+
+    @overload
+    def query_radius(
+        self,
+        X: ArrayLike | Any,
+        r: float | ArrayLike | Any,
+        p: float = 2.0,
+        eps: float = 0.0,
+        return_sorted: RadiusSort = False,
+        walk: Walk = "auto",
+        return_distance: Literal[True] = ...,
+    ) -> tuple[Rows, Rows, IntArray]: ...
+
+    def query_radius(
+        self,
+        X: ArrayLike | Any,
+        r: float | ArrayLike | Any,
+        p: float = 2.0,
+        eps: float = 0.0,
+        return_sorted: RadiusSort = False,
+        walk: Walk = "auto",
+        return_distance: bool = False,
+    ) -> tuple[Rows, IntArray] | tuple[Rows, Rows, IntArray]:
         """Find every point within distance ``r`` of each query point.
 
         Parameters
         ----------
         X : array_like or CUDA array
             Query points, read and converted as in :meth:`query`.
-        r : float or array_like
+        r : float or floating array_like or CUDA array
             Radius, or one radius per query. The magnitude is used for
             ``p == 2``.
         p : float, default=2.0
@@ -172,8 +233,9 @@ class KDTree(TreeAdapter):
             distances by original index. Sorting runs on the GPU.
         walk : {"auto", "stack", "warp"}, default="auto"
             How the search walks the tree: one thread per query (``"stack"``)
-            or one warp per query (``"warp"``). ``"auto"`` picks one from the
-            tree's size and dimension (see the README).
+            or one warp per query (``"warp"``). ``"auto"`` chooses ``"warp"``
+            for heavy trees (``m >= 5`` or ``n >= 2**21``) and ``"stack"``
+            otherwise.
         return_distance : bool, default=False
             Also return the squared distance of every match.
 
@@ -181,13 +243,25 @@ class KDTree(TreeAdapter):
         -------
         distances : gputree.Rows of float32
             The **squared** distances of the matches, row by row in the order
-            of ``indices``. Returned first, only when ``return_distance``.
+            of ``indices``. Returned first, only when ``return_distance`` is
+            True.
         indices : gputree.Rows of int32
             An ``(n,)`` sequence with one 1-D array per query: the original
             indices within the radius. ``indices[i]`` is a view of one flat
             array (``indices.values``) cut at ``indices.offsets``.
         counts : ndarray of int32, shape (n,)
             The number of matches of every query.
+
+        Raises
+        ------
+        TypeError
+            If ``X`` or ``r`` has invalid element types (e.g., booleans,
+            complex numbers, or non-floating radius arrays).
+        ValueError
+            If ``p != 2``, ``eps < 0``, ``return_sorted`` or ``walk`` is
+            invalid, or ``X`` / ``r`` shapes are incompatible.
+        OverflowError
+            If the total number of matches exceeds ``2**31 - 2``.
 
         See Also
         --------
@@ -206,20 +280,51 @@ class KDTree(TreeAdapter):
             distances=bool(return_distance),
         )
 
+    @overload
     def query_radius_parallel(
         self,
-        X,
-        r,
-        p=2.0,
-        eps=0.0,
-        return_sorted=False,
-        walk="auto",
-        return_distance=False,
-    ):
+        X: ArrayLike | Any,
+        r: float | ArrayLike | Any,
+        p: float = 2.0,
+        eps: float = 0.0,
+        return_sorted: RadiusSort = False,
+        walk: Walk = "auto",
+        return_distance: Literal[False] = False,
+    ) -> tuple[Rows, IntArray]: ...
+
+    @overload
+    def query_radius_parallel(
+        self,
+        X: ArrayLike | Any,
+        r: float | ArrayLike | Any,
+        p: float = 2.0,
+        eps: float = 0.0,
+        return_sorted: RadiusSort = False,
+        walk: Walk = "auto",
+        return_distance: Literal[True] = ...,
+    ) -> tuple[Rows, Rows, IntArray]: ...
+
+    def query_radius_parallel(
+        self,
+        X: ArrayLike | Any,
+        r: float | ArrayLike | Any,
+        p: float = 2.0,
+        eps: float = 0.0,
+        return_sorted: RadiusSort = False,
+        walk: Walk = "auto",
+        return_distance: bool = False,
+    ) -> tuple[Rows, IntArray] | tuple[Rows, Rows, IntArray]:
         """Same as :meth:`query_radius`; every query runs in parallel."""
         return self.query_radius(X, r, p, eps, return_sorted, walk, return_distance)
 
-    def query_length(self, X, r, p=2.0, eps=0.0, walk="auto"):
+    def query_length(
+        self,
+        X: ArrayLike | Any,
+        r: float | ArrayLike | Any,
+        p: float = 2.0,
+        eps: float = 0.0,
+        walk: Walk = "auto",
+    ) -> IntArray:
         """Count the points within distance ``r`` of each query point.
 
         The same search as :meth:`query_radius` without listing the matches,
@@ -234,6 +339,11 @@ class KDTree(TreeAdapter):
         -------
         counts : ndarray of int32, shape (n,)
             The number of matches of every query.
+
+        Raises
+        ------
+        TypeError, ValueError
+            On invalid inputs, as in :meth:`query_radius`.
         """
         p = check_p(p)
         check_eps(eps)
@@ -242,5 +352,8 @@ class KDTree(TreeAdapter):
         counts = self._engine.radius_counts(queries, radii, walk=walk)
         return self._host_result(counts)[0]
 
+
 KDTreeType = KDTree
 """Alias kept for numba-kdtree compatibility and version 1 pickles."""
+
+__all__ = ["KDTree", "KDTreeType"]

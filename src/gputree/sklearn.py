@@ -1,12 +1,14 @@
 """A GPU tree with the interface of :class:`sklearn.neighbors.KDTree`."""
 
 from math import inf
+from typing import Any, Literal, overload
 
 import numpy as np
+from numpy.typing import ArrayLike, NDArray
 
 from ._adapter import TreeAdapter
-from ._device import as_host
 from ._engine import Engine
+from ._rows import Rows
 from ._validation import (
     as_queries,
     as_radii,
@@ -14,6 +16,11 @@ from ._validation import (
     check_positive_int,
     is_device_array,
 )
+
+Walk = Literal["auto", "stack", "warp"]
+FloatArray = NDArray[np.float32]
+IntArray = NDArray[np.int32]
+ObjectArray = NDArray[np.object_]
 
 _METRIC_NORMS = {
     "euclidean": 2.0,
@@ -26,7 +33,7 @@ _METRIC_NORMS = {
 }
 
 
-def _metric_norm(metric, p):
+def _metric_norm(metric: str, p: float) -> float:
     """Return the Minkowski norm of a scikit-learn metric name."""
     if metric in ("minkowski", "p"):
         return check_p(p)
@@ -37,8 +44,8 @@ def _metric_norm(metric, p):
     return check_p(_METRIC_NORMS[metric])
 
 
-def _object_rows(rows):
-    """Return :class:`~gputree._rows.Rows` as an object array of NumPy arrays."""
+def _object_rows(rows: Rows) -> ObjectArray:
+    """Return :class:`gputree.Rows` as an object array of NumPy arrays."""
     result = np.empty(len(rows), dtype=object)
     for position, row in enumerate(rows):
         result[position] = row
@@ -48,7 +55,8 @@ def _object_rows(rows):
 class KDTree(TreeAdapter):
     """Exact k-d tree on an NVIDIA GPU with scikit-learn's interface.
 
-    Follows :class:`sklearn.neighbors.KDTree`.
+    Follows :class:`sklearn.neighbors.KDTree`. Does not require scikit-learn
+    to be installed.
 
     Parameters
     ----------
@@ -59,31 +67,36 @@ class KDTree(TreeAdapter):
     metric : str, default="minkowski"
         One of :attr:`valid_metrics`. Only the Euclidean norm is supported for
         now: ``"euclidean"``, ``"l2"``, or ``"minkowski"`` and ``"p"`` with
-        ``p = 2``; the others raise ``ValueError``.
+        ``p = 2``; other metrics raise ``ValueError``.
     **kwargs
         ``p`` for the Minkowski metric (default 2).
 
     Attributes
     ----------
-    data : ndarray, shape (n_samples, n_features)
-        The indexed points.
+    data : ndarray of float32, shape (n_samples, n_features)
+        Cached indexed points in original order (do not mutate).
+    metric : str
+        Selected metric name.
+    p : float
+        Minkowski norm order (always ``2.0``).
     valid_metrics : tuple of str
         Supported metric names.
+
+    Raises
+    ------
+    TypeError
+        If unexpected keyword arguments are given or ``X`` has invalid types.
+    ValueError
+        If ``metric`` or ``p`` is unsupported, or ``X`` is invalid.
+    OverflowError
+        If ``X`` has more than ``2**31 - 1`` points.
     """
 
-    valid_metrics = (
-        "euclidean",
-        "l2",
-        "minkowski",
-        "p",
-        "manhattan",
-        "cityblock",
-        "l1",
-        "chebyshev",
-        "infinity",
-    )
+    valid_metrics: tuple[str, ...] = ("euclidean", "l2", "minkowski", "p")
 
-    def __init__(self, X, metric="minkowski", **kwargs):
+    def __init__(
+        self, X: ArrayLike | Any, metric: str = "minkowski", **kwargs: Any
+    ) -> None:
         """Build the tree; see the class docstring for the parameters."""
         p = kwargs.pop("p", 2)
         if kwargs:
@@ -92,12 +105,27 @@ class KDTree(TreeAdapter):
         self.p = _metric_norm(metric, p)
         self._engine = Engine(X)
 
+    def __getstate__(self) -> tuple[str, float, Any]:
+        """Return the metric, norm and engine state for pickling."""
+        return self.metric, self.p, self._engine.__getstate__()
+
+    def __setstate__(self, state: Any) -> None:
+        """Restore the tree from pickle state."""
+        if len(state) == 3 and isinstance(state[0], str):
+            self.metric, self.p, engine_state = state
+        else:
+            self.metric, self.p, engine_state = "minkowski", 2.0, state
+        super().__setstate__(engine_state)
+
     @property
-    def data(self):
-        """ndarray, shape (n_samples, n_features): the indexed points."""
+    def data(self) -> FloatArray:
+        """ndarray of float32, shape (n_samples, n_features): cached indexed points.
+
+        Do not mutate the returned array in place.
+        """
         return self._engine.data
 
-    def _queries(self, X):
+    def _queries(self, X: ArrayLike | Any) -> Any:
         """Return validated 2-D query points."""
         queries, batch_shape = as_queries(X, self._engine.m, flatten=False)
         if len(batch_shape) != 1:
@@ -106,21 +134,45 @@ class KDTree(TreeAdapter):
             )
         return queries
 
+    @overload
     def query(
         self,
-        X,
-        k=1,
-        return_distance=True,
-        dualtree=False,
-        breadth_first=False,
-        sort_results=True,
-        walk="auto",
-    ):
+        X: ArrayLike | Any,
+        k: int = 1,
+        return_distance: Literal[True] = True,
+        dualtree: bool = False,
+        breadth_first: bool = False,
+        sort_results: bool = True,
+        walk: Walk = "auto",
+    ) -> tuple[FloatArray, IntArray]: ...
+
+    @overload
+    def query(
+        self,
+        X: ArrayLike | Any,
+        k: int = 1,
+        return_distance: Literal[False] = ...,
+        dualtree: bool = False,
+        breadth_first: bool = False,
+        sort_results: bool = True,
+        walk: Walk = "auto",
+    ) -> IntArray: ...
+
+    def query(
+        self,
+        X: ArrayLike | Any,
+        k: int = 1,
+        return_distance: bool = True,
+        dualtree: bool = False,
+        breadth_first: bool = False,
+        sort_results: bool = True,
+        walk: Walk = "auto",
+    ) -> tuple[FloatArray, IntArray] | IntArray:
         """Query the tree for the ``k`` nearest neighbors.
 
         Parameters
         ----------
-        X : array_like, shape (n_queries, n_features)
+        X : array_like or CUDA array, shape (n_queries, n_features)
             Query points.
         k : int, default=1
             Number of neighbors, at most the number of indexed points.
@@ -129,8 +181,9 @@ class KDTree(TreeAdapter):
         dualtree, breadth_first : bool, default=False
             Accepted for compatibility.
         sort_results : bool, default=True
-            Sort every row by distance, then index. Otherwise the neighbors of
-            a row come in an unspecified order, which is faster.
+            Sort every row by squared distance (equal distances stay in tree
+            order). Otherwise the neighbors of a row come in an unspecified
+            order, which is faster.
         walk : {"auto", "stack", "warp"}, default="auto"
             How the search walks the tree, as in :meth:`gputree.KDTree.query`.
 
@@ -140,6 +193,14 @@ class KDTree(TreeAdapter):
             **Squared** distances, returned when ``return_distance`` is True.
         indices : ndarray of int32, shape (n_queries, k)
             Equal distances come in tree order.
+
+        Raises
+        ------
+        TypeError
+            If ``k`` is not an integer or ``X`` has invalid types.
+        ValueError
+            If ``k < 1``, ``k > len(self.data)``, ``walk`` is invalid, or
+            ``X`` is not a valid 2-D array of width ``n_features``.
         """
         k = check_positive_int(k, "k")
         if k > self._engine.n:
@@ -153,29 +214,65 @@ class KDTree(TreeAdapter):
         )
         return (distances, indices) if return_distance else indices
 
+    @overload
     def query_radius(
         self,
-        X,
-        r,
-        return_distance=False,
-        count_only=False,
-        sort_results=False,
-        walk="auto",
-    ):
+        X: ArrayLike | Any,
+        r: float | ArrayLike | Any,
+        return_distance: Literal[False] = False,
+        count_only: Literal[True] = ...,
+        sort_results: Literal[False] = False,
+        walk: Walk = "auto",
+    ) -> IntArray: ...
+
+    @overload
+    def query_radius(
+        self,
+        X: ArrayLike | Any,
+        r: float | ArrayLike | Any,
+        return_distance: Literal[False] = False,
+        count_only: Literal[False] = False,
+        sort_results: Literal[False] = False,
+        walk: Walk = "auto",
+    ) -> ObjectArray: ...
+
+    @overload
+    def query_radius(
+        self,
+        X: ArrayLike | Any,
+        r: float | ArrayLike | Any,
+        return_distance: Literal[True] = ...,
+        count_only: Literal[False] = False,
+        sort_results: bool = False,
+        walk: Walk = "auto",
+    ) -> tuple[ObjectArray, ObjectArray]: ...
+
+    def query_radius(
+        self,
+        X: ArrayLike | Any,
+        r: float | ArrayLike | Any,
+        return_distance: bool = False,
+        count_only: bool = False,
+        sort_results: bool = False,
+        walk: Walk = "auto",
+    ) -> IntArray | ObjectArray | tuple[ObjectArray, ObjectArray]:
         """Find the points within distance ``r`` of each query point.
 
         Parameters
         ----------
-        X : array_like, shape (n_queries, n_features)
+        X : array_like or CUDA array, shape (n_queries, n_features)
             Query points.
-        r : float or array_like of shape (n_queries,)
-            Radius of each query.
+        r : float or floating array_like or CUDA array, shape (n_queries,)
+            Radius of each query. Negative radii match no points, following
+            scikit-learn.
         return_distance : bool, default=False
             Also return the distances.
         count_only : bool, default=False
             Return only the number of matches.
         sort_results : bool, default=False
-            Sort each row by distance, then index. Requires ``return_distance``.
+            Sort each row by squared distance, then original index. Requires
+            ``return_distance=True``. When False, matches in each row are
+            ordered by original index.
         walk : {"auto", "stack", "warp"}, default="auto"
             How the search walks the tree, as in
             :meth:`gputree.KDTree.query_radius`.
@@ -185,10 +282,21 @@ class KDTree(TreeAdapter):
         counts : ndarray of int32, shape (n_queries,)
             When ``count_only`` is True.
         indices : ndarray of object, shape (n_queries,)
-            Arrays of matching indices.
+            1-D int32 arrays of matching indices.
         distances : ndarray of object, shape (n_queries,)
-            Arrays of **squared** distances, returned after ``indices`` when
-            ``return_distance`` is True.
+            1-D float32 arrays of **squared** distances, returned after
+            ``indices`` when ``return_distance`` is True.
+
+        Raises
+        ------
+        TypeError
+            If ``X`` or ``r`` has invalid element types.
+        ValueError
+            If ``count_only`` and ``return_distance`` are both True,
+            ``sort_results`` is True without ``return_distance``, ``walk`` is
+            invalid, or ``X`` / ``r`` shapes are invalid.
+        OverflowError
+            If the total number of matches exceeds ``2**31 - 2``.
         """
         if count_only and return_distance:
             raise ValueError("count_only and return_distance cannot both be true")
@@ -204,7 +312,7 @@ class KDTree(TreeAdapter):
         )
         if count_only:
             counts = self._engine.radius_counts(queries, radii, walk=walk)
-            return as_host(counts)
+            return self._host_result(counts)[0]
         found = self._engine.radius_rows(
             queries,
             radii,
@@ -216,3 +324,6 @@ class KDTree(TreeAdapter):
             return _object_rows(found[0])
         distances, indices, _ = found
         return _object_rows(indices), _object_rows(distances)
+
+
+__all__ = ["KDTree"]

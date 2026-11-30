@@ -38,6 +38,9 @@ Changelog = "https://github.com/AsierLambarri/gputree/blob/main/CHANGELOG.md"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+gputree = ["py.typed"]
+
 [tool.ruff]
 line-length = 88
 target-version = "py312"
