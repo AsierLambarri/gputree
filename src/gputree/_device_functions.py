@@ -20,6 +20,7 @@ shape is computed from the number of points at every call.
 """
 
 import math
+from typing import Any, NoReturn
 
 from numba import cuda, float32, int32, int64, types
 from numba.core.errors import TypingError
@@ -43,7 +44,7 @@ from ._stack_search import (
 # Stubs -----------------------------------------------------------------------------
 
 
-def _device_function(name):
+def _device_function(name: str) -> NoReturn:
     """Raise the error of a device function called from Python."""
     raise TypeError(
         f"gputree.cuda.{name} is a device function: call it from a "
@@ -51,21 +52,25 @@ def _device_function(name):
     )
 
 
-def nearest(view, point, distance_upper_bound=math.inf):
+def nearest(
+    view: Any, point: Any, distance_upper_bound: float = math.inf
+) -> tuple[float, int]:
     """Return the nearest point to ``point`` as ``(squared distance, index)``.
 
     A device function for ``@numba.cuda.jit`` kernels, run by one thread. It
-    uses the stack walk of :func:`gputree.cuda.device_query` and returns the
-    same result as ``device_query(tree, point[None], k=1, walk="stack")``.
+    uses the stack walk of :func:`gputree.cuda.device_query`, ranks candidates
+    by float32 squared Euclidean distance, and returns the same result as
+    ``device_query(tree, point[None], k=1, walk="stack")``.
 
     Parameters
     ----------
-    view : DeviceView
-        The tree. Its type must carry the dimension, see :class:`DeviceView`.
+    view : gputree.cuda.DeviceView
+        The tree. Its type must carry the dimension; see
+        :class:`gputree.cuda.DeviceView`.
     point : array, shape (m,)
         Query coordinates: a row of a global array or a local array, of
         any real dtype. They are converted to the tree's dtype.
-    distance_upper_bound : float, optional
+    distance_upper_bound : float, default=math.inf
         Return only a point strictly closer than this. The default accepts
         every point. Its magnitude is used.
 
@@ -96,19 +101,27 @@ def nearest(view, point, distance_upper_bound=math.inf):
     _device_function("nearest")
 
 
-def nearest_k(view, point, distances, indices, distance_upper_bound=math.inf):
+def nearest_k(
+    view: Any,
+    point: Any,
+    distances: Any,
+    indices: Any,
+    distance_upper_bound: float = math.inf,
+) -> int:
     """Find the ``k`` nearest points to ``point``, with ``k = len(distances)``.
 
     A device function for ``@numba.cuda.jit`` kernels, run by one thread. It
-    uses the stack walk of :func:`gputree.cuda.device_query` and fills the
-    row that ``device_query(tree, point[None], k=k, walk="stack")`` returns.
-    ``k`` is not limited: the heap of candidates lives in ``distances`` and
+    uses the stack walk of :func:`gputree.cuda.device_query`, ranks candidates
+    by float32 squared Euclidean distance, and fills the row that
+    ``device_query(tree, point[None], k=k, walk="stack")`` returns. ``k`` is
+    not limited: the heap of candidates lives in ``distances`` and
     ``indices``.
 
     Parameters
     ----------
-    view : DeviceView
-        The tree. Its type must carry the dimension, see :class:`DeviceView`.
+    view : gputree.cuda.DeviceView
+        The tree. Its type must carry the dimension; see
+        :class:`gputree.cuda.DeviceView`.
     point : array, shape (m,)
         Query coordinates, as in :func:`nearest`.
     distances : float32 array, shape (k,)
@@ -119,7 +132,7 @@ def nearest_k(view, point, distances, indices, distance_upper_bound=math.inf):
         hold ``-1``. Equal distances are ordered by the position in the tree.
         Both arrays are used as scratch space, so they must not alias each
         other or ``point``; if they differ in length, ``k`` is the shorter.
-    distance_upper_bound : float, optional
+    distance_upper_bound : float, default=math.inf
         Return only points strictly closer than this. Its magnitude is used.
 
     Returns
@@ -137,10 +150,9 @@ def nearest_k(view, point, distances, indices, distance_upper_bound=math.inf):
 
     Notes
     -----
-    ``device_query`` answers ``k = 1`` with the closest-point search, which
-    keeps the first of several equal distances it meets, not the heap of
-    ``nearest_k``. The two agree on distances; among tied points, use
-    :func:`nearest` to match ``device_query(..., k=1)``.
+    For ``k = 1``, :func:`nearest` and ``nearest_k`` both break equal
+    distances by smallest tree row and agree with ``device_query(..., k=1)``;
+    :func:`nearest` is faster because it avoids heap bookkeeping.
 
     Examples
     --------
@@ -157,7 +169,7 @@ def nearest_k(view, point, distances, indices, distance_upper_bound=math.inf):
     _device_function("nearest_k")
 
 
-def radius_count(view, point, r):
+def radius_count(view: Any, point: Any, r: float) -> int:
     """Return the number of points within distance ``r`` of ``point``.
 
     A device function for ``@numba.cuda.jit`` kernels, run by one thread. It
@@ -166,8 +178,9 @@ def radius_count(view, point, r):
 
     Parameters
     ----------
-    view : DeviceView
-        The tree. Its type must carry the dimension, see :class:`DeviceView`.
+    view : gputree.cuda.DeviceView
+        The tree. Its type must carry the dimension; see
+        :class:`gputree.cuda.DeviceView`.
     point : array, shape (m,)
         Query coordinates, as in :func:`nearest`.
     r : float
@@ -185,11 +198,26 @@ def radius_count(view, point, r):
         If called from Python.
     numba.core.errors.TypingError
         At compile time, if the type of ``view`` carries no dimension.
+
+    Examples
+    --------
+    >>> @cuda.jit(extensions=[gpu.tree_argument])
+    ... def kernel(tree, queries, r, counts):
+    ...     i = cuda.grid(1)
+    ...     if i < queries.shape[0]:
+    ...         counts[i] = gpu.radius_count(tree, queries[i], r)
     """
     _device_function("radius_count")
 
 
-def radius_next(view, point, r, node=0, previous=-1, row=0):
+def radius_next(
+    view: Any,
+    point: Any,
+    r: float,
+    node: int = 0,
+    previous: int = -1,
+    row: int = 0,
+) -> tuple[int, int, int, int]:
     """Return the next point within ``r`` of ``point`` and the walk's state.
 
     A device function for ``@numba.cuda.jit`` kernels, run by one thread. It
@@ -201,14 +229,19 @@ def radius_next(view, point, r, node=0, previous=-1, row=0):
 
     Parameters
     ----------
-    view : DeviceView
-        The tree. Its type must carry the dimension, see :class:`DeviceView`.
+    view : gputree.cuda.DeviceView
+        The tree. Its type must carry the dimension; see
+        :class:`gputree.cuda.DeviceView`.
     point : array, shape (m,)
         Query coordinates, as in :func:`nearest`.
     r : float
         Radius, as in :func:`radius_count`.
-    node, previous, row : int, optional
-        The state returned by the previous call.
+    node : int, default=0
+        Tree node returned by the previous call (``0`` to start).
+    previous : int, default=-1
+        Previous tree node returned by the previous call (``-1`` to start).
+    row : int, default=0
+        Next row inside the current bucket (``0`` to start).
 
     Returns
     -------
@@ -388,9 +421,15 @@ def _nearest_k(view, point, distances, indices, distance_upper_bound=math.inf):
         heap = (distances, indices)
         limit = float32(distance_upper_bound)
         cutoff = limit * limit
+        if not (cutoff > float32(0.0)):
+            for rank in range(k):
+                distances[rank] = float32(math.inf)
+                indices[rank] = int32(-1)
+            return int32(0)
         empty = _encode(cutoff, int32(-1))
         for slot in range(k):
             _store_pair(heap, slot, empty)
+        values[0] = cutoff
         rows[1] = k
         traverse(
             query,
@@ -411,12 +450,13 @@ def _nearest_k(view, point, distances, indices, distance_upper_bound=math.inf):
         )
         _sort_pair_heap(heap, k)
         # Read the entries out in order; points at a finite bound do not count.
+        infinite = abs(distance_upper_bound) == math.inf
         found = 0
         for slot in range(k):
             key = _load_pair(heap, slot)
             row = _decode_row(key)
             squared = _decode_squared(key)
-            if row >= 0 and (squared < cutoff or distance_upper_bound == math.inf):
+            if row >= 0 and (squared < cutoff or infinite):
                 distances[found] = squared
                 indices[found] = ids[row]
                 found += 1
@@ -490,6 +530,8 @@ def _radius_next(view, point, r, node=0, previous=-1, row=0):
         query = cuda.local.array(dimensions, element)
         _copy_point(point, query, dimensions)
         radius = float32(r)
+        if math.isnan(radius):
+            return int32(-1), int32(-1), int32(-1), int32(0)
         squared_radius = radius * radius
         cull = libdevice.nextafterf(squared_radius, float32(math.inf))
         # ``at`` is the node the walk is at, ``came_from`` where it came from.

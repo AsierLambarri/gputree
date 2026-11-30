@@ -8,39 +8,41 @@ validate arguments and format results. They delegate everything else to one
   from a pickle on the host and uploaded on first use,
 * stream ordering and the lifetime of buffers used by queued work,
 * lazily derived data: host copies and the original order,
-* the searches (:mod:`gputree._stack_search`), which all run on the GPU.
+* the searches (:mod:`gputree._search`), which all run on the GPU.
 """
 
 import threading
+from collections import deque
 
 import numpy as np
 
-from . import _stack_search
-from ._box_tree import build_tree_host, leaf_depth, leaf_ranges
+from . import _search
+from ._box_tree import build_tree_host
 from ._build import bounding_box, build_tree, device_view, make_box_tree
 from ._device import (
     as_host,
+    as_stream,
     check_device,
     current_device,
     default_stream,
     empty,
     empty_like,
     ensure_device,
-    host_empty,
     record,
-    scatter_rows,
     to_device,
     to_host,
+    wait_for,
 )
-from ._pipeline import Pipeline
+from ._pinned import download_many, host_empty
+from ._pipeline import Pipeline, chunk_count
+from ._primitives import scatter_rows
 from ._radius_search import RadiusSearchMixin
-from ._streams import StreamOrderingMixin
 from ._validation import FLOAT, INDEX, as_points, check_disjoint, check_output
 
 PICKLE_VERSION = 2
 
 
-class Engine(StreamOrderingMixin, RadiusSearchMixin):
+class Engine(RadiusSearchMixin):
     """A box tree on the GPU and the searches that use it.
 
     Parameters
@@ -51,8 +53,8 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
 
     def __init__(self, data):
         """Validate the input and build the tree on the GPU."""
-        source = ensure_device(as_points(data))
         check_device(current_device().device_id)
+        source = ensure_device(as_points(data))
         stream = default_stream()
         lower, upper, finite = bounding_box(source, stream)
         if not finite:
@@ -70,7 +72,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         self.n, self.m = reference.shape
         self.dtype = np.dtype(reference.dtype)
         self._lock = threading.Lock()
-        self._pending = []
+        self._pending = {}
         self._derived_cache = {}
         self._host_arrays = host
         self._tree = None
@@ -84,7 +86,8 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         self._view = device_view(tree)
         self._ready = record(stream)
         self._ready_done = False
-        self._pending.append((self._ready, owners))
+        if owners:
+            self._pending[int(stream.handle)] = deque([(self._ready, owners)])
         self._tree = tree
 
     def box_tree(self):
@@ -98,8 +101,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
                     check_device(current_device().device_id)
                     stream = default_stream()
                     arrays = [to_device(array, stream) for array in self._host_arrays]
-                    ranges = to_device(leaf_ranges(self.n, leaf_depth(self.n)), stream)
-                    self._adopt_device(make_box_tree(*arrays, ranges), stream)
+                    self._adopt_device(make_box_tree(*arrays), stream)
         return self._tree
 
     @property
@@ -129,6 +131,60 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
 
         return self._derived("original_points", stream, build)
 
+    # Stream ordering and buffer lifetimes -------------------------------------------
+
+    def use_stream(self, stream=None):
+        """Return ``stream`` as a ``cuda.core`` stream ordered after construction.
+
+        ``None`` selects the legacy default stream. Also checks that the
+        current CUDA device is the tree's and forgets buffers whose work has
+        completed in amortized O(1) per stream. Call it once per public call:
+        the engine's searches take the stream it returns and do not prepare it
+        again.
+        """
+        self.box_tree()
+        check_device(self.device_id)
+        stream = as_stream(stream)
+        if not self._ready_done:
+            # Once the readiness event has completed it stays so: no stream
+            # needs to wait for it, nor does anyone need to ask the driver again.
+            self._ready_done = wait_for(stream, self._ready)
+        if self._pending:
+            with self._lock:
+                for handle in list(self._pending):
+                    queue = self._pending[handle]
+                    while queue and queue[0][0].is_done:
+                        queue.popleft()
+                    if not queue:
+                        del self._pending[handle]
+        return stream
+
+    def retain(self, stream, *owners):
+        """Keep ``owners`` alive until the work queued on ``stream`` completes."""
+        event = record(stream)
+        handle = int(stream.handle)
+        with self._lock:
+            queue = self._pending.get(handle)
+            if queue is None:
+                queue = self._pending[handle] = deque()
+            queue.append((event, owners))
+
+    def _derived(self, name, stream, build):
+        """Return data built once by ``build(stream)``, ordered on ``stream``.
+
+        The first caller builds on its own stream. Later callers on other
+        streams wait for an event instead of the producing stream.
+        """
+        with self._lock:
+            cached = self._derived_cache.get(name)
+            if cached is None:
+                result = build(stream)
+                self._derived_cache[name] = (result, record(stream))
+                return result
+        result, ready = cached
+        wait_for(stream, ready)
+        return result
+
     def host_arrays(self):
         """Return host copies of the six view arrays, as pickled."""
         with self._lock:
@@ -143,17 +199,24 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
 
     @property
     def data(self):
-        """Host coordinates in their original order."""
-        if self._data is None:
-            if self._host_arrays is not None:
-                points, ids = self._host_arrays[:2]
+        """Host coordinates in their original order (cached; do not mutate)."""
+        with self._lock:
+            data = self._data
+            host_arrays = self._host_arrays
+        if data is None:
+            if host_arrays is not None:
+                points, ids = host_arrays[:2]
                 data = np.empty(points.shape, points.dtype)
                 data[ids] = points
             else:
                 stream = self.use_stream()
                 data = to_host(self.original_points(stream), stream)
-            self._data = data
-        return self._data
+            with self._lock:
+                if self._data is None:
+                    self._data = data
+                else:
+                    data = self._data
+        return data
 
     # Nearest neighbors --------------------------------------------------------------
 
@@ -173,10 +236,11 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         bound : float
             Strict upper bound on distances, or ``inf``.
         sort : bool, default=True
-            Sort every row by distance, then original index.
+            Sort every row by squared distance (equal distances stay in tree
+            order).
         walk : {"auto", "stack", "warp"}, default="auto"
             How the search walks the tree
-            (:func:`gputree._stack_search.select_walk`).
+            (:func:`gputree._search.select_walk`).
         stream : cuda.core.Stream, optional
             Stream for device queries, as returned by :meth:`use_stream`
             (which the caller has called once for this search); by default
@@ -192,7 +256,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
             Missing neighbors have distance ``inf`` and index ``-1``.
         counts : array of int32, shape (q,)
         """
-        walk = _stack_search.select_walk(walk, self.n, self.m, k)
+        walk = _search.select_walk(walk, self.n, self.m, k, len(queries))
         if isinstance(queries, np.ndarray) and stream is None and out is None:
             return self._nearest_host(queries, k, bound, sort, walk)
         if stream is None:
@@ -201,7 +265,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
         distances, indices, counts = self._nearest_outputs(
             len(queries), k, out, device_queries, stream
         )
-        scratch = _stack_search.nearest(
+        scratch = _search.nearest(
             self.box_tree(),
             device_queries,
             k,
@@ -217,19 +281,38 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
             stream, queries, device_queries, distances, indices, counts, scratch
         )
         if isinstance(queries, np.ndarray):
-            return tuple(
-                to_host(array, stream) for array in (distances, indices, counts)
-            )
+            return download_many((distances, indices, counts), stream)
         return distances, indices, counts
 
     def _nearest_host(self, queries, k, bound, sort, walk):
-        """Find the ``k`` nearest neighbors of host queries as a pipeline.
+        """Find the ``k`` nearest neighbors of host queries, pipelined when large.
 
-        Every chunk uploads its queries and runs its search before any chunk
-        downloads, so downloads overlap the searches of later chunks. The
-        results land in host arrays from the pinned pool.
+        Single-chunk batches bypass :class:`Pipeline` on the default stream to
+        minimize small-call latency; multi-chunk batches upload and search
+        every chunk before downloading so transfers overlap computation.
         """
         n_queries = len(queries)
+        if chunk_count(n_queries) == 1:
+            stream = self.use_stream()
+            device_queries = to_device(queries, stream)
+            results = (
+                empty((n_queries, k), FLOAT, stream=stream),
+                empty((n_queries, k), INDEX, stream=stream),
+                empty((n_queries,), INDEX, stream=stream),
+            )
+            scratch = _search.nearest(
+                self.box_tree(),
+                device_queries,
+                k,
+                bound,
+                *results,
+                stream,
+                sort=sort,
+                walk=walk,
+            )
+            host_results = download_many(results, stream)
+            del device_queries, results, scratch
+            return host_results
         shapes = ((n_queries, k), (n_queries, k), (n_queries,))
         dtypes = (FLOAT, INDEX, INDEX)
         outputs = [
@@ -244,7 +327,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
                     empty((len(chunk), *shape[1:]), dtype, stream=chunk.stream)
                     for shape, dtype in zip(shapes, dtypes, strict=True)
                 )
-                scratch = _stack_search.nearest(
+                scratch = _search.nearest(
                     self.box_tree(),
                     device_queries,
                     k,
@@ -271,7 +354,7 @@ class Engine(StreamOrderingMixin, RadiusSearchMixin):
                 empty(shape, dtype, stream=stream)
                 for shape, dtype in zip(shapes, dtypes, strict=True)
             )
-        if len(out) != 3:
+        if not isinstance(out, tuple | list) or len(out) != 3:
             raise ValueError("out must be a tuple (distances, indices, counts)")
         outputs = tuple(
             check_output(buffer, shape, dtype)

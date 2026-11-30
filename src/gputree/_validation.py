@@ -4,25 +4,26 @@ import math
 from operator import index
 
 import numpy as np
-from numba import cuda
+from numba import cuda, float32
 
 from ._device import (
     as_device_array,
-    as_host,
     as_stream,
-    ascontiguous,
     empty,
-    full,
     is_device_array,
-    launch,
     pointer,
     release_after,
     to_device,
+    to_host,
 )
+from ._launch import launch
+from ._primitives import ascontiguous
 
 
 def check_positive_int(value, name):
     """Return ``value`` as an int, raising unless it is a positive integer."""
+    if isinstance(value, bool | np.bool_):
+        raise TypeError(f"{name} must be an integer, got {type(value).__name__}")
     try:
         result = index(value)
     except TypeError:
@@ -152,7 +153,7 @@ def as_points(data):
         return np.ascontiguousarray(array, dtype=FLOAT)
 
 
-def as_queries(X, dimensions, dtype=FLOAT, *, flatten):
+def as_queries(X, dimensions, dtype=FLOAT, *, flatten, stream=None):
     """Return query points as a 2-D float32 array that stays where it was.
 
     Parameters
@@ -168,6 +169,9 @@ def as_queries(X, dimensions, dtype=FLOAT, *, flatten):
         If True, reshape any array whose size is a multiple of
         ``dimensions`` into rows, as numba-kdtree does. Otherwise the last
         axis must have length ``dimensions``.
+    stream : optional
+        Stream used if a device input needs a contiguous or dtype-converted
+        copy.
 
     Returns
     -------
@@ -195,7 +199,10 @@ def as_queries(X, dimensions, dtype=FLOAT, *, flatten):
             )
         batch_shape = array.shape[:-1]
     if device:
-        return _as_rows(ascontiguous(array, dtype=dtype), dimensions), batch_shape
+        return (
+            _as_rows(ascontiguous(array, stream, dtype=dtype), dimensions),
+            batch_shape,
+        )
     if array.dtype == dtype:
         queries = np.ascontiguousarray(array)
     else:
@@ -224,11 +231,23 @@ def _as_rows(array, dimensions):
 def _normalize_radii(source, mode, out):
     """Convert radii to float32: absolute values (1), NaN for negatives (2) or as is."""
     for position in range(cuda.grid(1), out.size, cuda.gridsize(1)):
-        value = float(source[position])
+        value = float32(source[position])
         if mode == 1:
             value = abs(value)
-        elif mode == 2 and value < 0:
-            value = np.nan
+        elif mode == 2 and value < float32(0.0):
+            value = float32(math.nan)
+        out[position] = value
+
+
+@cuda.jit(cache=True)
+def _broadcast_normalize_radii(source, mode, out):
+    """Broadcast a single device radius to ``out`` as normalized float32."""
+    value = float32(source[0])
+    if mode == 1:
+        value = abs(value)
+    elif mode == 2 and value < float32(0.0):
+        value = float32(math.nan)
+    for position in range(cuda.grid(1), out.size, cuda.gridsize(1)):
         out[position] = value
 
 
@@ -243,33 +262,68 @@ def as_radii(r, batch_shape, p, *, device, keep_sign=False, stream=None):
     Device radii of the batch's size stay on the device; anything else is
     prepared on the host and uploaded on ``stream`` when ``device`` is set.
     """
+    if isinstance(r, bool | complex | np.bool_ | np.complexfloating):
+        raise TypeError(f"r must be a float or a floating array, got {type(r)}")
     dtype = getattr(r, "dtype", None)
-    if isinstance(r, bool) or (dtype is not None and np.dtype(dtype).kind != "f"):
-        raise TypeError(
-            f"r must be a float or a floating array, got {dtype or type(r)}"
-        )
+    if dtype is not None and np.dtype(dtype).kind != "f":
+        raise TypeError(f"r must be a float or a floating array, got {dtype}")
     mode = 2 if keep_sign else int(p == 2.0)
     size = math.prod(batch_shape)
-    if device and is_device_array(r) and r.size == size:
-        source = ascontiguous(r, stream).reshape(-1)
-        radii = empty(source.size, FLOAT, stream=stream)
-        stream = as_stream(stream)
-        launch(_normalize_radii, source.size, stream, source, mode, radii)
-        release_after(stream, source)
-        return radii
     if is_device_array(r):
-        r = as_host(r)
+        device_r = as_device_array(r)
+        try:
+            broadcast = np.broadcast_shapes(device_r.shape, batch_shape)
+        except ValueError:
+            raise ValueError(
+                f"radii of shape {device_r.shape} cannot be broadcast to {batch_shape}"
+            ) from None
+        if broadcast != batch_shape:
+            raise ValueError(
+                f"radii of shape {device_r.shape} cannot be broadcast to {batch_shape}"
+            )
+        if device:
+            stream = as_stream(stream)
+            if device_r.size == size:
+                if (
+                    p == 2.0
+                    and not keep_sign
+                    and device_r.dtype == FLOAT
+                    and device_r.is_c_contiguous()
+                ):
+                    return device_r if device_r.ndim == 1 else device_r.reshape(-1)
+                source = ascontiguous(device_r, stream).reshape(-1)
+                radii = empty(source.size, FLOAT, stream=stream)
+                launch(_normalize_radii, source.size, stream, source, mode, radii)
+                if source is not device_r:
+                    release_after(stream, source)
+                return radii
+            if device_r.size == 1:
+                source = ascontiguous(device_r, stream).reshape(-1)
+                radii = empty(size, FLOAT, stream=stream)
+                launch(_broadcast_normalize_radii, size, stream, source, mode, radii)
+                if source is not device_r:
+                    release_after(stream, source)
+                return radii
+        r = to_host(device_r, stream)
+    else:
+        raw = np.asarray(r)
+        if raw.ndim == 0:
+            if raw.dtype.kind not in "fi":
+                raise TypeError(
+                    f"r must be a float or a floating array, got {raw.dtype}"
+                )
+        elif raw.dtype.kind != "f":
+            raise TypeError(f"r must be a float or a floating array, got {raw.dtype}")
+        r = raw
     with np.errstate(over="ignore"):
         radii = np.asarray(r, dtype=FLOAT)
-    if device and radii.ndim == 0:
-        # One radius for every query: fill the device array instead of
-        # building and uploading a host array of copies.
+    if radii.ndim == 0:
+        # One radius for every query: pass it straight as a kernel scalar so
+        # no broadcast copy, PCIe upload or device fill is needed.
         value = float(radii)
         if keep_sign:
-            value = math.nan if value < 0 else value
-        elif p == 2.0:
-            value = abs(value)
-        return full(size, FLOAT.type(value), FLOAT, stream=stream)
+            return math.nan if value < 0 else value
+        return abs(value) if p == 2.0 else value
     radii = np.ascontiguousarray(np.broadcast_to(radii, batch_shape)).reshape(-1)
     if keep_sign:
         radii = np.where(radii < 0, np.nan, radii)

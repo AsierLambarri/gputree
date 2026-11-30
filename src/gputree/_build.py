@@ -23,10 +23,23 @@ each leaf (at most 63 points) into its buckets in registers; at that size a
 bitonic sort of the slots is the cheapest selection.
 """
 
+from functools import cache
 from math import inf
 
 import numpy as np
-from numba import cuda, float32, float64, int16, int32, int64, types, uint32, uint64
+from numba import (
+    cuda,
+    float32,
+    float64,
+    from_dtype,
+    int8,
+    int16,
+    int32,
+    int64,
+    types,
+    uint32,
+    uint64,
+)
 from numba.core.extending import overload
 from numba.cuda.libdevice import (
     double_as_longlong,
@@ -41,23 +54,12 @@ from ._box_tree import (
     bucket_count,
     bucket_depth,
     leaf_depth,
-    leaf_start,
     node_rows,
     widest_axis,
 )
-from ._device import (
-    LaunchArrays,
-    arange,
-    as_numba,
-    empty,
-    full,
-    inclusive_scan,
-    launch_kernel,
-    numba_stream,
-    to_device,
-    to_host,
-    zeros,
-)
+from ._device import as_numba, empty, last_item, release_after
+from ._launch import LaunchArrays, launch_kernel
+from ._primitives import full, inclusive_scan, zeros
 
 POINT_ORDER = "C"
 """Memory order of the stored points: one row per point."""
@@ -80,6 +82,7 @@ CHUNK_ITEMS = CHUNK // CHUNK_THREADS
 
 DIGIT_BITS = 8
 BINS = 1 << DIGIT_BITS
+BIN_WARPS = BINS // 32
 
 SUB_BITS = 5
 """Digit width of the in-block selection."""
@@ -96,7 +99,6 @@ START, LEFT, RANK, TIES, PREFIX, LOW, DONE, AXIS = range(8)
 STATE_COLUMNS = 8
 
 ALL_ONES = 0xFFFFFFFFFFFFFFFF
-LARGEST_INT32 = 0x7FFFFFFF
 
 
 def ordered_key(value):
@@ -213,22 +215,30 @@ def _setup_root(lower, upper, split_axes, state, depth, n):
 def _pick(state, histogram, segment):
     """Find the digit holding a node's rank and narrow its prefix to it.
 
-    Runs on a whole block of :data:`BINS` threads.
+    Runs on a whole block of :data:`BINS` threads using a two-barrier
+    warp-shuffle scan.
     """
     digit = cuda.threadIdx.x
-    scan = cuda.shared.array(BINS, int64)
-    count = int64(histogram[segment, digit])
-    histogram[segment, digit] = 0
-    scan[digit] = count
+    warp = digit // 32
+    lane = digit % 32
+    warp_sums = cuda.shared.array(BIN_WARPS, int64)
+    count = int64(cuda.atomic.exch(histogram, (segment, digit), 0))
+    inclusive = count
+    offset = 1
+    while offset < 32:
+        below = cuda.shfl_up_sync(0xFFFFFFFF, inclusive, offset)
+        if lane >= offset:
+            inclusive += below
+        offset *= 2
+    if lane == 31:
+        warp_sums[warp] = inclusive
     cuda.syncthreads()
-    stride = 1
-    while stride < BINS:
-        addend = scan[digit - stride] if digit >= stride else int64(0)
-        cuda.syncthreads()
-        scan[digit] += addend
-        cuda.syncthreads()
-        stride *= 2
-    inclusive = scan[digit]
+    if digit == 0:
+        for other in range(1, BIN_WARPS):
+            warp_sums[other] += warp_sums[other - 1]
+    cuda.syncthreads()
+    if warp:
+        inclusive += warp_sums[warp - 1]
     exclusive = inclusive - count
     rank = state[segment, RANK]
     if count > 0 and exclusive <= rank < inclusive:
@@ -253,38 +263,64 @@ def _histogram(points, state, histogram, arrivals, level, depth, n):
 
     The last block to finish a node picks the node's digit.
     """
+    first, segment, boundary = _chunk_segments(state, level, depth, n)
+    stop = min(first + CHUNK, n)
+    has1 = boundary < stop
+    done0 = state[segment, DONE]
+    done1 = state[segment + 1, DONE] if has1 else int64(1)
+    if done0 and done1:
+        return
     counts = cuda.shared.array((2, BINS), int32)
     last = cuda.shared.array(2, int32)
     thread = cuda.threadIdx.x
-    for item in range(thread, 2 * BINS, cuda.blockDim.x):
-        counts[item // BINS, item % BINS] = 0
+    if not done0:
+        counts[0, thread] = 0
+    if not done1:
+        counts[1, thread] = 0
     cuda.syncthreads()
-    first, segment, boundary = _chunk_segments(state, level, depth, n)
-    stop = min(first + CHUNK, n)
+    axis0 = state[segment, AXIS]
+    low0 = uint64(state[segment, LOW])
+    prefix0 = uint64(state[segment, PREFIX])
+    width0 = min(uint64(DIGIT_BITS), low0)
+    mask0 = (uint64(1) << width0) - uint64(1)
+    axis1 = state[segment + 1, AXIS] if not done1 else int64(0)
+    low1 = uint64(state[segment + 1, LOW]) if not done1 else uint64(0)
+    prefix1 = uint64(state[segment + 1, PREFIX]) if not done1 else uint64(0)
+    width1 = min(uint64(DIGIT_BITS), low1)
+    mask1 = (uint64(1) << width1) - uint64(1)
     for position in range(first + thread, stop, cuda.blockDim.x):
-        slot = 0 if position < boundary else 1
-        node = segment + slot
-        if state[node, DONE]:
-            continue
-        key = ordered_key(points[position, state[node, AXIS]])
-        low = uint64(state[node, LOW])
-        if low < 64 and (key >> low) != uint64(state[node, PREFIX]):
-            continue
-        width = min(uint64(DIGIT_BITS), low)
-        digit = (key >> (low - width)) & ((uint64(1) << width) - uint64(1))
-        cuda.atomic.add(counts, (slot, int64(digit)), 1)
+        if position < boundary:
+            if done0:
+                continue
+            key = ordered_key(points[position, axis0])
+            if low0 < 64 and (key >> low0) != prefix0:
+                continue
+            digit = (key >> (low0 - width0)) & mask0
+            cuda.atomic.add(counts, (0, int64(digit)), 1)
+        else:
+            if done1:
+                continue
+            key = ordered_key(points[position, axis1])
+            if low1 < 64 and (key >> low1) != prefix1:
+                continue
+            digit = (key >> (low1 - width1)) & mask1
+            cuda.atomic.add(counts, (1, int64(digit)), 1)
     cuda.syncthreads()
-    for item in range(thread, 2 * BINS, cuda.blockDim.x):
-        count = counts[item // BINS, item % BINS]
-        if count:
-            cuda.atomic.add(histogram, (segment + item // BINS, item % BINS), count)
+    if not done0:
+        count0 = counts[0, thread]
+        if count0:
+            cuda.atomic.add(histogram, (segment, thread), count0)
+    if not done1:
+        count1 = counts[1, thread]
+        if count1:
+            cuda.atomic.add(histogram, (segment + 1, thread), count1)
     cuda.threadfence()
     cuda.syncthreads()
     if thread < 2:
         node = segment + thread
         finished = 0
-        overlaps = thread == 0 or boundary < stop
-        if overlaps and node < (int64(1) << level) and not state[node, DONE]:
+        active = (not done0) if thread == 0 else (not done1)
+        if active and node < (int64(1) << level):
             start = state[node, START]
             end = state[node + 1, START] if node + 1 < (int64(1) << level) else n
             chunks = (end - 1) // CHUNK - start // CHUNK + 1
@@ -303,24 +339,50 @@ def _histogram(points, state, histogram, arrivals, level, depth, n):
 def _classify(points, state, scanned, totals, level, depth, n):
     """Flag every key as below (``1 << 32``) or equal to (``1``) its node's prefix.
 
-    Each block stores the inclusive scan of its chunk's flags and the chunk
-    total; :func:`_scatter` adds the scanned totals of earlier chunks.
+    Reads coordinates and writes ``scanned`` coalesced across the block via
+    shared memory, avoiding redundant global round-trips.
     """
+    s_flags = cuda.shared.array(CHUNK, int8)
+    s_scan = cuda.shared.array(CHUNK, int64)
     sums = cuda.shared.array(CHUNK_WARPS, int64)
     first, segment, boundary = _chunk_segments(state, level, depth, n)
+    stop = min(first + CHUNK, n)
+    has1 = boundary < stop
+    axis0 = state[segment, AXIS]
+    low0 = uint64(state[segment, LOW])
+    prefix0 = uint64(state[segment, PREFIX])
+    axis1 = state[segment + 1, AXIS] if has1 else axis0
+    low1 = uint64(state[segment + 1, LOW]) if has1 else low0
+    prefix1 = uint64(state[segment + 1, PREFIX]) if has1 else prefix0
     thread = cuda.threadIdx.x
     warp, lane = thread // 32, thread % 32
-    running = int64(0)
-    base = first + thread * CHUNK_ITEMS
     for item in range(CHUNK_ITEMS):
-        position = base + item
-        if position < n:
-            node = segment + (0 if position < boundary else 1)
-            key = ordered_key(points[position, state[node, AXIS]])
-            top = key >> uint64(state[node, LOW])
-            prefix = uint64(state[node, PREFIX])
-            running += (int64(1) << 32) if top < prefix else int64(top == prefix)
-            scanned[position] = running
+        idx = item * CHUNK_THREADS + thread
+        position = first + idx
+        flag = int8(0)
+        if position < stop:
+            if position < boundary:
+                top = ordered_key(points[position, axis0]) >> low0
+                prefix = prefix0
+            else:
+                top = ordered_key(points[position, axis1]) >> low1
+                prefix = prefix1
+            if top < prefix:
+                flag = int8(2)
+            elif top == prefix:
+                flag = int8(1)
+        s_flags[idx] = flag
+    cuda.syncthreads()
+    local = cuda.local.array(CHUNK_ITEMS, int64)
+    running = int64(0)
+    base = thread * CHUNK_ITEMS
+    for item in range(CHUNK_ITEMS):
+        flag = s_flags[base + item]
+        if flag == 2:
+            running += int64(1) << 32
+        elif flag == 1:
+            running += int64(1)
+        local[item] = running
     # Inclusive scan of the thread totals across the warp, then the warps.
     total = running
     offset = 1
@@ -339,9 +401,13 @@ def _classify(points, state, scanned, totals, level, depth, n):
     cuda.syncthreads()
     before = total - running + (sums[warp - 1] if warp else int64(0))
     for item in range(CHUNK_ITEMS):
-        position = base + item
-        if position < n:
-            scanned[position] += before
+        s_scan[base + item] = local[item] + before
+    cuda.syncthreads()
+    for item in range(CHUNK_ITEMS):
+        idx = item * CHUNK_THREADS + thread
+        position = first + idx
+        if position < stop:
+            scanned[position] = s_scan[idx]
 
 
 @cuda.jit(device=True, inline=True)
@@ -351,47 +417,6 @@ def _global_scan(scanned, totals, position):
         return int64(0)
     chunk = position // CHUNK
     return scanned[position] + (totals[chunk - 1] if chunk else int64(0))
-
-
-@cuda.jit(cache=True)
-def _scatter(
-    points,
-    ids,
-    out_points,
-    out_ids,
-    scanned,
-    totals,
-    state,
-    split_values,
-    level,
-    depth,
-    n,
-):
-    """Move every point to its child; each right child's first point is the plane."""
-    first, segment, boundary = _chunk_segments(state, level, depth, n)
-    for position in range(
-        first + cuda.threadIdx.x, min(first + CHUNK, n), cuda.blockDim.x
-    ):
-        node = segment + (0 if position < boundary else 1)
-        start = state[node, START]
-        ties = state[node, TIES]
-        inclusive = _global_scan(scanned, totals, position)
-        own = inclusive - _global_scan(scanned, totals, position - 1)
-        before = inclusive - own - _global_scan(scanned, totals, start - 1)
-        less_before = before >> 32
-        equal_before = before & 0xFFFFFFFF
-        placed_left = less_before + min(equal_before, ties)
-        own_equal = own & 1
-        if (own >> 32) or (own_equal and equal_before < ties):
-            destination = start + placed_left
-        else:
-            destination = start + state[node, LEFT] + (position - start - placed_left)
-            if own_equal and equal_before == ties:
-                axis = state[node, AXIS]
-                split_values[(int64(1) << level) + node] = points[position, axis]
-        for axis in range(points.shape[1]):
-            out_points[destination, axis] = points[position, axis]
-        out_ids[destination] = ids[position]
 
 
 @cuda.jit(device=True, inline=True)
@@ -406,37 +431,127 @@ def _warp_extremes(low, high):
 
 
 @cuda.jit(cache=True)
-def _box_partials(points, partials, level, depth, n):
-    """Reduce every chunk into the key boxes of the (at most two) nodes it overlaps.
-
-    Boxes are reduced over ordered keys: integer comparisons run at full rate,
-    while float64 ones are slow on most GPUs.
-    """
-    lows = cuda.shared.array((2, CHUNK_WARPS), uint64)
-    highs = cuda.shared.array((2, CHUNK_WARPS), uint64)
+def _scatter(
+    points,
+    ids,
+    out_points,
+    out_ids,
+    scanned,
+    totals,
+    state,
+    split_values,
+    partials,
+    level,
+    depth,
+    n,
+):
+    """Move every point to its child and reduce child partial boxes in one pass."""
+    lows = cuda.shared.array((4, CHUNK_WARPS), uint64)
+    highs = cuda.shared.array((4, CHUNK_WARPS), uint64)
     thread = cuda.threadIdx.x
     warp, lane = thread // 32, thread % 32
     chunk = int64(cuda.blockIdx.x)
-    first = chunk * CHUNK
-    segment = _segment_of(first, n, depth, level)
-    boundary = leaf_start((segment + 1) << (depth - level), n, depth)
+    first, segment, boundary = _chunk_segments(state, level, depth, n)
     stop = min(first + CHUNK, n)
+    has1 = boundary < stop
+    chunk_base = totals[chunk - 1] if chunk else int64(0)
+
+    start0 = state[segment, START]
+    ties0 = state[segment, TIES]
+    left0 = state[segment, LEFT]
+    axis0 = state[segment, AXIS]
+    before_start0 = _global_scan(scanned, totals, start0 - 1)
+    if has1:
+        start1 = state[segment + 1, START]
+        ties1 = state[segment + 1, TIES]
+        left1 = state[segment + 1, LEFT]
+        axis1 = state[segment + 1, AXIS]
+        before_start1 = _global_scan(scanned, totals, start1 - 1)
+    else:
+        start1 = start0
+        ties1 = ties0
+        left1 = left0
+        axis1 = axis0
+        before_start1 = before_start0
+
+    dests = cuda.local.array(CHUNK_ITEMS, int32)
+    dslots = cuda.local.array(CHUNK_ITEMS, int8)
+    for item in range(CHUNK_ITEMS):
+        position = first + item * CHUNK_THREADS + thread
+        if position < stop:
+            if position < boundary:
+                slot = int8(0)
+                start, ties, left, split_axis, base_before = (
+                    start0,
+                    ties0,
+                    left0,
+                    axis0,
+                    before_start0,
+                )
+            else:
+                slot = int8(1)
+                start, ties, left, split_axis, base_before = (
+                    start1,
+                    ties1,
+                    left1,
+                    axis1,
+                    before_start1,
+                )
+            local_inc = scanned[position]
+            prev_local = scanned[position - 1] if position > first else int64(0)
+            own = local_inc - prev_local
+            before = local_inc + chunk_base - own - base_before
+            less_before = before >> 32
+            equal_before = before & 0xFFFFFFFF
+            placed_left = less_before + min(equal_before, ties)
+            own_equal = own & 1
+            if (own >> 32) or (own_equal and equal_before < ties):
+                destination = int32(start + placed_left)
+                dslots[item] = int8(slot * 2)
+            else:
+                destination = int32(start + left + (position - start - placed_left))
+                dslots[item] = int8(slot * 2 + 1)
+                if own_equal and equal_before == ties:
+                    split_values[(int64(1) << level) + segment + slot] = points[
+                        position, split_axis
+                    ]
+            dests[item] = destination
+            out_ids[destination] = int32(position) if level == 0 else ids[position]
+
+    limit_slots = 4 if has1 else 2
     for axis in range(points.shape[1]):
         low0, high0 = uint64(ALL_ONES), uint64(0)
         low1, high1 = uint64(ALL_ONES), uint64(0)
-        for position in range(first + thread, stop, CHUNK_THREADS):
-            key = ordered_key(points[position, axis])
-            if position < boundary:
-                low0, high0 = min(low0, key), max(high0, key)
-            else:
-                low1, high1 = min(low1, key), max(high1, key)
+        low2, high2 = uint64(ALL_ONES), uint64(0)
+        low3, high3 = uint64(ALL_ONES), uint64(0)
+        for item in range(CHUNK_ITEMS):
+            position = first + item * CHUNK_THREADS + thread
+            if position < stop:
+                value = points[position, axis]
+                out_points[dests[item], axis] = value
+                key = ordered_key(value)
+                dslot = dslots[item]
+                if dslot == 0:
+                    low0, high0 = min(low0, key), max(high0, key)
+                elif dslot == 1:
+                    low1, high1 = min(low1, key), max(high1, key)
+                elif dslot == 2:
+                    low2, high2 = min(low2, key), max(high2, key)
+                else:
+                    low3, high3 = min(low3, key), max(high3, key)
         low0, high0 = _warp_extremes(low0, high0)
         low1, high1 = _warp_extremes(low1, high1)
         if lane == 0:
             lows[0, warp], highs[0, warp] = low0, high0
             lows[1, warp], highs[1, warp] = low1, high1
+        if has1:
+            low2, high2 = _warp_extremes(low2, high2)
+            low3, high3 = _warp_extremes(low3, high3)
+            if lane == 0:
+                lows[2, warp], highs[2, warp] = low2, high2
+                lows[3, warp], highs[3, warp] = low3, high3
         cuda.syncthreads()
-        if thread < 2:
+        if thread < limit_slots:
             low, high = uint64(ALL_ONES), uint64(0)
             for other in range(CHUNK_WARPS):
                 low = min(low, lows[thread, other])
@@ -451,20 +566,25 @@ def _finish_level(partials, lower, upper, split_axes, state, level, depth, n, se
     """Store the boxes of the nodes at ``level``, one block each.
 
     With ``setup`` the nodes' selection also starts. One warp reduces one
-    axis over the node's chunks.
+    axis over the parent node's chunks from the partial boxes written by
+    :func:`_scatter`.
     """
     segment = int64(cuda.blockIdx.x)
     node = (int64(1) << level) + segment
+    parent_node = node >> int64(1)
+    side = segment & int64(1)
     warp = cuda.threadIdx.x // 32
     lane = cuda.threadIdx.x % 32
-    start, stop = node_rows(node, level, depth, n)
-    first_chunk = start // CHUNK
+    p_start, p_stop = node_rows(parent_node, level - 1, depth, n)
+    first_chunk = p_start // CHUNK
+    last_chunk = (p_stop - 1) // CHUNK
     for axis in range(warp, lower.shape[0], cuda.blockDim.x // 32):
         low, high = uint64(ALL_ONES), uint64(0)
-        for chunk in range(first_chunk + lane, (stop - 1) // CHUNK + 1, 32):
-            slot = 0 if chunk * CHUNK >= start else 1
-            low = min(low, partials[chunk, slot, axis, 0])
-            high = max(high, partials[chunk, slot, axis, 1])
+        for chunk in range(first_chunk + lane, last_chunk + 1, 32):
+            slot = 0 if chunk * CHUNK >= p_start else 1
+            child_slot = slot * 2 + side
+            low = min(low, partials[chunk, child_slot, axis, 0])
+            high = max(high, partials[chunk, child_slot, axis, 1])
         low, high = _warp_extremes(low, high)
         if lane == 0:
             lower[axis, node] = key_value(low, lower[0, 0])
@@ -477,20 +597,9 @@ def _finish_level(partials, lower, upper, split_axes, state, level, depth, n, se
 @cuda.jit(cache=True)
 def _set_root_box(lower, upper, root_lower, root_upper):
     """Store the bounding box of all points as the root's box."""
-    axis = cuda.grid(1)
-    if axis < lower.shape[0]:
+    for axis in range(cuda.grid(1), lower.shape[0], cuda.gridsize(1)):
         lower[axis, 1] = root_lower[axis]
         upper[axis, 1] = root_upper[axis]
-
-
-@cuda.jit(cache=True)
-def _fill_ranges(ranges, n):
-    """Write the packed rows of every leaf."""
-    leaf = cuda.grid(1)
-    depth = leaf_depth(n)
-    if leaf < ranges.shape[0]:
-        ranges[leaf, 0] = leaf_start(int64(leaf), n, depth)
-        ranges[leaf, 1] = leaf_start(int64(leaf) + 1, n, depth)
 
 
 # Subtrees in one block -------------------------------------------------------------
@@ -679,7 +788,9 @@ def build_subtree(
             if not cuda.syncthreads_or(undecided):
                 break
 
-        # Partition: count the keys below and equal to the prefix per chunk.
+        # Partition: count the keys below and equal to the prefix per chunk,
+        # caching both warp masks in the free front half of ``work`` when it fits.
+        cache_masks = 2 * items <= less_base
         for item in range(warp, items, warps):
             base = (item // chunks) * BLOCK_COLUMNS
             row = state[base + B_FIRST] + (item % chunks) * 32 + lane
@@ -694,6 +805,9 @@ def build_subtree(
             if lane == 0:
                 work[less_base + item] = cuda.popc(less_mask)
                 work[equal_base + item] = cuda.popc(equal_mask)
+                if cache_masks:
+                    work[item] = less_mask
+                    work[items + item] = equal_mask
         cuda.syncthreads()
         for sub in range(thread, count, threads):
             less_total, equal_total = int32(0), int32(0)
@@ -706,21 +820,28 @@ def build_subtree(
                 less_total += less
                 equal_total += equal
         cuda.syncthreads()
+        lane_bit = uint32(1) << uint32(lane)
         for item in range(warp, items, warps):
             sub = item // chunks
             base = sub * BLOCK_COLUMNS
             first = state[base + B_FIRST]
             row = first + (item % chunks) * 32 + lane
             valid = row < first + state[base + B_LENGTH]
-            top = uint64(0)
-            if valid:
-                key = ordered_key(points[start + rows[row], state[base + B_AXIS]])
-                top = key >> uint64(state[base + B_LOW])
-            prefix = uint64(state[base + B_PREFIX])
-            is_less = valid and top < prefix
-            is_equal = valid and top == prefix
-            less_mask = cuda.ballot_sync(0xFFFFFFFF, is_less)
-            equal_mask = cuda.ballot_sync(0xFFFFFFFF, is_equal)
+            if cache_masks:
+                less_mask = uint32(work[item])
+                equal_mask = uint32(work[items + item])
+                is_less = (less_mask & lane_bit) != 0
+                is_equal = (equal_mask & lane_bit) != 0
+            else:
+                top = uint64(0)
+                if valid:
+                    key = ordered_key(points[start + rows[row], state[base + B_AXIS]])
+                    top = key >> uint64(state[base + B_LOW])
+                prefix = uint64(state[base + B_PREFIX])
+                is_less = valid and top < prefix
+                is_equal = valid and top == prefix
+                less_mask = uint32(cuda.ballot_sync(0xFFFFFFFF, is_less))
+                equal_mask = uint32(cuda.ballot_sync(0xFFFFFFFF, is_equal))
             if valid:
                 ties = state[base + B_TIES]
                 less_before = work[less_base + item] + cuda.popc(less_mask & below_lane)
@@ -1063,19 +1184,25 @@ def build_block(points, view):
     Parameters
     ----------
     points : array, shape (n, m)
-        Input coordinates, with ``n <= 1024``. Not modified.
-    view : DeviceView
-        Output arrays for ``n`` points, see :class:`gputree.cuda.DeviceView`.
+        Input finite coordinates, with ``n <= 1024``. Not modified.
+    view : gputree.cuda.DeviceView
+        Output arrays for ``n`` points; see :class:`gputree.cuda.DeviceView`.
         ``view.points`` must not overlap ``points``. In a kernel, make the view
         with ``DeviceView.for_dimensions(m)``, ``m`` being the number of
         coordinates, so that its type carries the dimension.
 
     Returns
     -------
-    DeviceView
+    gputree.cuda.DeviceView
         ``view``, ready for the search functions: ``nearest``, ``nearest_k``,
         ``radius_count`` and ``radius_next`` compile for the dimension of its
         type.
+
+    Notes
+    -----
+    ``n <= 1024`` and finiteness of ``points`` are not checked at run time on
+    the device; pass only finite coordinates and use :func:`build_block_into`
+    for larger blocks.
     """
     positions = cuda.shared.array((2, SMALL_LIMIT), int16)
     work = cuda.shared.array(SMALL_LIMIT, int32)
@@ -1088,13 +1215,26 @@ def build_block_into(points, view, positions, work, state):
     """Build a tree of any size with all threads of the calling block.
 
     Same as :func:`build_block`, with caller-owned scratch private to the
-    block, for ``n`` points: ``positions`` (int32) of shape ``(2, >= n)``,
-    ``work`` (int32) with at least ``n`` entries and ``state`` (int64) with at
-    least ``n // 4 + 16`` entries.
+    calling block.
+
+    Parameters
+    ----------
+    points : array, shape (n, m)
+        Input finite coordinates. Not modified.
+    view : gputree.cuda.DeviceView
+        Output arrays for ``n`` points; ``view.points`` must not overlap
+        ``points``.
+    positions : int32 array, shape (2, >= n)
+        Scratch buffer for row ping-pong indices.
+    work : int32 array, shape (>= n,)
+        Scratch buffer for partition flags and scans.
+    state : int64 array, shape (>= n // 4 + 16,)
+        Scratch buffer for per-node selection state.
 
     Returns
     -------
-    DeviceView
+    gputree.cuda.DeviceView
+        ``view``, ready for the search functions.
     """
     n = points.shape[0]
     build_subtree(
@@ -1135,56 +1275,92 @@ def build_block_into(points, view, positions, work, state):
 # Host entry points -----------------------------------------------------------------
 
 
-@cuda.jit
-def _bounding_box_kernel(flat, dimensions, lower, upper, nonfinite):
-    """Reduce a C-ordered ``(n, dimensions)`` array read as flat memory.
+BBOX_SHARED_AXES = 64
+"""Largest dimension that reduces its bounding box in shared memory per block."""
 
-    The grid stride is a multiple of ``dimensions``, so every thread always
-    reads the same column and memory accesses stay coalesced.
-    """
-    thread = cuda.grid(1)
-    stride = (cuda.gridsize(1) // dimensions) * dimensions
-    if thread >= stride:
-        return
-    low, high = inf, -inf
-    finite = True
-    for position in range(thread, flat.shape[0], stride):
-        value = flat[position]
-        finite = finite and abs(value) < inf
-        low = min(low, value)
-        high = max(high, value)
-    column = thread % dimensions
-    cuda.atomic.min(lower, column, low)
-    cuda.atomic.max(upper, column, high)
-    if not finite:
-        nonfinite[0] = 1
+
+@cache
+def _bounding_box_kernel(dtype):
+    """Return the bounding-box and finiteness kernel for coordinate ``dtype``."""
+    element = from_dtype(dtype)
+
+    @cuda.jit(cache=True)
+    def kernel(flat, dimensions, lower, upper, nonfinite):
+        """Reduce a C-ordered ``(n, dimensions)`` array read as flat memory.
+
+        The grid stride is a multiple of ``dimensions``, so every thread always
+        reads the same column and memory accesses stay coalesced. Up to
+        :data:`BBOX_SHARED_AXES` dimensions reduce per block in shared memory
+        first, cutting global atomic contention by the block size.
+        """
+        s_low = cuda.shared.array(BBOX_SHARED_AXES, element)
+        s_high = cuda.shared.array(BBOX_SHARED_AXES, element)
+        pos_inf = element(inf)
+        neg_inf = element(-inf)
+        tid = cuda.threadIdx.x
+        use_shared = dimensions <= BBOX_SHARED_AXES
+        if use_shared and tid < dimensions:
+            s_low[tid] = pos_inf
+            s_high[tid] = neg_inf
+        if use_shared:
+            cuda.syncthreads()
+        thread = int64(cuda.grid(1))
+        stride = (int64(cuda.gridsize(1)) // dimensions) * dimensions
+        if thread < stride:
+            low = pos_inf
+            high = neg_inf
+            finite = True
+            for position in range(thread, flat.shape[0], stride):
+                value = flat[position]
+                finite = finite and abs(value) < pos_inf
+                low = min(low, value)
+                high = max(high, value)
+            column = thread % dimensions
+            if use_shared:
+                cuda.atomic.min(s_low, column, low)
+                cuda.atomic.max(s_high, column, high)
+            else:
+                cuda.atomic.min(lower, column, low)
+                cuda.atomic.max(upper, column, high)
+            if not finite:
+                nonfinite[0] = 1
+        if use_shared:
+            cuda.syncthreads()
+            if tid < dimensions:
+                cuda.atomic.min(lower, tid, s_low[tid])
+                cuda.atomic.max(upper, tid, s_high[tid])
+
+    return kernel
 
 
 def bounding_box(points, stream):
-    """Return the host bounding box of device points and whether all are finite.
+    """Return the device bounding box of device points and whether all are finite.
 
     Returns
     -------
-    lower, upper : ndarray, shape (m,)
+    lower, upper : numba device array or None, shape (m,)
+        Per-axis bounds on the device, or ``(None, None)`` for empty input.
     finite : bool
     """
     n, dimensions = points.shape
     if not n:
-        origin = np.zeros(dimensions, dtype=points.dtype)
-        return origin, origin, True
+        return None, None, True
     lower = full(dimensions, np.inf, points.dtype, stream=stream)
     upper = full(dimensions, -np.inf, points.dtype, stream=stream)
     nonfinite = zeros(1, np.int32, stream=stream)
-    threads = min(points.size, 2**16)
+    threads = min(points.size, max(2**16, dimensions))
     blocks = (threads + 255) // 256
-    _bounding_box_kernel[blocks, 256, numba_stream(stream)](
-        points.reshape(-1), dimensions, lower, upper, nonfinite
+    launch_kernel(
+        _bounding_box_kernel(points.dtype),
+        blocks,
+        256,
+        stream,
+        *as_numba(points.reshape(-1)),
+        int(dimensions),
+        *as_numba(lower, upper, nonfinite),
     )
-    lower, upper, nonfinite = (
-        to_host(array, stream, sync=False) for array in (lower, upper, nonfinite)
-    )
-    stream.sync()
-    return lower, upper, not nonfinite[0]
+    finite = not int(last_item(nonfinite, stream))
+    return lower, upper, finite
 
 
 def _blocks(count, threads):
@@ -1216,10 +1392,10 @@ def _split_levels(source, top, depth, arrays, stream):
     arrivals = zeros(widest, np.int32, stream=stream)
     scanned = empty(n, np.int64, stream=stream)
     totals = empty(chunks, np.int64, stream=stream)
-    partials = empty((chunks, 2, source.shape[1], 2), np.uint64, stream=stream)
+    partials = empty((chunks, 4, source.shape[1], 2), np.uint64, stream=stream)
     buffers = [empty(source.shape, source.dtype, "F", stream=stream) for _ in range(2)]
     id_buffers = [empty(n, np.int32, stream=stream) for _ in range(2)]
-    points, ids = source, arange(n, np.int32, stream=stream)
+    points, ids = source, id_buffers[1]
     launch_kernel(
         _setup_root, 1, 32, stream, *as_numba(lower, upper, split_axes, state), depth, n
     )
@@ -1253,19 +1429,17 @@ def _split_levels(source, top, depth, arrays, stream):
             CHUNK_THREADS,
             stream,
             *as_numba(
-                points, ids, out_points, out_ids, scanned, totals, state, split_values
+                points,
+                ids,
+                out_points,
+                out_ids,
+                scanned,
+                totals,
+                state,
+                split_values,
+                partials,
             ),
             level,
-            depth,
-            n,
-        )
-        launch_kernel(
-            _box_partials,
-            chunks,
-            CHUNK_THREADS,
-            stream,
-            *as_numba(out_points, partials),
-            level + 1,
             depth,
             n,
         )
@@ -1291,8 +1465,8 @@ def build_tree(source, root_lower, root_upper, stream):
     ----------
     source : numba device array, shape (n, m)
         Finite float32 coordinates. Not modified.
-    root_lower, root_upper : ndarray, shape (m,)
-        Host bounding box of ``source``.
+    root_lower, root_upper : numba device array or None, shape (m,)
+        Device bounding box of ``source`` (None when ``n == 0``).
     stream : cuda.core.Stream
         Stream for all work.
 
@@ -1309,20 +1483,15 @@ def build_tree(source, root_lower, root_upper, stream):
     buckets = bucket_count(n)
     split_axes = zeros(buckets, np.int32, stream=stream)
     split_values = zeros(buckets, dtype, stream=stream)
-    ranges = empty((leaves, 2), np.int32, stream=stream)
     if n:
         launch_kernel(
             _set_root_box,
-            1,
+            _blocks(dimensions, 32),
             32,
             stream,
-            *as_numba(
-                lower,
-                upper,
-                to_device(np.asarray(root_lower, dtype), stream),
-                to_device(np.asarray(root_upper, dtype), stream),
-            ),
+            *as_numba(lower, upper, root_lower, root_upper),
         )
+        release_after(stream, root_lower, root_upper)
     arrays = (lower, upper, split_axes, split_values)
     top = _top_levels(n, depth)
     if top:
@@ -1358,17 +1527,13 @@ def build_tree(source, root_lower, root_upper, stream):
             depth,
             bucket_depth(n),
         )
-    launch_kernel(_fill_ranges, _blocks(leaves, 128), 128, stream, *as_numba(ranges), n)
-    return make_box_tree(
-        out_points, out_ids, lower, upper, split_axes, split_values, ranges
-    )
+    return make_box_tree(out_points, out_ids, lower, upper, split_axes, split_values)
 
 
-def make_box_tree(points, ids, lower, upper, split_axes, split_values, ranges):
+def make_box_tree(points, ids, lower, upper, split_axes, split_values):
     """Return the :class:`BoxTree` of device arrays, with its kernel views."""
-    depth = leaf_depth(points.shape[0])
-    views = as_numba(points, ids, ranges, lower, upper, split_axes, split_values)
-    arrays = LaunchArrays(*views[:2], *views[3:])
+    views = as_numba(points, ids, lower, upper, split_axes, split_values)
+    arrays = LaunchArrays(*views)
     return BoxTree(
         points,
         ids,
@@ -1376,8 +1541,6 @@ def make_box_tree(points, ids, lower, upper, split_axes, split_values, ranges):
         upper,
         split_axes,
         split_values,
-        ranges,
-        depth,
         views,
         arrays,
     )
@@ -1385,8 +1548,14 @@ def make_box_tree(points, ids, lower, upper, split_axes, split_values, ranges):
 
 def device_view(tree):
     """Return the :class:`DeviceView` of a :class:`BoxTree`."""
-    points, ids, _, lower, upper, split_axes, split_values = tree.views
-    return DeviceView(points, ids, lower, upper, split_axes, split_values)
+    return DeviceView(*tree.views)
 
 
-__all__ = ["bounding_box", "build_block", "build_block_into", "build_tree"]
+__all__ = [
+    "bounding_box",
+    "build_block",
+    "build_block_into",
+    "build_tree",
+    "device_view",
+    "make_box_tree",
+]

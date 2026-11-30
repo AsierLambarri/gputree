@@ -11,7 +11,10 @@ Rows can be passed to, used in and returned from ``@numba.njit`` code, where
 """
 
 import operator
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from functools import cache
+from itertools import pairwise
+from typing import Any, SupportsIndex, overload
 
 import numpy as np
 from numba import from_dtype, types
@@ -21,42 +24,71 @@ from numba.extending import (
     box,
     make_attribute_wrapper,
     models,
-    overload,
+    overload as nb_overload,
     overload_attribute,
     register_model,
     typeof_impl,
     unbox,
 )
+from numpy.typing import ArrayLike, NDArray
 
 from ._validation import INDEX
 
 
-class Rows(Sequence):
-    """An ``(n,)`` read-only sequence of 1-D arrays, one per query.
+class Rows(Sequence["NDArray[Any]"]):
+    """An ``(n,)`` sequence of variable-length 1-D NumPy views, one per query.
 
     Parameters
     ----------
-    values : ndarray, shape (total,)
-        The entries of every row, row after row.
-    offsets : ndarray of int32, shape (n + 1,)
+    values : array_like, shape (total,)
+        The entries of every row, stored contiguously row after row.
+    offsets : array_like of int32, shape (n + 1,)
         Row ``i`` is ``values[offsets[i]:offsets[i + 1]]``.
 
     Attributes
     ----------
-    values, offsets : ndarray
-        The flat entries and the row boundaries.
+    values : ndarray, shape (total,)
+        Flat C-contiguous array holding all row entries.
+    offsets : ndarray of int32, shape (n + 1,)
+        Row boundaries into ``values``.
+    counts : ndarray of int32, shape (n,)
+        Length of every row (``np.diff(offsets)``).
+
+    Raises
+    ------
+    ValueError
+        If ``values`` or ``offsets`` is not 1-D, or ``offsets`` is empty.
+
+    Notes
+    -----
+    The sequence structure (length and row boundaries) is fixed, while each
+    ``rows[i]`` returns a writable NumPy view into ``values``: rows do not
+    overlap, so modifying one row never affects another. Every view keeps the
+    underlying ``values`` buffer alive; call ``rows[i].copy()`` to retain a
+    single row independently.
+
+    ``Rows`` can be passed to, indexed in and returned from ``@numba.njit``
+    functions, where ``len(rows)``, ``rows[i]`` and ``rows.counts`` compile
+    natively.
 
     Examples
     --------
     >>> import numpy as np
-    >>> rows = Rows(np.array([4, 7, 1]), np.array([0, 2, 2, 3], dtype=np.int32))
+    >>> from gputree import Rows
+    >>> rows = Rows(
+    ...     np.array([4, 7, 1], dtype=np.int32),
+    ...     np.array([0, 2, 2, 3], dtype=np.int32),
+    ... )
     >>> len(rows), rows[0], rows[1], rows[-1]
-    (3, array([4, 7]), array([], dtype=int64), array([1]))
+    (3, array([4, 7], dtype=int32), array([], dtype=int32), array([1], dtype=int32))
     """
 
     __slots__ = ("offsets", "values")
 
-    def __init__(self, values, offsets):
+    values: NDArray[Any]
+    offsets: NDArray[np.int32]
+
+    def __init__(self, values: ArrayLike, offsets: ArrayLike) -> None:
         """Wrap ``values`` and ``offsets``; see the class docstring."""
         values = np.asarray(values)
         offsets = np.ascontiguousarray(offsets, dtype=INDEX)
@@ -65,12 +97,26 @@ class Rows(Sequence):
         self.values = np.ascontiguousarray(values)
         self.offsets = offsets
 
-    def __len__(self):
+    def __len__(self) -> int:
         """Return the number of rows."""
         return len(self.offsets) - 1
 
-    def __getitem__(self, item):
-        """Return row ``item`` as a view, or a :class:`Rows` of a slice of rows."""
+    @overload
+    def __getitem__(self, item: SupportsIndex) -> NDArray[Any]: ...
+
+    @overload
+    def __getitem__(self, item: slice) -> "Rows": ...
+
+    def __getitem__(self, item: SupportsIndex | slice) -> "NDArray[Any] | Rows":
+        """Return row ``item`` as a view, or a :class:`Rows` of a slice of rows.
+
+        Raises
+        ------
+        IndexError
+            If an integer row index is out of range.
+        ValueError
+            If a slice specifies a step other than ``1``.
+        """
         if isinstance(item, slice):
             start, stop, step = item.indices(len(self))
             if step != 1:
@@ -85,23 +131,21 @@ class Rows(Sequence):
             raise IndexError(f"row {item} is out of range for {n} rows")
         return self.values[self.offsets[row] : self.offsets[row + 1]]
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[NDArray[Any]]:
         """Yield every row as a view."""
         values = self.values
-        bounds = self.offsets.tolist()
-        for start, stop in zip(bounds[:-1], bounds[1:], strict=True):
+        for start, stop in pairwise(self.offsets.tolist()):
             yield values[start:stop]
 
     @property
-    def counts(self):
+    def counts(self) -> NDArray[np.int32]:
         """ndarray of int32, shape (n,): the length of every row."""
         return np.diff(self.offsets)
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         """Return the number of rows, entries and the dtype."""
-        return (
-            f"Rows(n={len(self)}, total={len(self.values)}, dtype={self.values.dtype})"
-        )
+        total = int(self.offsets[-1] - self.offsets[0])
+        return f"Rows(n={len(self)}, total={total}, dtype={self.values.dtype})"
 
 
 # Numba support ---------------------------------------------------------------------
@@ -117,16 +161,15 @@ class RowsType(types.Type):
         self.offsets_type = types.Array(from_dtype(INDEX), 1, "C")
         super().__init__(name=f"gputree.Rows({dtype})")
 
+    def __reduce__(self):
+        """Pickle the type by its dtype so cached ``@njit`` functions reload."""
+        return rows_type, (self.dtype,)
 
-_rows_types = {}
 
-
+@cache
 def rows_type(dtype):
     """Return the Numba type of rows with values of Numba type ``dtype``."""
-    result = _rows_types.get(dtype)
-    if result is None:
-        result = _rows_types[dtype] = RowsType(dtype)
-    return result
+    return RowsType(dtype)
 
 
 @typeof_impl.register(Rows)
@@ -137,6 +180,8 @@ def _typeof_rows(rows, context):
 
 @register_model(RowsType)
 class _RowsModel(models.StructModel):
+    """Numba data model storing the flat ``values`` and ``offsets`` arrays."""
+
     def __init__(self, manager, fe_type):
         """Store the values and offsets arrays."""
         members = [("values", fe_type.values_type), ("offsets", fe_type.offsets_type)]
@@ -182,7 +227,7 @@ def _box_rows(typ, value, c):
     return result
 
 
-@overload(len)
+@nb_overload(len)
 def _len_rows(rows):
     """Compile ``len(rows)``."""
     if isinstance(rows, RowsType):
@@ -190,7 +235,7 @@ def _len_rows(rows):
     return None
 
 
-@overload(operator.getitem)
+@nb_overload(operator.getitem)
 def _getitem_rows(rows, item):
     """Compile ``rows[i]`` for an integer ``i``, negative from the end."""
     if not isinstance(rows, RowsType) or not isinstance(item, types.Integer):

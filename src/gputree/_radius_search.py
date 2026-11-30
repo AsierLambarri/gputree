@@ -4,27 +4,25 @@
 relies on its ``n``, ``m``, ``dtype``, ``use_stream``, ``retain`` and
 ``box_tree`` members. Every result is counted, then listed, on the
 GPU, with the walk that ``walk`` selects
-(:func:`gputree._stack_search.select_walk`). Host queries run as a pipeline
+(:func:`gputree._search.select_walk`). Host queries run as a pipeline
 (:mod:`gputree._pipeline`); host results are :class:`~gputree._rows.Rows`,
 flat arrays with row offsets, so no per-query object is built.
 """
 
 import numpy as np
 
-from . import _stack_search
+from . import _search
 from ._device import (
-    as_stream,
-    download,
     empty,
     ensure_device,
-    exclusive_offsets,
-    host_empty,
     last_item,
     record,
     to_device,
     to_host,
 )
-from ._pipeline import Pipeline
+from ._pinned import download, download_many, host_empty
+from ._pipeline import Pipeline, chunk_count
+from ._primitives import exclusive_offsets
 from ._results import KEY, sort_keys
 from ._rows import Rows
 from ._validation import FLOAT, INDEX, INDEX_MAX, check_disjoint, check_output
@@ -46,21 +44,37 @@ class RadiusSearchMixin:
         if stream is None:
             stream = self.use_stream()
         device_queries = ensure_device(queries, stream)
-        device_radii = ensure_device(radii, stream)
+        device_radii = (
+            radii if isinstance(radii, float) else ensure_device(radii, stream)
+        )
         counts = self._count_device(device_queries, device_radii, stream, walk)
         self.retain(stream, queries, radii, device_queries, device_radii, counts)
         if isinstance(queries, np.ndarray):
-            return to_host(counts, stream)
+            return download(counts, stream)
         return counts
 
     def _counts_host(self, queries, radii, walk):
-        """Count the radius matches of host queries as a pipeline."""
-        counts, copies = host_empty((len(queries),), INDEX)
-        with Pipeline(self, len(queries)) as pipeline:
+        """Count the radius matches of host queries, pipelined when large."""
+        n_queries = len(queries)
+        if chunk_count(n_queries) == 1:
+            stream = self.use_stream()
+            device_queries = to_device(queries, stream)
+            device_radii = (
+                radii if isinstance(radii, float) else to_device(radii, stream)
+            )
+            device_counts = self._count_device(
+                device_queries, device_radii, stream, walk
+            )
+            return download(device_counts, stream)
+        counts, copies = host_empty((n_queries,), INDEX)
+        is_scalar = isinstance(radii, float)
+        with Pipeline(self, n_queries) as pipeline:
             staged = []
             for chunk in pipeline.chunks:
                 device_queries = to_device(chunk.rows(queries), chunk.stream)
-                device_radii = to_device(chunk.rows(radii), chunk.stream)
+                device_radii = (
+                    radii if is_scalar else to_device(chunk.rows(radii), chunk.stream)
+                )
                 device_counts = self._count_device(
                     device_queries, device_radii, chunk.stream, walk
                 )
@@ -74,14 +88,14 @@ class RadiusSearchMixin:
     def _count_device(self, queries, radii, stream, walk):
         """Count radius matches of device queries into a new device array."""
         counts = empty(len(queries), INDEX, stream=stream)
-        _stack_search.count(
+        _search.count(
             self.box_tree(), queries, radii, counts, stream, walk=self._walk(walk)
         )
         return counts
 
     def _walk(self, walk):
         """Return the walk of a radius search on this tree."""
-        return _stack_search.select_walk(walk, self.n, self.m)
+        return _search.select_walk(walk, self.n, self.m)
 
     def radius_rows(self, queries, radii, *, order=None, walk="auto", distances=False):
         """List radius matches on the host as :class:`~gputree._rows.Rows`.
@@ -92,15 +106,21 @@ class RadiusSearchMixin:
         (float32) following the index rows entry by entry; both share one
         offsets array. Rows are sorted as :meth:`radius_csr` says.
         """
-        if isinstance(queries, np.ndarray):
+        if isinstance(queries, np.ndarray) and chunk_count(len(queries)) > 1:
             return self._rows_host(queries, radii, order, walk, distances)
-        device_offsets, *found = self.radius_csr(
-            queries, radii, order=order, walk=walk, with_distances=distances
+        stream = self.use_stream()
+        device_offsets, device_indices, device_counts, device_distances = (
+            self.radius_csr(
+                queries,
+                radii,
+                order=order,
+                walk=walk,
+                stream=stream,
+                with_distances=distances,
+            )
         )
-        stream = as_stream()
-        offsets = to_host(device_offsets, stream)
-        indices, counts, found_distances = (
-            None if array is None else download(array, stream) for array in found
+        offsets, indices, counts, found_distances = download_many(
+            (device_offsets, device_indices, device_counts, device_distances), stream
         )
         rows = Rows(indices, offsets)
         if distances:
@@ -152,7 +172,7 @@ class RadiusSearchMixin:
             if distances:
                 outputs.append(host_empty((total,), FLOAT))
             for start, chunk, found in filled:
-                for (host, copies), device in zip(outputs, found, strict=False):
+                for (host, copies), device in zip(outputs, found, strict=True):
                     rows = host[start : start + len(device)]
                     to_host(device, chunk.stream, out=rows, sync=False)
                     copies.queued(chunk.stream)
@@ -191,7 +211,7 @@ class RadiusSearchMixin:
         Keep it alive until the stream's kernels finish.
         """
         if order is None:
-            _stack_search.fill(
+            _search.fill(
                 self.box_tree(),
                 queries,
                 radii,
@@ -203,7 +223,7 @@ class RadiusSearchMixin:
             )
             return None
         keys = empty(indices.shape, KEY, stream=stream)
-        _stack_search.fill(
+        _search.fill(
             self.box_tree(),
             queries,
             radii,
@@ -223,7 +243,9 @@ class RadiusSearchMixin:
         """
         stream = chunk.stream
         device_queries = to_device(chunk.rows(queries), stream)
-        device_radii = to_device(chunk.rows(radii), stream)
+        device_radii = (
+            radii if isinstance(radii, float) else to_device(chunk.rows(radii), stream)
+        )
         counts = self._count_device(device_queries, device_radii, stream, walk)
         offsets = empty(len(chunk) + 1, INDEX, stream=stream)
         exclusive_offsets(counts, offsets, stream)
@@ -270,7 +292,9 @@ class RadiusSearchMixin:
         if stream is None:
             stream = self.use_stream()
         device_queries = ensure_device(queries, stream)
-        device_radii = ensure_device(radii, stream)
+        device_radii = (
+            radii if isinstance(radii, float) else ensure_device(radii, stream)
+        )
         offsets, indices = _csr_outputs(
             n_queries, device_queries, offsets, indices, stream
         )
@@ -329,8 +353,6 @@ def _distance_output(distances, indices, queries, offsets, stream):
     """Allocate or validate the float32 distances buffer, shaped like ``indices``."""
     if distances is None:
         return empty(indices.shape, FLOAT, stream=stream)
-    if not hasattr(distances, "__cuda_array_interface__"):
-        raise ValueError("distances must be a one-dimensional CUDA buffer")
     distances = check_output(distances, indices.shape, FLOAT)
     check_disjoint(queries, offsets, indices, distances)
     return distances
@@ -348,7 +370,9 @@ def _csr_outputs(n_queries, queries, offsets, indices, stream):
     else:
         offsets = empty(n_queries + 1, INDEX, stream=stream)
     if indices is not None:
-        if not hasattr(indices, "__cuda_array_interface__") or len(indices.shape) != 1:
+        if not hasattr(indices, "__cuda_array_interface__"):
+            raise TypeError("output buffers must be CUDA arrays")
+        if len(indices.shape) != 1:
             raise ValueError("indices must be a one-dimensional CUDA buffer")
         indices = check_output(indices, indices.shape, INDEX)
         check_disjoint(queries, offsets, indices)

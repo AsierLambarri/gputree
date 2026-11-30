@@ -58,8 +58,10 @@ def _typeof_tree(tree, context):
 
 @register_model(KDTreeNumbaType)
 class _TreeModel(models.StructModel):
+    """Numba data model storing a reference to the Python tree and its size."""
+
     def __init__(self, manager, fe_type):
-        """Create the type for coordinates of Numba type ``dtype``."""
+        """Register the Python owner reference and point count."""
         members = [
             ("owner", types.MemInfoPointer(types.voidptr)),
             ("size", types.int64),

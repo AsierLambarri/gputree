@@ -26,14 +26,9 @@ caller opts out. Searches use the Euclidean norm only.
 The batched searches use cudaKDTree's stack walk. :data:`WALKS` also holds
 literal ports of its stack-free walk, which also skips a node on entry when
 its tight box is out of reach, and of closest-corner tracking (CCT), which
-starts from the root's tight box. A fourth walk, ``"warp"``
-(:func:`_make_warp_walk`), is gputree's own: one warp per query runs CCT in
-step down to the leaves, scans 32 points at a time, keeps the k-NN list
-sorted across its lanes (``k <= 32``) and counts and writes radius matches
-with warp ballots. The public calls take ``walk="auto"``, ``"stack"`` or
-``"warp"`` (:func:`select_walk`); the CCT walk is kept for experiments and
-the stack-free walk for them and for ``radius_next``, and both are reached
-only through these entry points.
+starts from the root's tight box. The warp-cooperative walk lives in
+:mod:`gputree._warp_search`, and walk selection and host launch dispatch live
+in :mod:`gputree._search`.
 
 The device functions for user kernels (:mod:`gputree._device_functions`)
 build on the pieces of this module: the stack walk and the result objects
@@ -47,8 +42,6 @@ distance and index arrays there (:func:`_make_heap_process`).
 import math
 from functools import cache
 
-import numpy as np
-
 from numba import cuda, float32, from_dtype, int32, int64, uint32
 from numba.cuda import libdevice
 
@@ -57,8 +50,6 @@ from ._arithmetic import (
     fused_multiply_add_in_type,
     narrow,
 )
-from ._box_tree import bucket_depth, leaf_count, leaf_depth
-from ._device import as_numba, current_device_id, empty, launch_kernel
 
 STACK_DEPTH = 30
 """Pending children per thread, as in cudaKDTree: enough for 2**30 buckets."""
@@ -93,10 +84,10 @@ def _load_query(queries, query, point, dimensions):
 def _make_get_coord(dimensions):
     """Return ``get_coord(point, axis)`` as cudaKDTree reads a coordinate.
 
-    Up to four dimensions it selects among registers, as for cudaKDTree's
-    ``float3`` and ``float4`` points; above, it indexes, as for ``vec_float``.
+    Up to eight dimensions it selects among registers so ``point`` never spills
+    to local memory; above, it indexes.
     """
-    if dimensions <= 4:
+    if dimensions <= 8:
 
         @cuda.jit(device=True, inline=True)
         def get_coord(point, axis):
@@ -120,7 +111,7 @@ def _make_get_coord(dimensions):
 @cache
 def _make_set_coord(dimensions):
     """Return ``set_coord(vector, axis, value)``, the counterpart of ``get_coord``."""
-    if dimensions <= 4:
+    if dimensions <= 8:
 
         @cuda.jit(device=True, inline=True)
         def set_coord(vector, axis, value):
@@ -170,6 +161,21 @@ def _corner_distance(corner, point, dimensions):
     total = narrow(corner, point, 0.0)
     for axis in range(dimensions):
         delta = point[axis] - corner[axis]
+        total = fused_multiply_add_in_type(delta, delta, total)
+    return total
+
+
+@cuda.jit(device=True, inline=True)
+def _far_corner_distance(corner, point, split_axis, split, dimensions):
+    """Return the squared distance to ``corner`` with ``split_axis`` set to ``split``.
+
+    Evaluates the axes in the same order and with the same fused multiply-adds
+    as :func:`_corner_distance`, avoiding a separate ``far_corner`` array.
+    """
+    total = narrow(corner, point, 0.0)
+    for axis in range(dimensions):
+        coord = split if axis == split_axis else corner[axis]
+        delta = point[axis] - coord
         total = fused_multiply_add_in_type(delta, delta, total)
     return total
 
@@ -230,8 +236,9 @@ def _make_stack_traversal(dimensions, element, process):
                     top += int32(1)
                 node = near
             bucket = int64(node - buckets)
-            start = int32((bucket * n) >> depth)
-            stop = int32(((bucket + int64(1)) * n) >> depth)
+            base = bucket * n
+            start = int32(base >> depth)
+            stop = int32((base + n) >> depth)
             for row in range(start, stop):
                 squared = coordinate_squared_distance(points, row, point, dimensions)
                 cull = process(values, rows, keys, output, ids, row, float32(squared))
@@ -401,7 +408,7 @@ def _make_cct_traversal(dimensions, element, process):
         corners = cuda.local.array((STACK_DEPTH, dimensions), element)
         nodes = cuda.local.array(STACK_DEPTH, int32)
         _project(lower, upper, 1, point, corner, dimensions)
-        if _corner_distance(corner, point, dimensions) > cull:
+        if not (_corner_distance(corner, point, dimensions) <= cull):
             return
         top = int32(0)
         node = int32(1)
@@ -501,8 +508,9 @@ def _decode_row(key):
 
 @cuda.jit(device=True, inline=True)
 def _closest_process(values, rows, keys, output, ids, row, squared):
-    """Keep the closest point (``FCPResult::processCandidate``)."""
-    if squared < values[0]:
+    """Keep the closest point (``FCPResult::processCandidate``), ties by row."""
+    best = values[0]
+    if squared < best or (squared == best and (rows[0] < 0 or row < rows[0])):
         values[0] = squared
         rows[0] = row
     return values[0]
@@ -536,11 +544,15 @@ def _make_sift_down(load, store):
             child = 2 * slot + 1
             if child >= size:
                 break
-            if child + 1 < size and load(keys, child + 1) > load(keys, child):
-                child += 1
-            if load(keys, child) <= key:
+            child_key = load(keys, child)
+            if child + 1 < size:
+                right_key = load(keys, child + 1)
+                if right_key > child_key:
+                    child += 1
+                    child_key = right_key
+            if child_key <= key:
                 break
-            store(keys, slot, load(keys, child))
+            store(keys, slot, child_key)
             slot = child
         store(keys, slot, key)
 
@@ -569,11 +581,16 @@ def _make_heap_process(load, store):
 
     The heap of ``rows[1]`` keys is read and written by ``load`` and
     ``store`` (see :func:`_make_sift_down`) in the ``keys`` of ``process``.
+    ``values[0]`` caches the current cull distance so rejected points avoid
+    touching the heap.
     """
 
     @cuda.jit(device=True, inline=True)
     def process(values, rows, keys, output, ids, row, squared):
         """Push the point into the heap and return the new cull distance."""
+        cull = values[0]
+        if squared > cull:
+            return cull
         k = rows[1]
         key = _encode(squared, row)
         if key < load(keys, 0):
@@ -586,15 +603,19 @@ def _make_heap_process(load, store):
                     largest = first
                     largest_key = load(keys, first)
                 second = first + int32(1)
-                if second < k and load(keys, second) > largest_key:
-                    largest = second
-                    largest_key = load(keys, second)
+                if second < k:
+                    second_key = load(keys, second)
+                    if second_key > largest_key:
+                        largest = second
+                        largest_key = second_key
                 if largest == k or largest_key < key:
                     store(keys, slot, key)
                     break
                 store(keys, slot, largest_key)
                 slot = largest
-        return _decode_squared(load(keys, 0))
+            cull = _decode_squared(load(keys, 0))
+            values[0] = cull
+        return cull
 
     return process
 
@@ -775,6 +796,7 @@ def _k_nearest_kernel(dimensions, dtype, slots, sort, walk):
         empty = _encode(cutoff, int32(-1))
         for slot in range(k):
             keys[slot] = empty
+        values[0] = cutoff
         rows[1] = k
         traverse(
             point,
@@ -787,7 +809,7 @@ def _k_nearest_kernel(dimensions, dtype, slots, sort, walk):
             boxed,
             buckets,
             depth,
-            _decode_squared(keys[0]),
+            cutoff,
             values,
             rows,
             keys,
@@ -814,7 +836,7 @@ def _k_nearest_kernel(dimensions, dtype, slots, sort, walk):
 
 
 @cache
-def _count_kernel(dimensions, dtype, walk):
+def _count_kernel(dimensions, dtype, walk, scalar=False):
     """Return the radius-count kernel for one dimension, dtype and walk."""
     element = from_dtype(dtype)
     traverse = WALKS[walk](dimensions, element, _count_process)
@@ -843,7 +865,7 @@ def _count_kernel(dimensions, dtype, walk):
         values = cuda.local.array(2, float32)
         rows = cuda.local.array(2, int32)
         keys = cuda.local.array(1, int64)
-        radius = float32(radii[query])
+        radius = float32(radii) if scalar else float32(radii[query])
         values[0] = radius * radius
         values[1] = libdevice.nextafterf(values[0], float32(math.inf))
         rows[0] = int32(0)
@@ -879,7 +901,7 @@ _FILL_PROCESSES = {
 
 
 @cache
-def _fill_kernel(dimensions, dtype, walk, layout="indices"):
+def _fill_kernel(dimensions, dtype, walk, layout="indices", scalar=False):
     """Return the radius-list kernel for one dimension, dtype, walk and layout.
 
     ``layout`` is one of the keys of :data:`_FILL_PROCESSES`: what the kernel
@@ -908,14 +930,18 @@ def _fill_kernel(dimensions, dtype, walk, layout="indices"):
     ):
         """List the points within the radius of every query; nothing on overflow."""
         query = cuda.grid(1)
-        if query >= queries.shape[0] or offsets[queries.shape[0]] > output.shape[0]:
+        n_queries = queries.shape[0]
+        if query >= n_queries:
+            return
+        total = offsets[n_queries]
+        if total > output.shape[0] or total >= MAX_POINTS:
             return
         point = cuda.local.array(dimensions, element)
         _load_query(queries, query, point, dimensions)
         values = cuda.local.array(2, float32)
         rows = cuda.local.array(2, int32)
         keys = cuda.local.array(1, int64)
-        radius = float32(radii[query])
+        radius = float32(radii) if scalar else float32(radii[query])
         values[0] = radius * radius
         values[1] = libdevice.nextafterf(values[0], float32(math.inf))
         keys[0] = offsets[query]
@@ -938,730 +964,3 @@ def _fill_kernel(dimensions, dtype, walk, layout="indices"):
         )
 
     return search
-
-
-# Warp walk -------------------------------------------------------------------------
-
-WARP = 32
-"""Threads per warp; the warp walk answers one query per warp."""
-
-FULL_MASK = 0xFFFFFFFF
-
-
-@cuda.jit(device=True, inline=True)
-def _ballot(predicate):
-    """Return the lanes of the warp where ``predicate`` holds, as a uint32 mask.
-
-    ``cuda.ballot_sync`` returns an int32, so a mask with lane 31 would be
-    negative and sign-extend in later bit arithmetic.
-    """
-    return uint32(cuda.ballot_sync(FULL_MASK, predicate))
-
-
-@cache
-def _make_warp_walk(dimensions, element, visit):
-    """Return a CCT walk that one warp runs for one query, down to the leaves.
-
-    Every lane walks the same path in step, so each split plane is one
-    broadcast read for the warp, and the region of a child is tracked as in
-    cudaKDTree's CCT, in registers. Lane ``t`` holds stack entry ``t`` (node
-    and corner), which a pop takes with warp shuffles. A leaf's rows are
-    handed 32 at a time to ``visit(points, ids, point, dimensions, lane,
-    start, stop, state, parameter, cull, output)``, which handles them for
-    the whole warp and returns the new ``(state, cull)``, the same in every
-    lane.
-    """
-    get_coord = _make_get_coord(dimensions)
-    set_coord = _make_set_coord(dimensions)
-
-    @cuda.jit(device=True, inline=True)
-    def walk(
-        point,
-        lane,
-        points,
-        ids,
-        lower,
-        upper,
-        split_axes,
-        split_values,
-        leaves,
-        leaf_depth,
-        cull,
-        state,
-        parameter,
-        output,
-    ):
-        """Walk from the root and return the final state."""
-        n = int64(points.shape[0])
-        if n == 0:
-            return state
-        corner = cuda.local.array(dimensions, element)
-        far_corner = cuda.local.array(dimensions, element)
-        stacked = cuda.local.array(dimensions, element)
-        stacked_node = int32(0)
-        _project(lower, upper, 1, point, corner, dimensions)
-        if _corner_distance(corner, point, dimensions) > cull:
-            return state
-        top = int32(0)
-        node = int32(1)
-        while True:
-            if node >= leaves:
-                leaf = int64(node - leaves)
-                start = int32((leaf * n) >> leaf_depth)
-                stop = int32(((leaf + int64(1)) * n) >> leaf_depth)
-                state, cull = visit(
-                    points,
-                    ids,
-                    point,
-                    dimensions,
-                    lane,
-                    start,
-                    stop,
-                    state,
-                    parameter,
-                    cull,
-                    output,
-                )
-                node = int32(0)
-            if node == 0:
-                while True:
-                    if top == 0:
-                        return state
-                    top -= int32(1)
-                    for axis in range(dimensions):
-                        corner[axis] = cuda.shfl_sync(
-                            FULL_MASK, stacked[axis], int32(top)
-                        )
-                    popped = cuda.shfl_sync(FULL_MASK, stacked_node, int32(top))
-                    if _corner_distance(corner, point, dimensions) >= cull:
-                        continue
-                    node = int32(popped)
-                    break
-                continue
-            axis = split_axes[node]
-            coordinate = get_coord(point, axis)
-            split = split_values[node]
-            close = int32(2 * node)
-            if not coordinate < split:
-                close += int32(1)
-            for other in range(dimensions):
-                far_corner[other] = corner[other]
-            set_coord(far_corner, axis, split)
-            if _corner_distance(far_corner, point, dimensions) < cull:
-                if lane == top:
-                    for other in range(dimensions):
-                        stacked[other] = far_corner[other]
-                    stacked_node = int32(close ^ int32(1))
-                top += int32(1)
-            node = close
-
-    return walk
-
-
-@cuda.jit(device=True, inline=True)
-def _insert_leaf(
-    points, ids, point, dimensions, lane, start, stop, keys, k, cull, output
-):
-    """Insert a leaf's points into the warp's sorted list of the ``k`` best keys.
-
-    Lane ``j`` holds the ``j``-th smallest key. A point enters when its key
-    ranks before the ``k``-th: from its rank on, the lanes shift up by one.
-    """
-    last = int32(k - 1)
-    for base in range(start, stop, WARP):
-        row = base + lane
-        candidate = int64(LARGEST_KEY)
-        if row < stop:
-            squared = coordinate_squared_distance(points, row, point, dimensions)
-            candidate = _encode(float32(squared), row)
-        kth = cuda.shfl_sync(FULL_MASK, keys, last)
-        pending = _ballot(candidate < kth)
-        while pending:
-            key = cuda.shfl_sync(FULL_MASK, candidate, int32(cuda.ffs(pending) - 1))
-            rank = cuda.popc(_ballot(keys < key))
-            shifted = cuda.shfl_up_sync(FULL_MASK, keys, 1)
-            if lane > rank:
-                keys = shifted
-            elif lane == rank:
-                keys = key
-            kth = cuda.shfl_sync(FULL_MASK, keys, last)
-            pending = uint32(pending & (pending - uint32(1)) & _ballot(candidate < kth))
-    return keys, _decode_squared(cuda.shfl_sync(FULL_MASK, keys, last))
-
-
-@cuda.jit(device=True, inline=True)
-def _count_leaf(
-    points,
-    ids,
-    point,
-    dimensions,
-    lane,
-    start,
-    stop,
-    total,
-    squared_radius,
-    cull,
-    output,
-):
-    """Add the leaf's points within the radius to ``total``."""
-    for base in range(start, stop, WARP):
-        row = base + lane
-        hit = False
-        if row < stop:
-            squared = coordinate_squared_distance(points, row, point, dimensions)
-            hit = float32(squared) <= squared_radius
-        total += cuda.popc(_ballot(hit))
-    return total, cull
-
-
-@cuda.jit(device=True, inline=True)
-def _fill_leaf(
-    points,
-    ids,
-    point,
-    dimensions,
-    lane,
-    start,
-    stop,
-    slot,
-    squared_radius,
-    cull,
-    output,
-):
-    """Write the leaf's points within the radius to ``output[slot:]``, in row order."""
-    below = (uint32(1) << uint32(lane)) - uint32(1)
-    for base in range(start, stop, WARP):
-        row = base + lane
-        hit = False
-        if row < stop:
-            squared = coordinate_squared_distance(points, row, point, dimensions)
-            hit = float32(squared) <= squared_radius
-        hits = _ballot(hit)
-        if hit:
-            output[slot + cuda.popc(hits & below)] = ids[row]
-        slot += cuda.popc(hits)
-    return slot, cull
-
-
-@cuda.jit(device=True, inline=True)
-def _fill_leaf_distances(
-    points,
-    ids,
-    point,
-    dimensions,
-    lane,
-    start,
-    stop,
-    slot,
-    squared_radius,
-    cull,
-    output,
-):
-    """As :func:`_fill_leaf`, also writing distances; ``output`` is the pair
-    ``(indices, distances)``."""
-    indices, distances = output
-    below = (uint32(1) << uint32(lane)) - uint32(1)
-    for base in range(start, stop, WARP):
-        row = base + lane
-        hit = False
-        squared = float32(0)
-        if row < stop:
-            squared = float32(
-                coordinate_squared_distance(points, row, point, dimensions)
-            )
-            hit = squared <= squared_radius
-        hits = _ballot(hit)
-        if hit:
-            target = slot + cuda.popc(hits & below)
-            indices[target] = ids[row]
-            distances[target] = squared
-        slot += cuda.popc(hits)
-    return slot, cull
-
-
-def _make_fill_key_leaf(encode):
-    """Return a leaf visitor that writes matches as the int64 keys of ``encode``.
-
-    As :func:`_fill_leaf`; ``output`` is the key buffer, and
-    ``encode(squared, identifier)`` packs a match with its original index.
-    """
-
-    @cuda.jit(device=True, inline=True)
-    def visit(
-        points,
-        ids,
-        point,
-        dimensions,
-        lane,
-        start,
-        stop,
-        slot,
-        squared_radius,
-        cull,
-        output,
-    ):
-        """Write the leaf's points within the radius to ``output[slot:]`` as keys."""
-        below = (uint32(1) << uint32(lane)) - uint32(1)
-        for base in range(start, stop, WARP):
-            row = base + lane
-            hit = False
-            squared = float32(0)
-            if row < stop:
-                squared = float32(
-                    coordinate_squared_distance(points, row, point, dimensions)
-                )
-                hit = squared <= squared_radius
-            hits = _ballot(hit)
-            if hit:
-                output[slot + cuda.popc(hits & below)] = encode(squared, ids[row])
-            slot += cuda.popc(hits)
-        return slot, cull
-
-    return visit
-
-
-_fill_leaf_index_keys = _make_fill_key_leaf(_encode_by_index)
-_fill_leaf_distance_keys = _make_fill_key_leaf(_encode)
-
-_FILL_VISITORS = {
-    "indices": (_fill_leaf, _indices_only),
-    "distances": (_fill_leaf_distances, _indices_and_distances),
-    "index_keys": (_fill_leaf_index_keys, _indices_only),
-    "distance_keys": (_fill_leaf_distance_keys, _indices_only),
-}
-"""The leaf visitor and fill output of every fill layout, for the warp walk."""
-
-
-@cache
-def _warp_nearest_kernel(dimensions, dtype):
-    """Return the warp k-NN kernel (``k <= 32``) for one dimension and dtype."""
-    element = from_dtype(dtype)
-    walk = _make_warp_walk(dimensions, element, _insert_leaf)
-
-    @cuda.jit(cache=True)
-    def search(
-        queries,
-        points,
-        ids,
-        lower,
-        upper,
-        split_axes,
-        split_values,
-        leaves,
-        leaf_depth,
-        k,
-        bound,
-        distances,
-        indices,
-        counts,
-    ):
-        """Find the ``k`` nearest neighbors of every query, one warp each."""
-        thread = cuda.grid(1)
-        query = thread // WARP
-        if query >= queries.shape[0]:
-            return
-        lane = int32(thread % WARP)
-        point = cuda.local.array(dimensions, element)
-        _load_query(queries, query, point, dimensions)
-        limit = float32(bound)
-        cutoff = limit * limit
-        keys = walk(
-            point,
-            lane,
-            points,
-            ids,
-            lower,
-            upper,
-            split_axes,
-            split_values,
-            leaves,
-            leaf_depth,
-            cutoff,
-            _encode(cutoff, int32(-1)),
-            k,
-            distances,
-        )
-        # Read the list out; points at a finite bound do not count.
-        row = _decode_row(keys)
-        squared = _decode_squared(keys)
-        found = lane < k and row >= 0 and (squared < cutoff or bound == math.inf)
-        if lane < k:
-            distances[query, lane] = squared if found else math.inf
-            indices[query, lane] = ids[row] if found else -1
-        total = cuda.popc(_ballot(found))
-        if lane == 0:
-            counts[query] = total
-
-    return search
-
-
-@cache
-def _warp_count_kernel(dimensions, dtype):
-    """Return the warp radius-count kernel for one dimension and dtype."""
-    element = from_dtype(dtype)
-    walk = _make_warp_walk(dimensions, element, _count_leaf)
-
-    @cuda.jit(cache=True)
-    def search(
-        queries,
-        points,
-        ids,
-        lower,
-        upper,
-        split_axes,
-        split_values,
-        leaves,
-        leaf_depth,
-        radii,
-        counts,
-    ):
-        """Count the points within the radius of every query, one warp each."""
-        thread = cuda.grid(1)
-        query = thread // WARP
-        if query >= queries.shape[0]:
-            return
-        lane = int32(thread % WARP)
-        point = cuda.local.array(dimensions, element)
-        _load_query(queries, query, point, dimensions)
-        radius = float32(radii[query])
-        squared_radius = radius * radius
-        total = walk(
-            point,
-            lane,
-            points,
-            ids,
-            lower,
-            upper,
-            split_axes,
-            split_values,
-            leaves,
-            leaf_depth,
-            libdevice.nextafterf(squared_radius, float32(math.inf)),
-            int64(0),
-            squared_radius,
-            counts,
-        )
-        if lane == 0:
-            counts[query] = total
-
-    return search
-
-
-@cache
-def _warp_fill_kernel(dimensions, dtype, layout="indices"):
-    """Return the warp radius-list kernel for one dimension, dtype and layout.
-
-    ``layout`` is one of the keys of :data:`_FILL_VISITORS`, as in
-    :func:`_fill_kernel`.
-    """
-    element = from_dtype(dtype)
-    visit, pack = _FILL_VISITORS[layout]
-    walk = _make_warp_walk(dimensions, element, visit)
-
-    @cuda.jit(cache=True)
-    def search(
-        queries,
-        points,
-        ids,
-        lower,
-        upper,
-        split_axes,
-        split_values,
-        leaves,
-        leaf_depth,
-        radii,
-        offsets,
-        output,
-        distances,
-    ):
-        """List the points within the radius of every query; nothing on overflow."""
-        thread = cuda.grid(1)
-        query = thread // WARP
-        if query >= queries.shape[0] or offsets[queries.shape[0]] > output.shape[0]:
-            return
-        lane = int32(thread % WARP)
-        point = cuda.local.array(dimensions, element)
-        _load_query(queries, query, point, dimensions)
-        radius = float32(radii[query])
-        squared_radius = radius * radius
-        walk(
-            point,
-            lane,
-            points,
-            ids,
-            lower,
-            upper,
-            split_axes,
-            split_values,
-            leaves,
-            leaf_depth,
-            libdevice.nextafterf(squared_radius, float32(math.inf)),
-            offsets[query],
-            squared_radius,
-            pack(output, distances),
-        )
-
-    return search
-
-
-# Walk selection --------------------------------------------------------------------
-
-PUBLIC_WALKS = ("auto", "stack", "warp")
-"""The walks the public calls accept; ``"auto"`` applies :func:`select_walk`.
-
-The CCT and stack-free walks stay in :data:`WALKS` for experiments only.
-"""
-
-HEAVY_POINTS = 2**21
-"""Trees of this many points are heavy: in 3D their points outgrow a 24 MB L2."""
-
-HEAVY_DIMENSIONS = 5
-"""Trees in this many dimensions or more are heavy."""
-
-LIGHT_WARP_K = 16
-"""Smallest ``k`` that the warp walk answers on a light tree."""
-
-
-def select_walk(walk, n_points, dimensions, k=None):
-    """Return the walk of one call: ``k`` nearest neighbors, or radius when None.
-
-    ``walk`` must be one of :data:`PUBLIC_WALKS`. A named walk is used as is, except
-    that the warp walk refuses ``k > 32``. ``"auto"`` applies the boundaries measured
-    on an RTX 4060 (``docs/dev/TRAVERSAL_PLAN.md``): a single neighbor takes the stack
-    walk; heavy trees (``dimensions >= 5`` or ``n_points >= 2**21``) take the warp
-    walk; light trees take the warp walk for ``16 <= k <= 32`` and the stack walk
-    otherwise, radius searches included. The warp walk never takes ``k > 32``.
-    """
-    if walk not in PUBLIC_WALKS:
-        raise ValueError(f"walk must be one of {PUBLIC_WALKS}, got {walk!r}")
-    if walk == "warp" and k is not None and k > WARP:
-        raise ValueError(f"the warp walk supports k <= {WARP}, got {k}")
-    if walk != "auto":
-        return walk
-    if k is not None and (k == 1 or k > WARP):
-        return "stack"
-    if dimensions >= HEAVY_DIMENSIONS or n_points >= HEAVY_POINTS:
-        return "warp"
-    return "warp" if k is not None and k >= LIGHT_WARP_K else "stack"
-
-
-# Host entry points -----------------------------------------------------------------
-
-
-_unused_scratch = {}
-
-
-def no_distances():
-    """Return the distances argument of kernels that write none (never used)."""
-    device = current_device_id()
-    unused = _unused_distances.get(device)
-    if unused is None:
-        unused = _unused_distances[device] = cuda.device_array(1, np.float32)
-    return unused
-
-
-_unused_distances = {}
-
-
-def _no_scratch():
-    """Return the scratch argument of k-NN kernels whose heaps fit in registers.
-
-    Those kernels never touch it (the heap size is a compile-time constant),
-    so one small array per device serves every call and stream; allocating
-    one per call would cost more than a small search.
-    """
-    device = current_device_id()
-    scratch = _unused_scratch.get(device)
-    if scratch is None:
-        scratch = _unused_scratch[device] = cuda.device_array((1, 1), np.int64)
-    return scratch
-
-
-@cache
-def _warp_sizes(n):
-    """Return the leaf count and depth of an ``n``-point tree, for the warp kernels."""
-    if n > MAX_POINTS:
-        raise OverflowError(f"searches support trees of up to {MAX_POINTS} points")
-    return leaf_count(n), leaf_depth(n)
-
-
-def _warp_tree_arguments(index):
-    """Return the warp kernels' arguments of a :class:`~gputree._box_tree.BoxTree`.
-
-    The six arrays come as one :class:`~gputree._device.LaunchArrays`, prepared
-    when the tree was made.
-    """
-    return (index.arrays, *_warp_sizes(index.ids.shape[0]))
-
-
-def _warp_blocks(n_queries):
-    """Return the blocks covering ``n_queries`` queries, one warp each."""
-    return (n_queries * WARP + THREADS - 1) // THREADS
-
-
-@cache
-def _stack_sizes(n):
-    """Return the node count, bucket count and depth of an ``n``-point tree."""
-    if n > MAX_POINTS:
-        raise OverflowError(f"searches support trees of up to {MAX_POINTS} points")
-    depth = bucket_depth(n)
-    return 2 * leaf_count(n), 1 << depth, depth
-
-
-def _tree_arguments(index):
-    """Return the kernel arguments of a :class:`~gputree._box_tree.BoxTree`.
-
-    The six arrays come as one :class:`~gputree._device.LaunchArrays`, prepared
-    when the tree was made.
-    """
-    return (index.arrays, *_stack_sizes(index.ids.shape[0]))
-
-
-def _blocks(n_queries):
-    """Return the blocks covering ``n_queries`` queries."""
-    return (n_queries + THREADS - 1) // THREADS
-
-
-def nearest(
-    index,
-    queries,
-    k,
-    bound,
-    distances,
-    indices,
-    counts,
-    stream,
-    sort=True,
-    walk="stack",
-):
-    """Find the ``k`` nearest neighbors of every query with one thread each.
-
-    ``distances`` are float32 and ``indices`` and ``counts`` int32. Rows are
-    sorted by distance when ``sort``; otherwise their order is unspecified.
-    ``walk`` names one of :data:`WALKS`, or is ``"warp"`` for the warp walk,
-    which supports ``k <= 32`` and always sorts.
-
-    Returns the temporary device buffer of the launch, or None; keep it alive
-    until the search finishes.
-    """
-    if not len(queries):
-        return None
-    dimensions, dtype = queries.shape[1], queries.dtype
-    if walk == "warp":
-        if k > WARP:
-            raise ValueError(f"the warp walk supports k <= {WARP}, got {k}")
-        launch_kernel(
-            _warp_nearest_kernel(dimensions, dtype),
-            _warp_blocks(len(queries)),
-            THREADS,
-            stream,
-            *as_numba(queries),
-            *_warp_tree_arguments(index),
-            int(k),
-            float(bound),
-            *as_numba(distances, indices, counts),
-        )
-        return None
-    scratch = None
-    if k == 1:
-        kernel = _closest_kernel(dimensions, dtype, walk)
-        options = (float(bound),)
-    else:
-        slots = _capacity(k)
-        kernel = _k_nearest_kernel(dimensions, dtype, slots, sort, walk)
-        # Heaps of more than 64 keys do not fit in registers: they get int64
-        # rows in global memory, which the int32 indices cannot hold.
-        if slots == 0:
-            scratch = empty((len(queries), k), np.int64, stream=stream)
-        options = (int(k), float(bound), _no_scratch() if scratch is None else scratch)
-    launch_kernel(
-        kernel,
-        _blocks(len(queries)),
-        THREADS,
-        stream,
-        *as_numba(queries),
-        *_tree_arguments(index),
-        *options,
-        *as_numba(distances, indices, counts),
-    )
-    return scratch
-
-
-def count(index, queries, radii, counts, stream, walk="stack"):
-    """Count the points within ``radii[i]`` of every query ``i`` with ``walk``."""
-    if not len(queries):
-        return
-    if walk == "warp":
-        launch_kernel(
-            _warp_count_kernel(queries.shape[1], queries.dtype),
-            _warp_blocks(len(queries)),
-            THREADS,
-            stream,
-            *as_numba(queries),
-            *_warp_tree_arguments(index),
-            *as_numba(radii, counts),
-        )
-        return
-    launch_kernel(
-        _count_kernel(queries.shape[1], queries.dtype, walk),
-        _blocks(len(queries)),
-        THREADS,
-        stream,
-        *as_numba(queries),
-        *_tree_arguments(index),
-        *as_numba(radii, counts),
-    )
-
-
-def fill(
-    index,
-    queries,
-    radii,
-    offsets,
-    output,
-    stream,
-    walk="stack",
-    distances=None,
-    key_order=None,
-):
-    """Write the matches of every query ``i`` to ``output[offsets[i]:offsets[i + 1]]``.
-
-    By default ``output`` holds the original indices. With ``distances``, a
-    float32 array like ``output``, the fill also writes the distance of every
-    match there. With ``key_order`` (``"index"`` or ``"distance"``), ``output``
-    is an int64 array that receives one key per match instead, which sorts by
-    that order (:func:`_encode_by_index`, :func:`_encode`); keys carry the
-    distances, so ``distances`` must be None. Nothing is written when
-    ``offsets[-1]`` exceeds the size of ``output``. ``walk`` names one of
-    :data:`WALKS`, or is ``"warp"``.
-    """
-    if not len(queries):
-        return
-    if key_order is not None:
-        if distances is not None:
-            raise ValueError("keys carry the distances: pass no distances buffer")
-        layout = f"{key_order}_keys"
-    else:
-        layout = "indices" if distances is None else "distances"
-    if distances is None:
-        distances = no_distances()
-    if walk == "warp":
-        launch_kernel(
-            _warp_fill_kernel(queries.shape[1], queries.dtype, layout),
-            _warp_blocks(len(queries)),
-            THREADS,
-            stream,
-            *as_numba(queries),
-            *_warp_tree_arguments(index),
-            *as_numba(radii, offsets, output, distances),
-        )
-        return
-    launch_kernel(
-        _fill_kernel(queries.shape[1], queries.dtype, walk, layout),
-        _blocks(len(queries)),
-        THREADS,
-        stream,
-        *as_numba(queries),
-        *_tree_arguments(index),
-        *as_numba(radii, offsets, output, distances),
-    )

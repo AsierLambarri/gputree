@@ -22,7 +22,7 @@ import threading
 
 import cuda.core as core
 
-from ._device import current_device
+from ._device import context_key, current_device
 
 MIN_CHUNK = 1 << 16
 """Fewest queries per chunk: smaller kernels would leave the GPU partly idle."""
@@ -43,7 +43,7 @@ def _streams(count):
     cache = getattr(_local, "streams", None)
     if cache is None:
         cache = _local.streams = {}
-    streams = cache.setdefault(device.device_id, [])
+    streams = cache.setdefault(context_key(), [])
     if len(streams) < count:
         # cuda.core creates streams only on a device set current in this
         # thread; Numba made its primary context current, which this keeps.
@@ -113,7 +113,7 @@ class Pipeline:
         for chunk in self.chunks:
             try:
                 chunk.stream.sync()
-            except BaseException as caught:  # noqa: BLE001  (sync the others first)
+            except BaseException as caught:
                 error = error or caught
         held = [buffer for chunk in self.chunks for buffer in chunk._held]
         for chunk in self.chunks:

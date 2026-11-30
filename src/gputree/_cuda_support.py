@@ -12,9 +12,22 @@ def _typeof_tree(tree, context):
 
 
 class _TreeArgument:
-    """Launch extension that replaces trees with their :class:`DeviceView`.
+    """Launch extension that replaces trees with their :class:`gputree.cuda.DeviceView`.
 
-    The view is ordered after the tree's construction on the launch stream.
+    Pass :data:`tree_argument` in ``@numba.cuda.jit(extensions=[tree_argument])``
+    to pass a :class:`gputree.KDTree` or :class:`gputree.sklearn.KDTree`
+    directly to a CUDA kernel. The launch stream is automatically ordered
+    after the tree's construction.
+
+    Examples
+    --------
+    >>> from numba import cuda
+    >>> from gputree import cuda as gpu
+    >>> @cuda.jit(extensions=[gpu.tree_argument])
+    ... def kernel(tree, queries, out):
+    ...     i = cuda.grid(1)
+    ...     if i < queries.shape[0]:
+    ...         _, out[i] = gpu.nearest(tree, queries[i])
     """
 
     def prepare_args(self, ty, val, stream, retr):

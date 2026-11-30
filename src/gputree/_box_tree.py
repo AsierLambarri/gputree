@@ -30,7 +30,9 @@ child to visit first, and below the leaves they also prune.
 
 import operator
 from collections import namedtuple
+from collections.abc import Iterable
 from functools import cache
+from typing import Any, Self
 
 import numpy as np
 from numba import njit
@@ -75,15 +77,25 @@ class DeviceView(_DeviceViewFields):
         The dimension ``m`` that the class stands for; None for ``DeviceView``
         itself.
 
+    Notes
+    -----
     The layout follows from ``n = len(indices)``; see :func:`leaf_count` and
     :func:`bucket_count`.
     """
 
     __slots__ = ()
 
-    dimensions = None
+    dimensions: int | None = None
 
-    def __new__(cls, points, indices, lower, upper, split_axes, split_values):
+    def __new__(
+        cls,
+        points: Any,
+        indices: Any,
+        lower: Any,
+        upper: Any,
+        split_axes: Any,
+        split_values: Any,
+    ) -> Self:
         """Return a view of ``m = points.shape[1]`` dimensions.
 
         Called on ``DeviceView`` this picks the class of that dimension; the
@@ -93,9 +105,13 @@ class DeviceView(_DeviceViewFields):
         Raises
         ------
         ValueError
-            If a class made by :meth:`for_dimensions` gets points of another
-            width.
+            If ``points`` is not 2-D, or if a class made by
+            :meth:`for_dimensions` gets points of another width.
         """
+        if points.ndim != 2:
+            raise ValueError(
+                f"points must be a 2-D array of shape (n, m), got shape {points.shape}"
+            )
         width = points.shape[1]
         if cls.dimensions is None:
             cls = cls.for_dimensions(width)
@@ -109,18 +125,18 @@ class DeviceView(_DeviceViewFields):
         )
 
     @classmethod
-    def _make(cls, iterable):
+    def _make(cls, iterable: Iterable[Any]) -> Self:
         """Make a view from an iterable of the six arrays, like ``__new__``."""
         return cls(*iterable)
 
     @classmethod
-    def for_dimensions(cls, dimensions):
+    def for_dimensions(cls, dimensions: int) -> type["DeviceView"]:
         """Return the view class of trees in ``dimensions`` dimensions.
 
         Parameters
         ----------
         dimensions : int
-            The number of coordinates ``m`` of every point.
+            The number of coordinates ``m`` of every point (at least 1).
 
         Returns
         -------
@@ -128,6 +144,11 @@ class DeviceView(_DeviceViewFields):
             A subclass of :class:`DeviceView`, the same one for every call
             with the same ``dimensions``. Numba types its instances apart from
             other dimensions', so device functions compile once per dimension.
+
+        Raises
+        ------
+        ValueError
+            If ``dimensions < 1``.
         """
         return _view_class(operator.index(dimensions))
 
@@ -163,15 +184,13 @@ def __getattr__(name):
 
 BoxTree = namedtuple(
     "BoxTree",
-    "points ids lower upper split_axes split_values ranges depth views arrays",
+    "points ids lower upper split_axes split_values views arrays",
 )
 BoxTree.__doc__ = """Device arrays of a box tree and its kernel views.
 
-``ranges`` (int32, shape ``(leaves, 2)``) holds the packed rows of every leaf
-for the warp kernels, and ``views`` the Numba views of ``points, ids, ranges,
-lower, upper, split_axes, split_values`` in that order. ``arrays`` is the
-:class:`~gputree._device.LaunchArrays` of ``points, ids, lower, upper,
-split_axes, split_values``, the arrays that every search kernel takes.
+``views`` holds the Numba views of ``points, ids, lower, upper, split_axes,
+split_values`` in that order, and ``arrays`` is their
+:class:`~gputree._launch.LaunchArrays` group passed to every search kernel.
 """
 
 
@@ -185,11 +204,20 @@ def leaf_depth(n):
 
 
 @jitable
-def leaf_count(n):
+def leaf_count(n: int) -> int:
     """Return the number of leaves of an ``n``-point tree.
 
-    ``lower`` and ``upper`` need ``2 * leaf_count(n)`` columns and the split
-    arrays ``leaf_count(n)`` entries.
+    Parameters
+    ----------
+    n : int
+        Number of points in the tree.
+
+    Returns
+    -------
+    int
+        Power-of-two leaf count. ``lower`` and ``upper`` need
+        ``2 * leaf_count(n)`` columns; see :func:`bucket_count` for the length
+        of ``split_axes`` and ``split_values``.
     """
     return 1 << leaf_depth(n)
 
@@ -204,10 +232,19 @@ def bucket_depth(n):
 
 
 @jitable
-def bucket_count(n):
+def bucket_count(n: int) -> int:
     """Return the number of buckets of an ``n``-point tree.
 
-    ``split_axes`` and ``split_values`` need ``bucket_count(n)`` entries.
+    Parameters
+    ----------
+    n : int
+        Number of points in the tree.
+
+    Returns
+    -------
+    int
+        Power-of-two bucket count. ``split_axes`` and ``split_values`` need
+        ``bucket_count(n)`` entries.
     """
     return 1 << bucket_depth(n)
 
@@ -251,13 +288,6 @@ def widest_axis(lower, upper, node):
             best = axis
             best_extent = extent
     return best
-
-
-def leaf_ranges(n, depth):
-    """Return the host ``(leaves, 2)`` int32 array of packed leaf rows."""
-    leaves = 1 << depth
-    starts = (np.arange(leaves + 1, dtype=np.int64) * n) // leaves
-    return np.stack((starts[:-1], starts[1:]), axis=1).astype(np.int32)
 
 
 @njit(cache=True)
