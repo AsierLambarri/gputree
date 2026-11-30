@@ -1,10 +1,61 @@
 # Changelog
 
-## 0.6.0
+## 0.7.0 (2026-11-30)
+
+### New
+
+- `walk="warp"` now supports up to `k <= 64` (two sorted keys per warp lane)
+  in addition to a dedicated 5-step warp min-reduction for `k = 1`, with
+  `walk="auto"` routing `16 <= k <= 64`, small k-NN batches (`<= 4,096`
+  queries), and heavy 5D+ `k = 1` queries to the warp walk.
+- Added PEP 484 type annotations across the public API (`gputree.KDTree`,
+  `gputree.sklearn.KDTree`, `gputree.cuda`, `gputree.Rows`, `DeviceView`) and
+  shipped a `py.typed` marker (PEP 561).
+
+### Performance
+
+Measured on an NVIDIA GeForce RTX 4060 against `0.6.0`:
+
+- **6D and warp searches:** Eliminated 6D local-memory spills by extending
+  register coordinate selection to 8 dimensions, cached corner distances on the
+  warp stack to skip shuffles on pruned pops, and added branchless warp bitonic
+  merge on high-hit leaves. On 1M × 6D (1M queries, NumPy in/out), `k = 16`
+  dropped from 192 to 114 ms (**1.68×**) and radius from 428 to 239 ms
+  (**1.79×**); `k = 64` (16K queries on 1M × 6D) dropped from 14.7 to 3.6 ms
+  (**4.09×**), and `k = 64` (2K queries) from 6.62 to 0.59 ms (**11.3×**).
+- **GPU construction:** Fused child bounding-box partials into `_scatter`,
+  rewrote `_classify` with coalesced shared-memory writes, replaced 16-barrier
+  scans in `_pick` with 2-barrier warp-shuffle scans, and rewrote
+  `_bounding_box_kernel` to reduce in shared memory without a host round-trip.
+  Device builds dropped from 8.7 to 6.3 ms at 1M × 3D (**1.39×**), 11.7 to
+  8.6 ms at 1M × 6D (**1.36×**), and 88.5 to 69.2 ms at 10M × 3D (**1.28×**).
+- **Radius, sorting & dispatch:** Specialized scalar-radius kernels, replaced
+  prefix-sum tile scans with 2-barrier warp-shuffle scans, skipped long-row
+  sort passes when total matches `<= 256`, switched per-stream buffer retention
+  to amortized O(1) `deque`s, and bypassed `Pipeline` for single-chunk host
+  queries via a single-sync `download_many`.
+
+### Fixed
+
+- Fixed high-dimensional (`m > 32`) root bounding-box initialization and
+  `m > 65,536` striding in `_build.py`, plus a PTX memory-consistency hazard
+  when resetting digit histograms.
+- Fixed `gputree.sklearn.KDTree` pickling and copying so `metric` and `p` are
+  preserved, and restricted `valid_metrics` to the supported Euclidean metrics.
+- Fixed `walk="stack"` vs `walk="warp"` / `nearest_k(k=1)` tie-breaking,
+  `int32` warp query indexing overflow, `MAX_POINTS` overflow guards in radius
+  fills/sorts, `NaN` early exits in traversals and `nearest_k`/`radius_next`,
+  and `DeviceView` validation on non-2D `points`.
+- Hardened `bool`/`complex`/non-floating input validation for `k` and `r`,
+  stream-ordered host-to-device query and 1-element device radius conversion,
+  `Rows` sliced `repr` and `@njit(cache=True)` pickling, and per-context cache
+  keying across CUDA context changes.
+
+## 0.6.0 (2026-11-25)
 
 The first release on PyPI, as `gpu-kdtree` (imported as `gputree`), under the
 GNU General Public License, version 3. The tree walks ported from cudaKDTree
-keep its Apache-2.0 notice (see `NOTICE`).
+keep its Apache-2.0 notice (see [`NOTICE`](NOTICE)).
 
 ### Breaking changes
 
@@ -38,9 +89,10 @@ information that the type of a `DeviceView` carries.
   `for_dimensions(m)` raises `ValueError` for points of another width.
 - `nearest_k` has no limit on `k`: the heap of candidates lives in the two
   arrays that the caller passes.
-- `walk="auto"` on every batched search: `KDTree.query` and `query_radius`
-  (also in `@njit` code), the scikit-learn `query` and `query_radius`, and
-  `gputree.cuda.device_query` and `device_query_radius`. `"stack"` runs one
+- `walk="auto"` on every batched search: `KDTree.query`, `query_radius` and
+  `query_length` (also in `@njit` code), the scikit-learn `query` and
+  `query_radius`, and `gputree.cuda.device_query`, `device_query_radius` and
+  `device_query_length`. `"stack"` runs one
   thread per query, `"warp"` one warp per query (`k <= 32`; a larger `k`
   raises `ValueError`), and `"auto"` picks one from the tree's size and
   dimension and from `k`.
@@ -188,7 +240,7 @@ before and after the changes below:
   `@njit(parallel=True)` function, whose unsigned loop index made the row
   number a float.
 
-## 0.5.0
+## 0.5.0 (2026-11-22)
 
 Two more tree walks, literal ports of cudaKDTree's, next to its stack walk:
 the stack-free walk and closest-corner tracking (CCT). They use the same
@@ -199,15 +251,14 @@ until a rule picks the best walk for each call. There are no API changes.
 
 ### Performance
 
-On the matrix of `docs/dev/TRAVERSAL_PLAN.md` (RTX 4060, 1M and 10M uniform float32
-points in 3D and 6D):
+On the traversal matrix (RTX 4060, 1M and 10M uniform float32 points in 3D and 6D):
 
 - CCT is 1.5-2.1x faster than the stack walk on 10M points in 6D, and takes
   0.91-1.04x the time of cudaKDTree's own CCT there.
 - The stack walk stays the fastest on 1M points and for k-NN on 10M points
   in 3D; the stack-free walk wins only 1M x 6D k = 16, by at most 4%.
 
-## 0.4.0
+## 0.4.0 (2026-11-22)
 
 The searches are rebuilt on cudaKDTree. Every batched k-NN and radius query
 now runs one literal port of cudaKDTree's stack-based traversal and of its
@@ -243,13 +294,13 @@ the GPU, through the public calls on the same data:
   3.2-3.5x in 6D (for example 3.5 to 12.3 ms for 16,384 queries in 6D).
   Bringing a warp search back is the next step of the rework.
 - Against cudaKDTree compiled with nvcc on its own tree, gputree takes
-  0.72-0.97x its time on most of the cases in `docs/dev/TRAVERSAL_PLAN.md` and up to
-  1.11x on a few. Against numba-kdtree on 24 CPU threads, with NumPy input
-  and output, builds are 10-16x and queries 1.8-10x faster.
+  0.72–0.97× its time on most cases and up to 1.11× on a few. Against
+  numba-kdtree on 24 CPU threads, with NumPy input and output, builds are
+  10–16× and queries 1.8–10× faster.
 - The search kernels use 26 to 41 registers per thread; the thread searches
   of 0.3 used 56 to 63.
 
-## 0.3.0
+## 0.3.0 (2026-11-21)
 
 One tree instead of two. The left-balanced heap (one point per node) and the
 leaf index derived from it are replaced by a single box tree: every node
@@ -296,7 +347,7 @@ version 1 pickles still load (the tree is rebuilt from their points).
 - **Sorting radius rows** uses small Numba kernels (one warp or one block per
   row) instead of a global radix sort.
 - **Performance.** Compared with 0.2 on an RTX 4060 (see
-  `benchmarks/RESULTS.md`): builds are 1.6-1.9x faster at 1,048,576 points and
+  [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md)): builds are 1.6–1.9× faster at 1,048,576 points and
   2.9x at 4,194,304 (17.8 to 9.29 ms for 1,048,576 × 3D); k-NN is 1.1-2.3x
   faster, and 1.6-2.2x for `k = 1` batches of 16,384 queries; radius batches
   are unchanged (0.99-1.08x); self-queries of every point are 1.1-2.4x faster.
@@ -304,7 +355,7 @@ version 1 pickles still load (the tree is rebuilt from their points).
   process with a warm kernel cache starts in 0.6 s instead of 3.2 s; with an
   empty cache it takes 8.2 s instead of 7.2 s, because more kernels compile.
 
-## 0.2.0
+## 0.2.0 (2026-11-20)
 
 A rewrite of the implementation. Results stay exact, and version 1 pickles
 written by 0.1 still load. The public interface changed in the ways listed
@@ -357,7 +408,7 @@ under "Breaking changes".
 - **Validation.** Source coordinates on the GPU are now checked to be finite,
   and `@njit` callers get the same input validation as Python callers.
 - **Performance.** k-NN is a median 2.4× faster and radius searches a median
-  13.8× faster than 0.1; see `benchmarks/RESULTS.md`, including the few cases
+  13.8× faster than 0.1; see [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md), including the few cases
   that got slower. Compiled kernels are cached on disk, so a new process
   starts in about a second.
   Compared with the previous release on a quiet RTX 4060, single small GPU
