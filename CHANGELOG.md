@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.8.0 (2026-11-30)
+
+### Documentation and benchmarks
+
+- Added the RTX 4060 CPU/GPU comparison chart (`docs/assets/benchmark.png`) and
+  overhauled `README.md` with PyPI-safe absolute GitHub URLs, updated
+  benchmarks, a zero-CuPy CUDA kernel snippet, and collapsible `build_block`
+  reference.
+- Updated `DESIGN.md` with a table of contents, Mermaid architecture diagrams,
+  and the modular `_device` / `_pinned` / `_launch` / `_primitives` /
+  `_stack_search` / `_warp_search` / `_search` layout.
+- Fixed heading hierarchy and added `0.7.0` tables in `benchmarks/RESULTS.md`,
+  removed internal `docs/dev/` scratch notes, and refreshed
+  `examples/gputree_tour.ipynb` (with a `gputree.sklearn.KDTree` demo and zero
+  warning or local-path leaks).
+- Removed CuPy imports from `benchmarks/bench.py`, fixed its squared-distance
+  validation and `0.6+` radius API calls, and cleaned up `benchmarks/compare.py`.
+
 ## 0.7.0 (2026-11-30)
 
 ### New
