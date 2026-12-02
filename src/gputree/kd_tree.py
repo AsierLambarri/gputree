@@ -30,7 +30,7 @@ class KDTree(TreeAdapter):
     """Exact k-d tree on an NVIDIA GPU with the interface of ``numba_kdtree.KDTree``.
 
     Instances can be passed to, created in and returned from ``@numba.njit``
-    functions, and passed to ``@numba.cuda.jit`` kernels (see
+    functions, and passed to ``@numba_cuda_mlir.cuda.jit`` kernels (see
     :mod:`gputree.cuda`).
 
     Parameters

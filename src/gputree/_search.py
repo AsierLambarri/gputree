@@ -9,7 +9,7 @@ one-warp-per-query kernels in :mod:`gputree._warp_search`, according to
 from functools import cache
 
 import numpy as np
-from numba import cuda
+from numba_cuda_mlir import cuda
 
 from ._box_tree import bucket_depth, leaf_count, leaf_depth
 from ._device import as_numba, context_key, empty

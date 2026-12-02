@@ -11,7 +11,7 @@ import threading
 import weakref
 
 import numpy as np
-from numba import cuda
+from numba_cuda_mlir import cuda
 
 from ._device import as_device_array, as_stream, context_key, record, to_host
 

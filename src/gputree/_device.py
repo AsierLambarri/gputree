@@ -20,9 +20,9 @@ from collections import deque
 import cuda.core as core
 import numpy as np
 from cuda.bindings import driver
-from numba import cuda
-from numba.cuda.cudadrv.devicearray import DeviceNDArray
-from numba.cuda.cudadrv.driver import MemoryPointer
+from numba_cuda_mlir import cuda
+from numba_cuda_mlir.cuda import DeviceNDArray
+from numba_cuda_mlir.numba_cuda.cudadrv.driver import MemoryPointer
 
 LEGACY_HANDLES = (0, 1)
 """Handles that both denote the legacy default stream."""
@@ -136,7 +136,8 @@ def check_device(device_id):
         raise ValueError(
             f"the tree lives on CUDA device {device_id}, "
             f"but Numba's current device is {numba_device}; select it with "
-            f"numba.cuda.select_device({device_id}) or numba.cuda.gpus[{device_id}]"
+            f"numba_cuda_mlir.cuda.select_device({device_id}) or "
+            f"numba_cuda_mlir.cuda.gpus[{device_id}]"
         )
 
 
@@ -149,7 +150,7 @@ _contexts = {}
 def numba_context():
     """Return Numba's context for the CUDA context that is current on this thread.
 
-    This is ``numba.cuda.current_context()``, which also makes Numba's context
+    This is ``numba_cuda_mlir.cuda.current_context()``, which also makes Numba's context
     of the device current on a thread that has none (a new thread, or one whose
     context stack was emptied), but answered from a cache: Numba spends about
     2 microseconds per call querying the driver and taking a lock, and the
@@ -158,7 +159,7 @@ def numba_context():
     The cache is keyed by the handle of the current CUDA context, which the
     driver reports in a fraction of a microsecond. An entry is trusted only
     while its context is still the primary context of its device:
-    ``numba.cuda.close()`` and device resets drop that context, and the next
+    ``numba_cuda_mlir.cuda.close()`` and device resets drop that context, and the next
     ``current_context()`` call makes a new one.
     """
     handle = driver.cuCtxGetCurrent()[1]

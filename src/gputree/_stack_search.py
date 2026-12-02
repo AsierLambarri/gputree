@@ -42,8 +42,10 @@ distance and index arrays there (:func:`_make_heap_process`).
 import math
 from functools import cache
 
-from numba import cuda, float32, from_dtype, int32, int64, uint32
-from numba.cuda import libdevice
+from numba_cuda_mlir import cuda, extending
+from numba_cuda_mlir.cuda import libdevice
+from numba_cuda_mlir.numba_cuda.np.numpy_support import from_dtype
+from numba_cuda_mlir.types import float32, int32, int64, uint32
 
 from ._arithmetic import (
     coordinate_squared_distance,
@@ -94,8 +96,7 @@ def _make_get_coord(dimensions):
             """Return ``point[axis]`` without indexing at run time."""
             value = point[0]
             for other in range(1, dimensions):
-                if axis == other:
-                    value = point[other]
+                value = cuda.selp(axis == other, point[other], value)
             return value
 
     else:
@@ -217,6 +218,8 @@ def _make_stack_traversal(dimensions, element, process):
     ):
         """Walk from the root, handing every point of every reached bucket on."""
         n = int64(points.shape[0])
+        if n <= 0 or buckets <= 0 or buckets > (1 << 30):
+            return
         nodes = cuda.local.array(STACK_DEPTH, int32)
         gaps = cuda.local.array(STACK_DEPTH, float32)
         top = int32(0)
@@ -230,7 +233,7 @@ def _make_stack_traversal(dimensions, element, process):
                     near += int32(1)
                 offset = coordinate - split
                 squared_offset = offset * offset
-                if squared_offset < cull:
+                if squared_offset < cull and top < int32(STACK_DEPTH):
                     nodes[top] = near ^ int32(1)
                     gaps[top] = squared_offset
                     top += int32(1)
@@ -287,9 +290,7 @@ def _make_stack_free_move(dimensions):
         if previous == close:
             offset = coordinate - split
             following = far if offset * offset < cull else parent
-        elif previous == far:
-            following = parent
-        elif (
+        elif previous == far or (
             node < boxed
             and cull < math.inf
             and _box_distance(lower, upper, node, point, dimensions) >= cull
@@ -331,11 +332,13 @@ def _make_stack_free_traversal(dimensions, element, process):
     ):
         """Walk from the root, handing every point of every reached bucket on."""
         n = int64(points.shape[0])
-        if n == 0:
+        if n <= 0 or buckets <= 0 or buckets > (1 << 30):
             return
         previous = int32(0)
         node = int32(1)
-        while True:
+        remaining = int64(buckets) * 6
+        while remaining > 0:
+            remaining -= 1
             if node >= buckets:
                 bucket = int64(node - buckets)
                 start = int32((bucket * n) >> depth)
@@ -401,7 +404,7 @@ def _make_cct_traversal(dimensions, element, process):
     ):
         """Walk from the root, handing every point of every reached bucket on."""
         n = int64(points.shape[0])
-        if n == 0:
+        if n <= 0 or buckets <= 0 or buckets > (1 << 30):
             return
         corner = cuda.local.array(dimensions, element)
         far_corner = cuda.local.array(dimensions, element)
@@ -449,7 +452,9 @@ def _make_cct_traversal(dimensions, element, process):
             for other in range(dimensions):
                 far_corner[other] = corner[other]
             set_coord(far_corner, axis, split)
-            if _corner_distance(far_corner, point, dimensions) < cull:
+            if _corner_distance(far_corner, point, dimensions) < cull and top < int32(
+                STACK_DEPTH
+            ):
                 for other in range(dimensions):
                     corners[top, other] = far_corner[other]
                 nodes[top] = far
@@ -594,21 +599,22 @@ def _make_heap_process(load, store):
         k = rows[1]
         key = _encode(squared, row)
         if key < load(keys, 0):
-            slot = int32(0)
+            k64 = int64(k)
+            slot = int64(0)
             while True:
                 largest_key = int64(LARGEST_KEY)
-                first = int32(2 * slot + 1)
-                largest = k
-                if first < k:
+                first = 2 * slot + 1
+                largest = k64
+                if first < k64:
                     largest = first
                     largest_key = load(keys, first)
-                second = first + int32(1)
-                if second < k:
+                second = first + 1
+                if second < k64:
                     second_key = load(keys, second)
                     if second_key > largest_key:
                         largest = second
                         largest_key = second_key
-                if largest == k or largest_key < key:
+                if largest == k64 or largest_key < key:
                     store(keys, slot, key)
                     break
                 store(keys, slot, largest_key)
@@ -694,14 +700,249 @@ def _indices_and_distances(indices, distances):
 
 # Kernels ---------------------------------------------------------------------------
 
+_WALK_FACTORIES = (
+    _make_stack_traversal,
+    _make_stack_free_traversal,
+    _make_cct_traversal,
+)
+_WALK_IDS = {
+    "stack": 0,
+    "stack_free": 1,
+    "cct": 2,
+}
+_PROCESS_LIST = (
+    _closest_process,
+    _heap_process,
+    _count_process,
+    _fill_process,
+    _fill_distance_process,
+    _fill_index_key_process,
+    _fill_distance_key_process,
+)
+_PROC_CLOSEST = 0
+_PROC_HEAP = 1
+_PROC_COUNT = 2
+_FILL_LAYOUT_IDS = {
+    "indices": 3,
+    "distances": 4,
+    "index_keys": 5,
+    "distance_keys": 6,
+}
+_FILL_PACKS = (
+    None,
+    None,
+    None,
+    _indices_only,
+    _indices_and_distances,
+    _indices_only,
+    _indices_only,
+)
+
+
+def _run_traverse(
+    point,
+    points,
+    ids,
+    lower,
+    upper,
+    split_axes,
+    split_values,
+    boxed,
+    buckets,
+    depth,
+    cull,
+    values,
+    rows,
+    keys,
+    output,
+    dimensions,
+    walk_id,
+    process_id,
+):
+    """Compile-time dispatch to a tree walk without closure dispatchers."""
+    raise NotImplementedError
+
+
+@extending.overload(
+    _run_traverse,
+    prefer_literal=True,
+    typing_registry=extending.typing_registry,
+)
+def _overload_traverse(
+    point,
+    points,
+    ids,
+    lower,
+    upper,
+    split_axes,
+    split_values,
+    boxed,
+    buckets,
+    depth,
+    cull,
+    values,
+    rows,
+    keys,
+    output,
+    dimensions,
+    walk_id,
+    process_id,
+):
+    traverse = _WALK_FACTORIES[walk_id.literal_value](
+        dimensions.literal_value,
+        point.dtype,
+        _PROCESS_LIST[process_id.literal_value],
+    )
+
+    def implementation(
+        point,
+        points,
+        ids,
+        lower,
+        upper,
+        split_axes,
+        split_values,
+        boxed,
+        buckets,
+        depth,
+        cull,
+        values,
+        rows,
+        keys,
+        output,
+        dimensions,
+        walk_id,
+        process_id,
+    ):
+        traverse(
+            point,
+            points,
+            ids,
+            lower,
+            upper,
+            split_axes,
+            split_values,
+            boxed,
+            buckets,
+            depth,
+            cull,
+            values,
+            rows,
+            keys,
+            output,
+        )
+
+    return implementation
+
+
+def _run_fill_traverse(
+    point,
+    points,
+    ids,
+    lower,
+    upper,
+    split_axes,
+    split_values,
+    boxed,
+    buckets,
+    depth,
+    cull,
+    values,
+    rows,
+    keys,
+    output,
+    distances,
+    dimensions,
+    walk_id,
+    layout_id,
+):
+    """Compile-time dispatch to a fill traversal without closure dispatchers."""
+    raise NotImplementedError
+
+
+@extending.overload(
+    _run_fill_traverse,
+    prefer_literal=True,
+    typing_registry=extending.typing_registry,
+)
+def _overload_fill_traverse(
+    point,
+    points,
+    ids,
+    lower,
+    upper,
+    split_axes,
+    split_values,
+    boxed,
+    buckets,
+    depth,
+    cull,
+    values,
+    rows,
+    keys,
+    output,
+    distances,
+    dimensions,
+    walk_id,
+    layout_id,
+):
+    lid = layout_id.literal_value
+    traverse = _WALK_FACTORIES[walk_id.literal_value](
+        dimensions.literal_value,
+        point.dtype,
+        _PROCESS_LIST[lid],
+    )
+    pack = _FILL_PACKS[lid]
+
+    def implementation(
+        point,
+        points,
+        ids,
+        lower,
+        upper,
+        split_axes,
+        split_values,
+        boxed,
+        buckets,
+        depth,
+        cull,
+        values,
+        rows,
+        keys,
+        output,
+        distances,
+        dimensions,
+        walk_id,
+        layout_id,
+    ):
+        traverse(
+            point,
+            points,
+            ids,
+            lower,
+            upper,
+            split_axes,
+            split_values,
+            boxed,
+            buckets,
+            depth,
+            cull,
+            values,
+            rows,
+            keys,
+            pack(output, distances),
+        )
+
+    return implementation
+
 
 @cache
 def _closest_kernel(dimensions, dtype, walk):
     """Return the nearest-point kernel for one dimension, dtype and walk."""
     element = from_dtype(dtype)
-    traverse = WALKS[walk](dimensions, element, _closest_process)
+    walk_id = _WALK_IDS[walk]
 
-    @cuda.jit(cache=True)
+    @cuda.jit(cache=True, lto=True)
     def search(
         queries,
         points,
@@ -727,9 +968,10 @@ def _closest_kernel(dimensions, dtype, walk):
         values = cuda.local.array(2, float32)
         rows = cuda.local.array(2, int32)
         keys = cuda.local.array(1, int64)
-        values[0] = float32(bound) * float32(bound)
+        cutoff = float32(bound) * float32(bound)
+        values[0] = cutoff
         rows[0] = int32(-1)
-        traverse(
+        _run_traverse(
             point,
             points,
             ids,
@@ -740,13 +982,16 @@ def _closest_kernel(dimensions, dtype, walk):
             boxed,
             buckets,
             depth,
-            values[0],
+            cutoff,
             values,
             rows,
             keys,
             distances,
+            dimensions,
+            walk_id,
+            _PROC_CLOSEST,
         )
-        found = rows[0] >= 0
+        found = rows[0] >= 0 and (values[0] < cutoff or bound == math.inf)
         distances[query, 0] = values[0] if found else math.inf
         indices[query, 0] = ids[rows[0]] if found else -1
         counts[query] = 1 if found else 0
@@ -759,9 +1004,10 @@ def _k_nearest_kernel(dimensions, dtype, slots, sort, walk):
     """Return the k-NN kernel for one dimension, dtype, heap size, order and walk."""
     element = from_dtype(dtype)
     local_slots = max(slots, 1)
-    traverse = WALKS[walk](dimensions, element, _heap_process)
+    is_sorted = bool(sort)
+    walk_id = _WALK_IDS[walk]
 
-    @cuda.jit(cache=True)
+    @cuda.jit(cache=True, lto=True)
     def search(
         queries,
         points,
@@ -788,7 +1034,7 @@ def _k_nearest_kernel(dimensions, dtype, slots, sort, walk):
         _load_query(queries, query, point, dimensions)
         values = cuda.local.array(2, float32)
         rows = cuda.local.array(2, int32)
-        if slots == 0:
+        if slots == 0:  # noqa: SIM108 - compile-time dead-branch selection
             keys = scratch[query]  # large heaps live in global memory
         else:
             keys = cuda.local.array(local_slots, int64)
@@ -798,7 +1044,7 @@ def _k_nearest_kernel(dimensions, dtype, slots, sort, walk):
             keys[slot] = empty
         values[0] = cutoff
         rows[1] = k
-        traverse(
+        _run_traverse(
             point,
             points,
             ids,
@@ -814,8 +1060,11 @@ def _k_nearest_kernel(dimensions, dtype, slots, sort, walk):
             rows,
             keys,
             distances,
+            dimensions,
+            walk_id,
+            _PROC_HEAP,
         )
-        if sort:
+        if is_sorted:
             _sort_heap(keys, k)
         # Read the entries out in order; points at a finite bound do not count.
         found = 0
@@ -839,9 +1088,10 @@ def _k_nearest_kernel(dimensions, dtype, slots, sort, walk):
 def _count_kernel(dimensions, dtype, walk, scalar=False):
     """Return the radius-count kernel for one dimension, dtype and walk."""
     element = from_dtype(dtype)
-    traverse = WALKS[walk](dimensions, element, _count_process)
+    walk_id = _WALK_IDS[walk]
+    is_scalar = bool(scalar)
 
-    @cuda.jit(cache=True)
+    @cuda.jit(cache=True, lto=True)
     def search(
         queries,
         points,
@@ -865,11 +1115,11 @@ def _count_kernel(dimensions, dtype, walk, scalar=False):
         values = cuda.local.array(2, float32)
         rows = cuda.local.array(2, int32)
         keys = cuda.local.array(1, int64)
-        radius = float32(radii) if scalar else float32(radii[query])
+        radius = float32(radii) if is_scalar else float32(radii[query])
         values[0] = radius * radius
         values[1] = libdevice.nextafterf(values[0], float32(math.inf))
         rows[0] = int32(0)
-        traverse(
+        _run_traverse(
             point,
             points,
             ids,
@@ -885,6 +1135,9 @@ def _count_kernel(dimensions, dtype, walk, scalar=False):
             rows,
             keys,
             counts,
+            dimensions,
+            walk_id,
+            _PROC_COUNT,
         )
         counts[query] = rows[0]
 
@@ -908,10 +1161,11 @@ def _fill_kernel(dimensions, dtype, walk, layout="indices", scalar=False):
     writes to ``output`` (and ``distances``); see :func:`fill`.
     """
     element = from_dtype(dtype)
-    process, pack = _FILL_PROCESSES[layout]
-    traverse = WALKS[walk](dimensions, element, process)
+    walk_id = _WALK_IDS[walk]
+    layout_id = _FILL_LAYOUT_IDS[layout]
+    is_scalar = bool(scalar)
 
-    @cuda.jit(cache=True)
+    @cuda.jit(cache=True, lto=True)
     def search(
         queries,
         points,
@@ -934,18 +1188,18 @@ def _fill_kernel(dimensions, dtype, walk, layout="indices", scalar=False):
         if query >= n_queries:
             return
         total = offsets[n_queries]
-        if total > output.shape[0] or total >= MAX_POINTS:
+        if total < 0 or total > output.shape[0] or total >= MAX_POINTS:
             return
         point = cuda.local.array(dimensions, element)
         _load_query(queries, query, point, dimensions)
         values = cuda.local.array(2, float32)
         rows = cuda.local.array(2, int32)
         keys = cuda.local.array(1, int64)
-        radius = float32(radii) if scalar else float32(radii[query])
+        radius = float32(radii) if is_scalar else float32(radii[query])
         values[0] = radius * radius
         values[1] = libdevice.nextafterf(values[0], float32(math.inf))
         keys[0] = offsets[query]
-        traverse(
+        _run_fill_traverse(
             point,
             points,
             ids,
@@ -960,7 +1214,11 @@ def _fill_kernel(dimensions, dtype, walk, layout="indices", scalar=False):
             values,
             rows,
             keys,
-            pack(output, distances),
+            output,
+            distances,
+            dimensions,
+            walk_id,
+            layout_id,
         )
 
     return search

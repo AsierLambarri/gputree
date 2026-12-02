@@ -8,9 +8,16 @@ the GPU. (Left alone, NVVM fuses some operations and LLVM on the CPU fuses
 none.) The tests compile it for the CPU to reproduce the searches exactly.
 """
 
-from numba import float32, float64, types
-from numba.core.extending import intrinsic, overload
-from numba.cuda import libdevice
+from numba import float32 as cpu_float32
+from numba import float64 as cpu_float64
+from numba import types as cpu_types
+from numba.core.extending import intrinsic
+from numba.core.extending import overload as cpu_overload
+from numba_cuda_mlir import extending as mlir_extending
+from numba_cuda_mlir import types as mlir_types
+from numba_cuda_mlir.cuda import libdevice
+from numba_cuda_mlir.types import float32 as gpu_float32
+from numba_cuda_mlir.types import float64 as gpu_float64
 
 from ._jit import jitable
 
@@ -34,24 +41,24 @@ def _llvm_fma_in_type(typing_context, a, b, c):
     return signature, codegen
 
 
-@overload(fused_multiply_add_in_type, target="cpu")
+@cpu_overload(fused_multiply_add_in_type, target="cpu")
 def _fused_multiply_add_in_type_cpu(a, b, c):
     """Fused multiply-add in float32 or float64 on the CPU."""
-    kind = float32 if c == types.float32 else float64
+    kind = cpu_float32 if c == cpu_types.float32 else cpu_float64
     return lambda a, b, c: _llvm_fma_in_type(kind(a), kind(b), kind(c))
 
 
-@overload(fused_multiply_add_in_type, target="cuda")
+@mlir_extending.overload(
+    fused_multiply_add_in_type,
+    typing_registry=mlir_extending.typing_registry,
+)
 def _fused_multiply_add_in_type_cuda(a, b, c):
     """Fused multiply-add in float32 or float64 on the GPU."""
-    if c == types.float32:
-        return lambda a, b, c: libdevice.fmaf(float32(a), float32(b), float32(c))
-    return lambda a, b, c: libdevice.fma(float64(a), float64(b), float64(c))
-
-
-def _single_precision(points, point):
-    """Return True when both arrays are float32."""
-    return points.dtype == types.float32 and point.dtype == types.float32
+    if c == mlir_types.float32:
+        return lambda a, b, c: libdevice.fmaf(
+            gpu_float32(a), gpu_float32(b), gpu_float32(c)
+        )
+    return lambda a, b, c: libdevice.fma(gpu_float64(a), gpu_float64(b), gpu_float64(c))
 
 
 def narrow(points, point, value):
@@ -63,12 +70,23 @@ def narrow(points, point, value):
     return value
 
 
-@overload(narrow, target="generic")
-def _narrow(points, point, value):
-    """Pick the conversion to the distance precision."""
-    if _single_precision(points, point):
-        return lambda points, point, value: float32(value)
-    return lambda points, point, value: float64(value)
+@cpu_overload(narrow, target="cpu")
+def _narrow_cpu(points, point, value):
+    """Pick the conversion to the distance precision on the CPU."""
+    if points.dtype == cpu_types.float32 and point.dtype == cpu_types.float32:
+        return lambda points, point, value: cpu_float32(value)
+    return lambda points, point, value: cpu_float64(value)
+
+
+@mlir_extending.overload(
+    narrow,
+    typing_registry=mlir_extending.typing_registry,
+)
+def _narrow_cuda(points, point, value):
+    """Pick the conversion to the distance precision on the GPU."""
+    if points.dtype == mlir_types.float32 and point.dtype == mlir_types.float32:
+        return lambda points, point, value: gpu_float32(value)
+    return lambda points, point, value: gpu_float64(value)
 
 
 @jitable

@@ -1,4 +1,4 @@
-"""Device functions for ``@numba.cuda.jit`` kernels: one thread answers one query.
+"""Device functions for ``numba_cuda_mlir`` CUDA kernels: one thread per query.
 
 :func:`nearest`, :func:`nearest_k`, :func:`radius_count` and
 :func:`radius_next` are stubs that carry the documentation. Their
@@ -22,10 +22,11 @@ shape is computed from the number of points at every call.
 import math
 from typing import Any, NoReturn
 
-from numba import cuda, float32, int32, int64, types
-from numba.core.errors import TypingError
-from numba.core.extending import overload
-from numba.cuda import libdevice
+from numba_cuda_mlir import cuda, extending, types
+from numba_cuda_mlir.cuda import libdevice
+from numba_cuda_mlir.errors import TypingError
+from numba_cuda_mlir.extending import overload
+from numba_cuda_mlir.types import float32, int32, int64
 
 from ._arithmetic import coordinate_squared_distance
 from ._box_tree import bucket_depth, leaf_count, leaf_start
@@ -48,7 +49,7 @@ def _device_function(name: str) -> NoReturn:
     """Raise the error of a device function called from Python."""
     raise TypeError(
         f"gputree.cuda.{name} is a device function: call it from a "
-        "numba.cuda.jit kernel"
+        "numba_cuda_mlir.cuda.jit kernel"
     )
 
 
@@ -57,7 +58,7 @@ def nearest(
 ) -> tuple[float, int]:
     """Return the nearest point to ``point`` as ``(squared distance, index)``.
 
-    A device function for ``@numba.cuda.jit`` kernels, run by one thread. It
+    A device function for ``@numba_cuda_mlir.cuda.jit`` kernels, run by one thread. It
     uses the stack walk of :func:`gputree.cuda.device_query`, ranks candidates
     by float32 squared Euclidean distance, and returns the same result as
     ``device_query(tree, point[None], k=1, walk="stack")``.
@@ -87,7 +88,7 @@ def nearest(
     ------
     TypeError
         If called from Python.
-    numba.core.errors.TypingError
+    numba_cuda_mlir.errors.TypingError
         At compile time, if the type of ``view`` carries no dimension.
 
     Examples
@@ -110,7 +111,7 @@ def nearest_k(
 ) -> int:
     """Find the ``k`` nearest points to ``point``, with ``k = len(distances)``.
 
-    A device function for ``@numba.cuda.jit`` kernels, run by one thread. It
+    A device function for ``@numba_cuda_mlir.cuda.jit`` kernels, run by one thread. It
     uses the stack walk of :func:`gputree.cuda.device_query`, ranks candidates
     by float32 squared Euclidean distance, and fills the row that
     ``device_query(tree, point[None], k=k, walk="stack")`` returns. ``k`` is
@@ -144,7 +145,7 @@ def nearest_k(
     ------
     TypeError
         If called from Python.
-    numba.core.errors.TypingError
+    numba_cuda_mlir.errors.TypingError
         At compile time, if the type of ``view`` carries no dimension or the
         dtypes of ``distances`` and ``indices`` are not float32 and int32.
 
@@ -172,7 +173,7 @@ def nearest_k(
 def radius_count(view: Any, point: Any, r: float) -> int:
     """Return the number of points within distance ``r`` of ``point``.
 
-    A device function for ``@numba.cuda.jit`` kernels, run by one thread. It
+    A device function for ``@numba_cuda_mlir.cuda.jit`` kernels, run by one thread. It
     uses the stack walk of :func:`gputree.cuda.device_query_length` and
     returns the same count.
 
@@ -196,7 +197,7 @@ def radius_count(view: Any, point: Any, r: float) -> int:
     ------
     TypeError
         If called from Python.
-    numba.core.errors.TypingError
+    numba_cuda_mlir.errors.TypingError
         At compile time, if the type of ``view`` carries no dimension.
 
     Examples
@@ -220,7 +221,7 @@ def radius_next(
 ) -> tuple[int, int, int, int]:
     """Return the next point within ``r`` of ``point`` and the walk's state.
 
-    A device function for ``@numba.cuda.jit`` kernels, run by one thread. It
+    A device function for ``@numba_cuda_mlir.cuda.jit`` kernels, run by one thread. It
     visits the matches of :func:`radius_count` one at a time, in the order in
     which ``device_query_radius(..., walk="stack", return_sorted=False)``
     lists them (depth first, nearer child first). Start with ``node=0,
@@ -254,7 +255,7 @@ def radius_next(
     ------
     TypeError
         If called from Python.
-    numba.core.errors.TypingError
+    numba_cuda_mlir.errors.TypingError
         At compile time, if the type of ``view`` carries no dimension.
 
     Notes
@@ -332,7 +333,7 @@ def _copy_point(point, query, dimensions):
 # Implementations -------------------------------------------------------------------
 
 
-@overload(nearest, target="cuda")
+@overload(nearest, typing_registry=extending.typing_registry)
 def _nearest(view, point, distance_upper_bound=math.inf):
     """Compile :func:`nearest`: the stack walk around the closest-point result."""
     dimensions, element = _tree_type(view)
@@ -396,7 +397,7 @@ _pair_heap_process = _make_heap_process(_load_pair, _store_pair)
 _sort_pair_heap = _make_sort_heap(_load_pair, _store_pair)
 
 
-@overload(nearest_k, target="cuda")
+@overload(nearest_k, typing_registry=extending.typing_registry)
 def _nearest_k(view, point, distances, indices, distance_upper_bound=math.inf):
     """Compile :func:`nearest_k`: the stack walk around a heap in two arrays."""
     dimensions, element = _tree_type(view)
@@ -468,7 +469,7 @@ def _nearest_k(view, point, distances, indices, distance_upper_bound=math.inf):
     return implementation
 
 
-@overload(radius_count, target="cuda")
+@overload(radius_count, typing_registry=extending.typing_registry)
 def _radius_count(view, point, r):
     """Compile :func:`radius_count`: the stack walk around the count result."""
     dimensions, element = _tree_type(view)
@@ -511,7 +512,7 @@ def _radius_count(view, point, r):
     return implementation
 
 
-@overload(radius_next, target="cuda")
+@overload(radius_next, typing_registry=extending.typing_registry)
 def _radius_next(view, point, r, node=0, previous=-1, row=0):
     """Compile :func:`radius_next`: the stack-free walk, resumable inside a bucket."""
     dimensions, element = _tree_type(view)

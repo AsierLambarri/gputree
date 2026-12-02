@@ -24,11 +24,13 @@ from numba.extending import (
     box,
     make_attribute_wrapper,
     models,
-    overload as nb_overload,
     overload_attribute,
     register_model,
     typeof_impl,
     unbox,
+)
+from numba.extending import (
+    overload as nb_overload,
 )
 from numpy.typing import ArrayLike, NDArray
 

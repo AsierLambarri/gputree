@@ -20,8 +20,9 @@ over the lanes of a warp (:func:`_sort_lanes`, :func:`_merge_lanes`).
 from functools import cache
 
 import numpy as np
-from numba import cuda, int32, int64
-from numba.cuda import libdevice
+from numba_cuda_mlir import cuda
+from numba_cuda_mlir.cuda import libdevice
+from numba_cuda_mlir.types import int32, int64, uint32
 
 from ._device import (
     as_numba,
@@ -34,7 +35,7 @@ from ._launch import launch, launch_kernel
 from ._primitives import zeros
 from ._search import no_distances
 from ._stack_search import MAX_POINTS
-from ._warp_search import FULL_MASK, WARP
+from ._warp_search import WARP, _warp_merge_64, _warp_sort_32
 
 KEY = np.dtype(np.int64)
 """The type of the keys that sorted radius fills write, one per match."""
@@ -88,34 +89,51 @@ def _make_sort(barrier):
         """Run one step of the network on the comparators of this thread.
 
         A comparator sits at an entry with a clear ``half`` bit and compares it
-        with the entry ``mirrored`` flips it to.
+        with the entry ``mirrored`` flips it to. All arguments are ``uint32``
+        with ``length <= MAX_POINTS`` and ``comparators <= 2**30``.
         """
-        for comparator in range(first, comparators, step):
-            low = comparator & (half - 1)
-            item = ((comparator - low) << 1) | low
-            partner = item ^ mirrored
-            if partner < length and values[partner] < values[item]:
-                values[item], values[partner] = values[partner], values[item]
+        mask = uint32(half - uint32(1))
+        comparator = first
+        while comparator < comparators:
+            low = uint32(comparator & mask)
+            item = uint32((uint32(comparator - low) << uint32(1)) | low)
+            partner = uint32(item ^ mirrored)
+            if partner < length:
+                vp = values[partner]
+                vi = values[item]
+                if vp < vi:
+                    values[item] = vp
+                    values[partner] = vi
+            comparator = uint32(comparator + step)
 
     @cuda.jit(device=True, inline=True)
     def sort(values, length, first, step):
         """Sort ``values[:length]`` ascending with the threads of one group."""
-        padded = 1
-        while padded < length:
-            padded *= 2
-        comparators = padded // 2
-        width = 2
-        while width <= padded:
+        if length <= int32(1) or step <= int32(0):
+            return
+        ulength = uint32(length)
+        ufirst = uint32(first)
+        ustep = uint32(step)
+        padded = uint32(1)
+        while padded < ulength and padded < uint32(0x80000000):
+            padded = uint32(padded << uint32(1))
+        comparators = uint32(padded >> uint32(1))
+        stage_half = uint32(1)
+        while stage_half <= comparators:
+            half = stage_half
+            mirrored = uint32(uint32(stage_half << uint32(1)) - uint32(1))
             compare_exchange(
-                values, length, width // 2, width - 1, first, step, comparators
+                values, ulength, half, mirrored, ufirst, ustep, comparators
             )
             barrier()
-            half = width // 4
-            while half:
-                compare_exchange(values, length, half, half, first, step, comparators)
+            half = uint32(half >> uint32(1))
+            while half > uint32(0):
+                compare_exchange(
+                    values, ulength, half, half, ufirst, ustep, comparators
+                )
                 barrier()
-                half //= 2
-            width *= 2
+                half = uint32(half >> uint32(1))
+            stage_half = uint32(stage_half << uint32(1))
 
     return sort
 
@@ -134,57 +152,8 @@ def _synchronize_block():
 
 _sort_by_warp = _make_sort(_synchronize_warp)
 _sort_by_block = _make_sort(_synchronize_block)
-
-
-@cuda.jit(device=True, inline=True)
-def _compare_lanes(key, lane, mirrored, half):
-    """Return ``key`` after one step of the network, between the lanes of a warp.
-
-    Lane ``lane`` compares its key with the one of lane ``lane ^ mirrored``
-    and keeps the smaller if its ``half`` bit is clear, the larger otherwise.
-    """
-    other = cuda.shfl_xor_sync(FULL_MASK, key, mirrored)
-    if (other < key) == ((lane & half) == 0):
-        return other
-    return key
-
-
-@cuda.jit(device=True, inline=True)
-def _sort_lanes(key, lane):
-    """Return the ``lane``-th smallest of the 32 keys of a warp, one per lane.
-
-    This is the network of :func:`_make_sort` in registers: every comparator
-    is a shuffle between two lanes.
-    """
-    width = 2
-    while width <= WARP:
-        key = _compare_lanes(key, lane, width - 1, width // 2)
-        half = width // 4
-        while half:
-            key = _compare_lanes(key, lane, half, half)
-            half //= 2
-        width *= 2
-    return key
-
-
-@cuda.jit(device=True, inline=True)
-def _merge_lanes(first, second, lane):
-    """Merge the sorted keys of two warps, one per lane each, into 64 sorted keys.
-
-    Returns ``(lower, upper)``: the 32 smallest keys and the 32 largest, each
-    ordered by lane. This is the last merge of the network: a step between
-    mirrored keys (the ``i``-th with the ``63 - i``-th), then half steps.
-    """
-    first_mirrored = cuda.shfl_xor_sync(FULL_MASK, first, WARP - 1)
-    second_mirrored = cuda.shfl_xor_sync(FULL_MASK, second, WARP - 1)
-    lower = min(first, second_mirrored)
-    upper = max(first_mirrored, second)
-    half = WARP // 2
-    while half:
-        lower = _compare_lanes(lower, lane, half, half)
-        upper = _compare_lanes(upper, lane, half, half)
-        half //= 2
-    return lower, upper
+_sort_lanes = _warp_sort_32
+_merge_lanes = _warp_merge_64
 
 
 # Kernels ---------------------------------------------------------------------------
@@ -200,17 +169,18 @@ def _write_match(key, slot, indices, distances, by_distance, with_distances):
     """
     high = int32(key >> 32)
     low = int32(key & 0xFFFFFFFF)
+    uslot = uint32(slot)
     if by_distance:
-        indices[slot] = low
+        indices[uslot] = low
         if with_distances:
-            distances[slot] = libdevice.int_as_float(high)
+            distances[uslot] = libdevice.int_as_float(high)
     else:
-        indices[slot] = high
+        indices[uslot] = high
         if with_distances:
-            distances[slot] = libdevice.int_as_float(low)
+            distances[uslot] = libdevice.int_as_float(low)
 
 
-@cuda.jit(cache=True)
+@cuda.jit(cache=True, lto=True)
 def _sort_short_rows(
     offsets,
     keys,
@@ -228,89 +198,102 @@ def _sort_short_rows(
     keys, which is how a too small fill signals its overflow.
     """
     tiles = cuda.shared.array((WARPS_PER_BLOCK, WARP_ROW), int64)
-    n_rows = offsets.size - 1
-    total = offsets[n_rows]
-    if total > keys.size or total >= MAX_POINTS:
+    n_rows = int64(offsets.size) - 1
+    if n_rows <= 0:
         return
-    warp = cuda.threadIdx.x // WARP
-    lane = cuda.threadIdx.x % WARP
-    tile = tiles[warp]
-    first_row = cuda.blockIdx.x * WARPS_PER_BLOCK + warp
-    for row in range(first_row, n_rows, cuda.gridDim.x * WARPS_PER_BLOCK):
-        start = offsets[row]
-        length = offsets[row + 1] - start
-        if length <= 0:
-            continue
-        if length == 1:
-            if lane == 0:
+    total = offsets[n_rows]
+    if total < 0 or total > keys.size or total >= MAX_POINTS:
+        return
+    warp = int32(cuda.threadIdx.x >> 5)
+    lane = int32(cuda.laneid)
+    ulane = uint32(lane)
+    tile = tiles[uint32(warp)]
+    row = int64(cuda.blockIdx.x) * WARPS_PER_BLOCK + warp
+    stride = int64(cuda.gridDim.x) * WARPS_PER_BLOCK
+    while row < n_rows:
+        start_i = offsets[row]
+        length = int32(offsets[row + 1] - start_i)
+        if length == int32(1):
+            if lane == int32(0):
+                ustart = uint32(start_i)
                 _write_match(
-                    keys[start],
-                    start,
+                    keys[ustart],
+                    ustart,
                     indices,
                     distances,
                     by_distance,
                     with_distances,
                 )
-            continue
-        if length > WARP_ROW:
-            if lane == 0:
-                long_rows[cuda.atomic.add(long_count, 0, 1)] = row
-            continue
-        if length <= REGISTER_ROW:
-            # One or two keys per lane: sort and unpack straight from registers,
-            # avoiding shared-memory traffic and extra warp barriers.
-            lower = _sort_lanes(keys[start + lane] if lane < length else LARGEST, lane)
-            if length <= WARP:
-                if lane < length:
+        elif length > int32(WARP_ROW):
+            if lane == int32(0):
+                long_rows[cuda.atomic.add(long_count, 0, 1)] = int32(row)
+        elif length > int32(0):
+            ustart = uint32(start_i)
+            ulength = uint32(length)
+            if length <= int32(REGISTER_ROW):
+                # One or two keys per lane: sort and unpack straight from
+                # registers, avoiding shared-memory traffic and warp barriers.
+                k0 = keys[uint32(ustart + ulane)] if ulane < ulength else int64(LARGEST)
+                lower = _sort_lanes(k0, lane)
+                if length <= int32(WARP):
+                    if ulane < ulength:
+                        _write_match(
+                            lower,
+                            uint32(ustart + ulane),
+                            indices,
+                            distances,
+                            by_distance,
+                            with_distances,
+                        )
+                else:
+                    slot1 = uint32(ulane + uint32(WARP))
+                    k1 = (
+                        keys[uint32(ustart + slot1)]
+                        if slot1 < ulength
+                        else int64(LARGEST)
+                    )
+                    upper = _sort_lanes(k1, lane)
+                    lower, upper = _merge_lanes(lower, upper, lane)
                     _write_match(
                         lower,
-                        start + lane,
+                        uint32(ustart + ulane),
                         indices,
                         distances,
                         by_distance,
                         with_distances,
                     )
+                    if slot1 < ulength:
+                        _write_match(
+                            upper,
+                            uint32(ustart + slot1),
+                            indices,
+                            distances,
+                            by_distance,
+                            with_distances,
+                        )
             else:
-                upper = _sort_lanes(
-                    keys[start + WARP + lane] if WARP + lane < length else LARGEST,
-                    lane,
-                )
-                lower, upper = _merge_lanes(lower, upper, lane)
-                _write_match(
-                    lower,
-                    start + lane,
-                    indices,
-                    distances,
-                    by_distance,
-                    with_distances,
-                )
-                if WARP + lane < length:
+                item = ulane
+                while item < ulength:
+                    tile[item] = keys[uint32(ustart + item)]
+                    item = uint32(item + uint32(WARP))
+                cuda.syncwarp()
+                _sort_by_warp(tile, length, lane, int32(WARP))
+                item = ulane
+                while item < ulength:
                     _write_match(
-                        upper,
-                        start + WARP + lane,
+                        tile[item],
+                        uint32(ustart + item),
                         indices,
                         distances,
                         by_distance,
                         with_distances,
                     )
-            continue
-        for item in range(lane, length, WARP):
-            tile[item] = keys[start + item]
-        cuda.syncwarp()
-        _sort_by_warp(tile, length, lane, WARP)
-        for item in range(lane, length, WARP):
-            _write_match(
-                tile[item],
-                start + item,
-                indices,
-                distances,
-                by_distance,
-                with_distances,
-            )
-        cuda.syncwarp()  # the next row overwrites the tile
+                    item = uint32(item + uint32(WARP))
+                cuda.syncwarp()  # the next row overwrites the tile
+        row += stride
 
 
-@cuda.jit(cache=True)
+@cuda.jit(cache=True, lto=True)
 def _sort_long_rows(
     offsets,
     keys,
@@ -326,30 +309,57 @@ def _sort_long_rows(
     A fixed grid of blocks takes the listed rows in turn, one block per row.
     """
     tile = cuda.shared.array(BLOCK_ROW, int64)
-    thread = cuda.threadIdx.x
-    for entry in range(cuda.blockIdx.x, long_count[0], cuda.gridDim.x):
+    count = int64(long_count[0])
+    if count <= 0:
+        return
+    thread = int32(cuda.threadIdx.x)
+    bdim = int32(cuda.blockDim.x)
+    uthread = uint32(thread)
+    ubdim = uint32(bdim)
+    gdim = int64(cuda.gridDim.x)
+    entry = int64(cuda.blockIdx.x)
+    while entry < count:
         row = long_rows[entry]
-        start = offsets[row]
-        length = offsets[row + 1] - start
-        if length <= BLOCK_ROW:
-            for item in range(thread, length, cuda.blockDim.x):
-                tile[item] = keys[start + item]
-            cuda.syncthreads()
-            _sort_by_block(tile, length, thread, cuda.blockDim.x)
-            sorted_keys = tile
-        else:
-            sorted_keys = keys[start : start + length]
-            _sort_by_block(sorted_keys, length, thread, cuda.blockDim.x)
-        for item in range(thread, length, cuda.blockDim.x):
-            _write_match(
-                sorted_keys[item],
-                start + item,
-                indices,
-                distances,
-                by_distance,
-                with_distances,
-            )
-        cuda.syncthreads()  # the next row overwrites the tile
+        start_i = offsets[row]
+        end_i = offsets[row + 1]
+        length = int32(end_i - start_i)
+        if length > int32(0):
+            ustart = uint32(start_i)
+            ulength = uint32(length)
+            if length <= int32(BLOCK_ROW):
+                item = uthread
+                while item < ulength:
+                    tile[item] = keys[uint32(ustart + item)]
+                    item = uint32(item + ubdim)
+                cuda.syncthreads()
+                _sort_by_block(tile, length, thread, bdim)
+                item = uthread
+                while item < ulength:
+                    _write_match(
+                        tile[item],
+                        uint32(ustart + item),
+                        indices,
+                        distances,
+                        by_distance,
+                        with_distances,
+                    )
+                    item = uint32(item + ubdim)
+            else:
+                sorted_keys = keys[start_i:end_i]
+                _sort_by_block(sorted_keys, length, thread, bdim)
+                item = uthread
+                while item < ulength:
+                    _write_match(
+                        sorted_keys[item],
+                        uint32(ustart + item),
+                        indices,
+                        distances,
+                        by_distance,
+                        with_distances,
+                    )
+                    item = uint32(item + ubdim)
+            cuda.syncthreads()  # the next row overwrites the tile
+        entry += gdim
 
 
 @cache

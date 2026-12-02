@@ -8,7 +8,7 @@ from functools import cache
 
 import numpy as np
 from cuda.bindings import driver
-from numba import cuda, types
+from numba_cuda_mlir import cuda, types
 
 from ._device import (
     _check,
@@ -27,14 +27,14 @@ SCAN_TILE = SCAN_THREADS * SCAN_ITEMS
 """Elements scanned by one block of the prefix sum."""
 
 
-@cuda.jit(cache=True)
+@cuda.jit(cache=True, lto=True)
 def _fill_kernel(out, value):
     """Set every element of the 1-D array ``out`` to ``value``."""
     for position in range(cuda.grid(1), out.size, cuda.gridsize(1)):
         out[position] = value
 
 
-@cuda.jit(cache=True)
+@cuda.jit(cache=True, lto=True)
 def _scatter_rows_kernel(points, ids, out):
     """Compute ``out[ids[i], :] = points[i, :]``."""
     columns = points.shape[1]
@@ -44,14 +44,14 @@ def _scatter_rows_kernel(points, ids, out):
         out[ids[row], column] = points[row, column]
 
 
-@cuda.jit(cache=True)
+@cuda.jit(cache=True, lto=True)
 def _copy_1d_kernel(source, out):
     """Copy a strided 1-D array."""
     for position in range(cuda.grid(1), out.size, cuda.gridsize(1)):
         out[position] = source[position]
 
 
-@cuda.jit(cache=True)
+@cuda.jit(cache=True, lto=True)
 def _copy_2d_kernel(source, out):
     """Copy a strided 2-D array."""
     columns = out.shape[1]
@@ -136,7 +136,7 @@ def ascontiguous(array, stream=None, dtype=None):
 # Prefix sum ------------------------------------------------------------------------
 
 
-@cuda.jit(device=True)
+@cuda.jit(device=True, inline=True)
 def _scan_tile(values, out, totals, store_total, shift, limit):
     """Inclusive-scan one tile of ``SCAN_TILE`` items of the calling block.
 
@@ -151,9 +151,9 @@ def _scan_tile(values, out, totals, store_total, shift, limit):
     warp_sums = cuda.shared.array(SCAN_WARPS, types.int64)
     local = cuda.local.array(SCAN_ITEMS, types.int64)
     thread = cuda.threadIdx.x
-    warp = thread // 32
-    lane = thread % 32
-    block_first = cuda.blockIdx.x * SCAN_TILE
+    warp = thread >> 5
+    lane = cuda.laneid
+    block_first = types.int64(cuda.blockIdx.x) * SCAN_TILE
     n = values.size
     for item in range(SCAN_ITEMS):
         idx = item * SCAN_THREADS + thread
@@ -166,12 +166,16 @@ def _scan_tile(values, out, totals, store_total, shift, limit):
         running += tile[base + item]
         local[item] = running
     total = running
-    offset = 1
-    while offset < 32:
-        below = cuda.shfl_up_sync(0xFFFFFFFF, total, offset)
-        if lane >= offset:
-            total += below
-        offset *= 2
+    below = cuda.shfl_up_sync(0xFFFFFFFF, total, 1)
+    total = cuda.selp(lane >= 1, total + below, total)
+    below = cuda.shfl_up_sync(0xFFFFFFFF, total, 2)
+    total = cuda.selp(lane >= 2, total + below, total)
+    below = cuda.shfl_up_sync(0xFFFFFFFF, total, 4)
+    total = cuda.selp(lane >= 4, total + below, total)
+    below = cuda.shfl_up_sync(0xFFFFFFFF, total, 8)
+    total = cuda.selp(lane >= 8, total + below, total)
+    below = cuda.shfl_up_sync(0xFFFFFFFF, total, 16)
+    total = cuda.selp(lane >= 16, total + below, total)
     if lane == 31:
         warp_sums[warp] = total
     cuda.syncthreads()
@@ -192,7 +196,7 @@ def _scan_tile(values, out, totals, store_total, shift, limit):
             out[position + shift] = min(tile[idx], limit)
 
 
-@cuda.jit(cache=True)
+@cuda.jit(cache=True, lto=True)
 def _scan_tiles(values, out, totals, shift, limit):
     """Inclusive-scan one tile per block into ``out``, storing tile totals.
 
@@ -203,13 +207,13 @@ def _scan_tiles(values, out, totals, shift, limit):
     _scan_tile(values, out, totals, True, shift, limit)
 
 
-@cuda.jit(cache=True)
+@cuda.jit(cache=True, lto=True)
 def _scan_single_tile(values, out, limit):
     """Inclusive-scan ``values`` of at most one tile into ``out``."""
     _scan_tile(values, out, out, False, 0, limit)
 
 
-@cuda.jit(cache=True)
+@cuda.jit(cache=True, lto=True)
 def _scan_offsets_single_tile(values, offsets, limit):
     """Write ``offsets[0] = 0`` and the inclusive scan of ``values`` after it."""
     if cuda.threadIdx.x == 0:
@@ -217,10 +221,10 @@ def _scan_offsets_single_tile(values, offsets, limit):
     _scan_tile(values, offsets[1:], offsets, False, 0, limit)
 
 
-@cuda.jit(cache=True)
+@cuda.jit(cache=True, lto=True)
 def _add_tile_offsets(out, scanned_totals, shift, limit):
     """Add the scanned total of all previous tiles to every tile after the first."""
-    tile = cuda.blockIdx.x + 1
+    tile = types.int64(cuda.blockIdx.x) + types.int64(1)
     base = scanned_totals[cuda.blockIdx.x]
     for item in range(cuda.threadIdx.x, SCAN_TILE, cuda.blockDim.x):
         position = tile * SCAN_TILE + item

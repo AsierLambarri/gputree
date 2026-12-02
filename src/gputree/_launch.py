@@ -9,8 +9,8 @@ Numba-compiled CUDA kernels.
 import ctypes
 
 import cuda.core as core
-from numba import types
-from numba.cuda.cudadrv.devicearray import DeviceNDArray
+from numba_cuda_mlir import types
+from numba_cuda_mlir.cuda import DeviceNDArray
 
 from ._device import context_key, numba_stream
 
@@ -52,15 +52,24 @@ class LaunchArrays:
 def _arg_key(value):
     """Return a hashable key that determines the Numba type of ``value``."""
     if isinstance(value, DeviceNDArray):
-        layout = value._dummy.flags  # what Numba derives the array type's layout from
-        return value.dtype, value.ndim, layout["C_CONTIGUOUS"], layout["F_CONTIGUOUS"]
+        layout = value._dummy.flags
+        itemsize = value.dtype.itemsize
+        ptr = int(value.gpu_data.device_pointer)
+        aligned = ptr % itemsize == 0 and all(s % itemsize == 0 for s in value.strides)
+        return (
+            value.dtype,
+            value.ndim,
+            layout["C_CONTIGUOUS"],
+            layout["F_CONTIGUOUS"],
+            aligned,
+        )
     if isinstance(value, LaunchArrays):
         return value.key
     return type(value)
 
 
 def _flatten(layout, args):
-    """Flatten ``args`` into the scalar arguments of a Numba kernel.
+    """Flatten ``args`` into the MLIR memref and scalar ABI arguments of a kernel.
 
     ``layout`` holds, for every argument, how to pass it: as an array, as a
     :class:`LaunchArrays` group, or as the ``ctypes`` scalar to convert it to.
@@ -68,15 +77,11 @@ def _flatten(layout, args):
     flat = []
     for kind, value in zip(layout, args, strict=True):
         if kind is _ARRAY:
-            flat += (
-                0,
-                0,
-                value.size,
-                value.dtype.itemsize,
-                int(value.gpu_data.device_pointer),
-            )
+            ptr = int(value.gpu_data.device_pointer)
+            itemsize = value.dtype.itemsize
+            flat += (ptr, ptr, 0)
             flat += value.shape
-            flat += value.strides
+            flat += tuple(s // itemsize for s in value.strides)
         elif kind is _ARRAYS:
             flat += value.flat
         else:
@@ -105,43 +110,55 @@ def _expand(args):
     return expanded
 
 
+def _has_element_strides(array):
+    """Return True when every byte stride of ``array`` is a multiple of itemsize."""
+    itemsize = array.dtype.itemsize
+    return all(s % itemsize == 0 for s in array.strides)
+
+
 def _launch_layout(kernel, args):
-    """Compile ``kernel`` for ``args`` and return ``(handle, layout)``.
+    """Compile ``kernel`` for ``args`` and return ``(handle, layout, compiled)``.
 
     ``layout`` says how :func:`_flatten` passes every argument, or is None when
-    some argument must go through Numba's own launch.
+    some argument must go through the dispatcher's own launch.
     """
     expanded = _expand(args)
     compiled = kernel.compile(tuple(kernel.typeof_pyval(arg) for arg in expanded))
-    handle = compiled._codelibrary.get_cufunc().kernel
-    kinds = iter(compiled.argument_types)
+    cufunc = compiled._codelibrary.get_cufunc()
+    handle = core.Kernel.from_handle(int(cufunc._handle))
+    kinds = iter(compiled.cres.signature.args)
     layout = []
     for arg in args:
         if isinstance(arg, LaunchArrays):
             group = [next(kinds) for _ in arg.arrays]
-            if not all(isinstance(kind, types.Array) for kind in group):
-                return handle, None
+            if not all(
+                isinstance(kind, types.Array) and _has_element_strides(arr)
+                for kind, arr in zip(group, arg.arrays, strict=True)
+            ):
+                return handle, None, compiled
             layout.append(_ARRAYS)
             continue
         kind = next(kinds)
         if isinstance(kind, types.Array):
+            if not _has_element_strides(arg):
+                return handle, None, compiled
             layout.append(_ARRAY)
         elif kind in _SCALARS:
             layout.append(_SCALARS[kind])
         else:
-            return handle, None
-    return handle, layout
+            return handle, None, compiled
+    return handle, layout, compiled
 
 
 def launch_kernel(kernel, grid, block, stream, *args):
     """Launch the ``cuda.jit`` ``kernel`` on the ``cuda.core`` ``stream``.
 
-    This reproduces Numba's own launch (compile once per argument types, then
-    pass every array as meminfo, parent, size, itemsize, data pointer, shape and
-    strides) but caches the compiled kernel and skips Numba's per-launch type
-    dispatch, which costs more than the launch itself on small calls. Arguments
-    must be Numba device arrays, :class:`LaunchArrays` groups and plain numbers;
-    anything else takes Numba's normal path.
+    This reproduces ``numba-cuda-mlir``'s own launch (compile once per argument
+    types, then pass every array as its MLIR memref descriptor: allocated and
+    aligned pointers, offset, shape and element strides) while caching the
+    compiled kernel handle and skipping per-launch Python dispatch overhead.
+    Arguments must be device arrays, :class:`LaunchArrays` groups and plain
+    numbers; anything else takes the dispatcher's normal path.
     """
     # A compiled kernel is loaded once per CUDA context, so its handle belongs
     # to the active context (and becomes invalid after ``cuda.close()``).
@@ -149,7 +166,7 @@ def launch_kernel(kernel, grid, block, stream, *args):
     entry = _launchers.get(key)
     if entry is None:
         entry = _launchers[key] = _launch_layout(kernel, args)
-    handle, layout = entry
+    handle, layout, _ = entry
     if layout is None:
         kernel[grid, block, numba_stream(stream)](*_expand(args))
         return

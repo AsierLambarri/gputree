@@ -5,7 +5,7 @@ Batched queries
     :func:`device_query_length` take and return CUDA arrays on a stream,
     without host synchronization where possible.
 
-Inside ``@numba.cuda.jit`` kernels
+Inside ``@numba_cuda_mlir.cuda.jit`` kernels
     Pass a tree with the :data:`tree_argument` launch extension, or pass
     :func:`device_view`, and call :func:`nearest`, :func:`nearest_k`,
     :func:`radius_count` and :func:`radius_next` per thread. They run the
@@ -154,7 +154,7 @@ def device_query(
 
     Returns
     -------
-    distances, indices, counts : numba.cuda.devicearray.DeviceNDArray
+    distances, indices, counts : numba_cuda_mlir.cuda.DeviceNDArray
         As in :meth:`gputree.KDTree.query`: **squared** distances, original
         indices and the number found. Convert with ``cupy.asarray`` or
         ``torch.as_tensor`` without copying.
@@ -275,14 +275,14 @@ def device_query_radius(
 
     Returns
     -------
-    distances : numba.cuda.devicearray.DeviceNDArray of float32
+    distances : numba_cuda_mlir.cuda.DeviceNDArray of float32
         The **squared** distance of every match, in the order of
         ``indices``. Returned first, only when ``return_distance`` is True.
-    indices : numba.cuda.devicearray.DeviceNDArray of int32
+    indices : numba_cuda_mlir.cuda.DeviceNDArray of int32
         Original indices of the matches, query after query.
-    counts : numba.cuda.devicearray.DeviceNDArray of int32, shape (q,)
+    counts : numba_cuda_mlir.cuda.DeviceNDArray of int32, shape (q,)
         The number of matches of every query.
-    offsets : numba.cuda.devicearray.DeviceNDArray of int32, shape (q + 1,)
+    offsets : numba_cuda_mlir.cuda.DeviceNDArray of int32, shape (q + 1,)
         Matches of query ``i`` are ``indices[offsets[i]:offsets[i + 1]]``;
         ``offsets[-1]`` is the total number of matches.
 
@@ -356,7 +356,7 @@ def device_query_length(
 
     Returns
     -------
-    counts : numba.cuda.devicearray.DeviceNDArray of int32, shape (q,)
+    counts : numba_cuda_mlir.cuda.DeviceNDArray of int32, shape (q,)
         The number of matches of every query.
 
     Raises

@@ -4,7 +4,8 @@ import math
 from operator import index
 
 import numpy as np
-from numba import cuda, float32
+from numba_cuda_mlir import cuda
+from numba_cuda_mlir.types import float32
 
 from ._device import (
     as_device_array,
@@ -227,7 +228,7 @@ def _as_rows(array, dimensions):
     return array.reshape(-1, dimensions)
 
 
-@cuda.jit(cache=True)
+@cuda.jit(cache=True, lto=True)
 def _normalize_radii(source, mode, out):
     """Convert radii to float32: absolute values (1), NaN for negatives (2) or as is."""
     for position in range(cuda.grid(1), out.size, cuda.gridsize(1)):
@@ -239,7 +240,7 @@ def _normalize_radii(source, mode, out):
         out[position] = value
 
 
-@cuda.jit(cache=True)
+@cuda.jit(cache=True, lto=True)
 def _broadcast_normalize_radii(source, mode, out):
     """Broadcast a single device radius to ``out`` as normalized float32."""
     value = float32(source[0])

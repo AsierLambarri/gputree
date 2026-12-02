@@ -37,7 +37,7 @@ from typing import Any, Self
 import numpy as np
 from numba import njit
 
-from ._jit import jitable
+from ._jit import jitable, register_namedtuple
 
 LEAF_BITS = 6
 """Trees of ``n`` points have ``2 ** (n.bit_length() - LEAF_BITS)`` leaves."""
@@ -171,7 +171,11 @@ def _view_class(dimensions):
     # Pickling a class (Numba does it for its cache) looks it up by name;
     # ``__getattr__`` below recreates it under this one.
     view_class.__qualname__ = f"_DeviceView{dimensions}"
+    register_namedtuple(view_class)
     return view_class
+
+
+register_namedtuple(DeviceView)
 
 
 def __getattr__(name):
