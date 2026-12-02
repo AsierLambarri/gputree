@@ -12,12 +12,9 @@ import unittest
 import warnings
 
 import numpy as np
-from numba import cuda, njit
-
-try:
-    from numba.cuda.core.errors import NumbaPerformanceWarning
-except ImportError:  # pragma: no cover  (older numba-cuda)
-    from numba.core.errors import NumbaPerformanceWarning
+from numba import njit
+from numba_cuda_mlir import cuda
+from numba_cuda_mlir.numba_cuda.core.errors import NumbaPerformanceWarning
 
 from gputree._arithmetic import coordinate_squared_distance
 
@@ -36,7 +33,7 @@ def require_gpu(test_case):
         ``test_case``, which silences Numba's launch-size performance warnings
         once the runner has set its warning filters.
     """
-    if not cuda.is_available() or cuda.config.ENABLE_CUDASIM:
+    if not cuda.is_available() or getattr(cuda.config, "ENABLE_CUDASIM", False):
         raise unittest.SkipTest("these tests require a physical CUDA device")
     own = test_case.__dict__.get("setUpClass")
 

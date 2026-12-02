@@ -4,9 +4,14 @@ import copy
 import pickle
 import unittest
 
-import cupy as cp
 import numpy as np
+from numba_cuda_mlir import cuda
 from sklearn.neighbors import KDTree as SklearnKDTree
+
+try:
+    import cupy as cp
+except ImportError:
+    cp = None
 
 from _support import require_gpu, squared_distances
 from gputree.sklearn import KDTree
@@ -102,13 +107,19 @@ class ScikitLearnCompatibility(unittest.TestCase):
                     ).max(),
                     1,
                 )
-        with self.subTest(queries="CuPy"):
-            device = ours.query_radius(cp.asarray(queries), 0.1)
-            for row, want in zip(device, ours.query_radius(queries, 0.1), strict=True):
-                np.testing.assert_array_equal(row, want)
-            np.testing.assert_array_equal(
-                ours.query(cp.asarray(queries), 4)[1], ours.query(queries, 4)[1]
-            )
+        device_cases = {"device": cuda.to_device(queries)}
+        if cp is not None:
+            device_cases["CuPy"] = cp.asarray(queries)
+        for label, d_queries in device_cases.items():
+            with self.subTest(queries=label):
+                device = ours.query_radius(d_queries, 0.1)
+                for row, want in zip(
+                    device, ours.query_radius(queries, 0.1), strict=True
+                ):
+                    np.testing.assert_array_equal(row, want)
+                np.testing.assert_array_equal(
+                    ours.query(d_queries, 4)[1], ours.query(queries, 4)[1]
+                )
         self.check_metrics_and_arguments(data, queries)
         self.check_pickle_and_copy(data, queries)
 

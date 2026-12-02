@@ -2,8 +2,8 @@
 
 import unittest
 
-import cupy as cp
 import numpy as np
+from numba_cuda_mlir import cuda
 
 import gputree
 from _support import require_gpu
@@ -24,11 +24,12 @@ class InvalidArguments(unittest.TestCase):
         points = rng.random((2000, 3)).astype(np.float32)
         queries = rng.random((40, 3)).astype(np.float32)
         tree = gputree.KDTree(points)
-        device_queries = cp.asarray(queries)
+        device_queries = cuda.to_device(queries)
         expected = tree.query(queries, 4)
         n = len(queries)
-        shared = cp.zeros(4 * n, cp.float32)  # queries and an output in one buffer
-        shared[: 3 * n] = device_queries.ravel()
+        shared_host = np.zeros(4 * n, np.float32)
+        shared_host[: 3 * n] = queries.ravel()
+        shared = cuda.to_device(shared_host)  # queries and an output in one buffer
         cases = {
             "k = 0": (lambda: tree.query(queries, 0), ValueError, "positive"),
             "k = -3": (
@@ -58,7 +59,7 @@ class InvalidArguments(unittest.TestCase):
             ),
             "device r wrong shape": (
                 lambda: gpu.device_query_length(
-                    tree, device_queries, cp.ones(n + 2, cp.float32)
+                    tree, device_queries, cuda.to_device(np.ones(n + 2, np.float32))
                 ),
                 ValueError,
                 "",
@@ -96,7 +97,7 @@ class InvalidArguments(unittest.TestCase):
                     device_queries,
                     0.1,
                     return_distance=True,
-                    indices=cp.empty(100, cp.int32),
+                    indices=cuda.device_array(100, np.int32),
                     distances=np.empty(100, np.float32),
                 ),
                 TypeError,
@@ -112,7 +113,10 @@ class InvalidArguments(unittest.TestCase):
                     tree,
                     device_queries,
                     1,
-                    out=(cp.empty((n, 1), cp.float32), cp.empty((n, 1), cp.int32)),
+                    out=(
+                        cuda.device_array((n, 1), np.float32),
+                        cuda.device_array((n, 1), np.int32),
+                    ),
                 ),
                 ValueError,
                 "tuple",
@@ -123,9 +127,9 @@ class InvalidArguments(unittest.TestCase):
                     device_queries,
                     1,
                     out=(
-                        cp.empty((n, 1), cp.float32),
-                        shared[:n].view(cp.int32).reshape(n, 1),
-                        shared[:n].view(cp.int32),
+                        cuda.device_array((n, 1), np.float32),
+                        shared[:n].view(np.int32).reshape(n, 1),
+                        shared[:n].view(np.int32),
                     ),
                 ),
                 ValueError,
@@ -213,9 +217,9 @@ class InvalidArguments(unittest.TestCase):
                     device_queries,
                     4,
                     out=(
-                        cp.empty((n, 4), cp.float64),
-                        cp.empty((n, 4), cp.int32),
-                        cp.empty(n, cp.int32),
+                        cuda.device_array((n, 4), np.float64),
+                        cuda.device_array((n, 4), np.int32),
+                        cuda.device_array(n, np.int32),
                     ),
                 ),
                 ValueError,
@@ -227,9 +231,9 @@ class InvalidArguments(unittest.TestCase):
                     device_queries,
                     4,
                     out=(
-                        cp.empty((n, 5), cp.float32),
-                        cp.empty((n, 5), cp.int32),
-                        cp.empty(n, cp.int32),
+                        cuda.device_array((n, 5), np.float32),
+                        cuda.device_array((n, 5), np.int32),
+                        cuda.device_array(n, np.int32),
                     ),
                 ),
                 ValueError,
@@ -256,8 +260,8 @@ class InvalidArguments(unittest.TestCase):
                     1,
                     out=(
                         shared[2 * n : 3 * n].reshape(n, 1),
-                        cp.empty((n, 1), cp.int32),
-                        cp.empty(n, cp.int32),
+                        cuda.device_array((n, 1), np.int32),
+                        cuda.device_array(n, np.int32),
                     ),
                 ),
                 ValueError,
@@ -265,7 +269,10 @@ class InvalidArguments(unittest.TestCase):
             ),
             "indices buffer of the wrong dtype": (
                 lambda: gpu.device_query_radius(
-                    tree, device_queries, 0.1, indices=cp.empty(10_000, cp.int64)
+                    tree,
+                    device_queries,
+                    0.1,
+                    indices=cuda.device_array(10_000, np.int64),
                 ),
                 ValueError,
                 "",
@@ -276,7 +283,7 @@ class InvalidArguments(unittest.TestCase):
                     device_queries,
                     0.1,
                     return_distance=True,
-                    distances=cp.empty(10_000, cp.float32),
+                    distances=cuda.device_array(10_000, np.float32),
                 ),
                 ValueError,
                 "distances buffer",
@@ -286,8 +293,8 @@ class InvalidArguments(unittest.TestCase):
                     tree,
                     device_queries,
                     0.1,
-                    indices=cp.empty(10_000, cp.int32),
-                    distances=cp.empty(10_000, cp.float32),
+                    indices=cuda.device_array(10_000, np.int32),
+                    distances=cuda.device_array(10_000, np.float32),
                 ),
                 ValueError,
                 "distances buffer",

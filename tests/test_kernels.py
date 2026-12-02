@@ -4,10 +4,10 @@ import pickle
 import unittest
 from functools import cache
 
-import cupy as cp
 import numpy as np
-from numba import cuda, float32, int32
-from numba.core.errors import TypingError
+from numba_cuda_mlir import cuda
+from numba_cuda_mlir.errors import TypingError
+from numba_cuda_mlir.types import float32, int32
 
 import gputree
 from _support import brute_radius, check_neighbors, require_gpu, tricky_points
@@ -52,17 +52,18 @@ def search_kernel(k):
 def run_searches(tree, queries, k, bound, r, offsets, total):
     """Launch :func:`search_kernel` and return its results on the host."""
     n = len(queries)
-    nearest = (cp.empty(n, cp.float32), cp.empty(n, cp.int32))
+    nearest = (cuda.device_array(n, np.float32), cuda.device_array(n, np.int32))
     knn = (
-        cp.empty((n, k), cp.float32),
-        cp.empty((n, k), cp.int32),
-        cp.empty(n, cp.int32),
+        cuda.device_array((n, k), np.float32),
+        cuda.device_array((n, k), np.int32),
+        cuda.device_array(n, np.int32),
     )
-    counts, ends = cp.empty(n, cp.int32), cp.empty(n, cp.int32)
-    matches = cp.full(max(total, 1), -7, cp.int32)
+    counts = cuda.device_array(n, np.int32)
+    ends = cuda.device_array(n, np.int32)
+    matches = cuda.to_device(np.full(max(total, 1), -7, np.int32))
     search_kernel(k)[(n + 63) // 64, 64](
         tree,
-        cp.asarray(queries),
+        cuda.to_device(queries),
         bound,
         r,
         offsets,
@@ -72,15 +73,21 @@ def run_searches(tree, queries, k, bound, r, offsets, total):
         matches,
         ends,
     )
-    return get(nearest), get(knn), counts.get(), matches.get()[:total], ends.get()
+    return (
+        get(nearest),
+        get(knn),
+        counts.copy_to_host(),
+        matches.copy_to_host()[:total],
+        ends.copy_to_host(),
+    )
 
 
 def get(arrays):
-    """Return CuPy arrays as NumPy arrays."""
-    return tuple(array.get() for array in arrays)
+    """Return device arrays as NumPy arrays."""
+    return tuple(array.copy_to_host() for array in arrays)
 
 
-@cuda.jit
+@cuda.jit(max_registers=128)
 def build_and_search(
     sources, sizes, points, ids, lower, upper, axes, values, knn, counts
 ):
@@ -127,12 +134,12 @@ def view_arrays(shape, n):
     """Allocate the arrays of a 3D ``DeviceView`` of ``n`` points per leading index."""
     leaves, buckets = gpu.leaf_count(n), gpu.bucket_count(n)
     return (
-        cp.empty((*shape, n, 3), cp.float32),
-        cp.empty((*shape, n), cp.int32),
-        cp.empty((*shape, 3, 2 * leaves), cp.float32),
-        cp.empty((*shape, 3, 2 * leaves), cp.float32),
-        cp.empty((*shape, buckets), cp.int32),
-        cp.empty((*shape, buckets), cp.float32),
+        cuda.device_array((*shape, n, 3), np.float32),
+        cuda.device_array((*shape, n), np.int32),
+        cuda.device_array((*shape, 3, 2 * leaves), np.float32),
+        cuda.device_array((*shape, 3, 2 * leaves), np.float32),
+        cuda.device_array((*shape, buckets), np.int32),
+        cuda.device_array((*shape, buckets), np.float32),
     )
 
 
@@ -145,12 +152,12 @@ class Kernels(unittest.TestCase):
         device_queries = cuda.to_device(queries)
         if np.isnan(r):
             want_matches = np.empty(0, np.int32)
-            offsets = cp.zeros(len(queries) + 1, cp.int32)
+            offsets = cuda.to_device(np.zeros(len(queries) + 1, np.int32))
         else:
             indices, _, offsets = gpu.device_query_radius(
                 tree, device_queries, r, walk="stack"
             )
-            want_matches, offsets = indices.copy_to_host(), cp.asarray(offsets)
+            want_matches = indices.copy_to_host()
         nearest, knn, counts, matches, ends = run_searches(
             view, queries, k, bound, r, offsets, len(want_matches)
         )
@@ -180,7 +187,7 @@ class Kernels(unittest.TestCase):
                     tree, device_queries, r, walk="stack"
                 ).copy_to_host(),
             )
-        np.testing.assert_array_equal(ends, offsets.get()[1:])
+        np.testing.assert_array_equal(ends, offsets.copy_to_host()[1:])
         np.testing.assert_array_equal(matches, want_matches)
 
     def test_kernels(self):
@@ -236,9 +243,9 @@ class Kernels(unittest.TestCase):
 
         pts = np.random.default_rng(77).random((50, 3)).astype(np.float32)
         tree = gputree.KDTree(pts)
-        out = cp.full(8, -1, cp.int32)
-        zero_k_kernel[1, 32](tree, cp.asarray(pts[:8]), out)
-        np.testing.assert_array_equal(out.get(), 0)
+        out = cuda.to_device(np.full(8, -1, np.int32))
+        zero_k_kernel[1, 32](tree, cuda.to_device(pts[:8]), out)
+        np.testing.assert_array_equal(out.copy_to_host(), 0)
 
     def check_empty_view(self):
         """A view of no points finds nothing."""
@@ -249,7 +256,7 @@ class Kernels(unittest.TestCase):
             5,
             np.inf,
             1.0,
-            cp.zeros(4, cp.int32),
+            cuda.to_device(np.zeros(4, np.int32)),
             0,
         )
         np.testing.assert_array_equal(nearest[0], np.inf)
@@ -266,18 +273,20 @@ class Kernels(unittest.TestCase):
                 sources = rng.random((4, size, 3)).astype(np.float32)
                 sizes = np.array([size, max(size - 37, 1), 1, 0], np.int32)
                 knn = (
-                    cp.empty((4, size, 4), cp.float32),
-                    cp.full((4, size, 4), -9, cp.int32),
+                    cuda.device_array((4, size, 4), np.float32),
+                    cuda.to_device(np.full((4, size, 4), -9, np.int32)),
                 )
-                counts = cp.empty((4, size), cp.int32)
+                counts = cuda.device_array((4, size), np.int32)
                 build_and_search[4, threads](
-                    cp.asarray(sources),
-                    cp.asarray(sizes),
+                    cuda.to_device(sources),
+                    cuda.to_device(sizes),
                     *view_arrays((4,), size),
                     knn,
                     counts,
                 )
-                distances, indices, counts = knn[0].get(), knn[1].get(), counts.get()
+                distances = knn[0].copy_to_host()
+                indices = knn[1].copy_to_host()
+                counts = counts.copy_to_host()
                 for block, n in enumerate(sizes):
                     if n == 0:
                         continue
@@ -295,16 +304,17 @@ class Kernels(unittest.TestCase):
         with self.subTest(build="build_block_into", size=5000):
             sources = rng.random((5000, 3)).astype(np.float32)
             scratch = (
-                cp.empty((2, 5000), cp.int32),
-                cp.empty(5000, cp.int32),
-                cp.empty(5000 // 4 + 16, cp.int64),
+                cuda.device_array((2, 5000), np.int32),
+                cuda.device_array(5000, np.int32),
+                cuda.device_array(5000 // 4 + 16, np.int64),
             )
-            counts = cp.empty(5000, cp.int32)
+            counts = cuda.device_array(5000, np.int32)
             build_large_and_search[1, 256](
-                cp.asarray(sources), *view_arrays((), 5000), scratch, counts
+                cuda.to_device(sources), *view_arrays((), 5000), scratch, counts
             )
             np.testing.assert_array_equal(
-                counts.get(), gputree.KDTree(sources).query_length(sources, 0.05)
+                counts.copy_to_host(),
+                gputree.KDTree(sources).query_length(sources, 0.05),
             )
 
     def check_misuse(self):
@@ -328,7 +338,9 @@ class Kernels(unittest.TestCase):
             ):
                 function(*arguments)
         with self.assertRaisesRegex(TypingError, "for_dimensions"):
-            plain_view_kernel[1, 1](*view_arrays((), 50), cp.empty(1, cp.int32))
+            plain_view_kernel[1, 1](
+                *view_arrays((), 50), cuda.device_array(1, np.int32)
+            )
         with self.assertRaisesRegex(ValueError, "dimensions"):
             gpu.DeviceView.for_dimensions(2)(*view_arrays((), 10))
         with self.assertRaisesRegex(ValueError, "at least 1"):

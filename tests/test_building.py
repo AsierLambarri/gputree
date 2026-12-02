@@ -2,9 +2,13 @@
 
 import unittest
 
-import cupy as cp
 import numpy as np
-from numba import cuda
+from numba_cuda_mlir import cuda
+
+try:
+    import cupy as cp
+except ImportError:  # CuPy is optional (and has no Python 3.15 wheel yet)
+    cp = None
 
 import gputree
 from _support import check_neighbors, query_points, require_gpu, tricky_points
@@ -157,22 +161,31 @@ class Building(unittest.TestCase):
                 expected = np.asarray(source).astype(np.float32)
                 self.check_tree(source, expected)
         device = {
-            "cupy float32": cp.asarray(reals.astype(np.float32)),
-            "cupy float64": cp.asarray(reals),
-            "cupy int32": cp.asarray(integers.astype(np.int32)),
-            "cupy with a stride": cp.asarray(wide)[::2],
-            "cupy columns with a stride": cp.asarray(wide)[:, 1:7:2],
-            "cupy Fortran order": cp.asfortranarray(cp.asarray(reals)),
-            "Numba device array": cuda.to_device(reals.astype(np.float32)),
-            "Numba device array with a stride": cuda.to_device(wide.astype(np.float32))[
-                ::2
+            "device float32": cuda.to_device(reals.astype(np.float32)),
+            "device float64": cuda.to_device(reals),
+            "device int32": cuda.to_device(integers.astype(np.int32)),
+            "device with a stride": cuda.to_device(wide.astype(np.float32))[::2],
+            "device columns with a stride": cuda.to_device(wide.astype(np.float32))[
+                :, 1:7:2
             ],
+            "device Fortran order": cuda.to_device(np.asfortranarray(reals)),
         }
+        if cp is not None:
+            device.update(
+                {
+                    "cupy float32": cp.asarray(reals.astype(np.float32)),
+                    "cupy float64": cp.asarray(reals),
+                    "cupy int32": cp.asarray(integers.astype(np.int32)),
+                    "cupy with a stride": cp.asarray(wide)[::2],
+                    "cupy columns with a stride": cp.asarray(wide)[:, 1:7:2],
+                    "cupy Fortran order": cp.asfortranarray(cp.asarray(reals)),
+                }
+            )
         for name, source in device.items():
             with self.subTest(device=name):
                 expected = (
                     source.get()
-                    if isinstance(source, cp.ndarray)
+                    if cp is not None and isinstance(source, cp.ndarray)
                     else source.copy_to_host()
                 ).astype(np.float32)
                 self.check_tree(source, expected)
@@ -180,13 +193,19 @@ class Building(unittest.TestCase):
     def check_independence_from_the_input(self, rng):
         """A tree owns its points: changing the input afterwards changes nothing."""
         points = rng.random((2000, 3)).astype(np.float32)
-        copies = {"NumPy": points.copy(), "CuPy": cp.asarray(points)}
+        copies = {"NumPy": points.copy(), "device": cuda.to_device(points)}
+        if cp is not None:
+            copies["CuPy"] = cp.asarray(points)
         for name, source in copies.items():
             with self.subTest(input=name):
                 tree = self.check_tree(source, points)
-                source[:] = -1.0
-                if name == "CuPy":
-                    cp.cuda.Stream.null.synchronize()
+                if name == "device":
+                    source.copy_to_device(np.full_like(points, -1.0))
+                    cuda.synchronize()
+                else:
+                    source[:] = -1.0
+                    if name == "CuPy":
+                        cp.cuda.Stream.null.synchronize()
                 np.testing.assert_array_equal(tree.data, points)
                 queries = points[:20]
                 check_neighbors(self, points, queries, tree.query(queries, 4), 4)
@@ -195,7 +214,7 @@ class Building(unittest.TestCase):
         """Non-finite values, bad shapes and non-real types are rejected."""
         nan_last = np.zeros((70_000, 2), np.float32)
         nan_last[-1, 1] = np.nan
-        cases = (
+        cases = [
             (np.array([[0.0, np.nan]], np.float32), ValueError, "finite"),
             (np.array([[0.0, 1.0], [np.nan, 2.0]]), ValueError, "finite"),
             (np.array([[np.inf, 1.0]], np.float32), ValueError, "finite"),
@@ -203,19 +222,34 @@ class Building(unittest.TestCase):
             (np.array([[1e39, 0.0]]), ValueError, "finite"),
             (np.array([[-1e300, 0.0]]), ValueError, "finite"),
             (nan_last, ValueError, "finite"),
-            (cp.full((10, 2), cp.nan, cp.float32), ValueError, "finite"),
-            (cp.full((10, 2), cp.inf, cp.float64), ValueError, "finite"),
+            (
+                cuda.to_device(np.full((10, 2), np.nan, np.float32)),
+                ValueError,
+                "finite",
+            ),
+            (
+                cuda.to_device(np.full((10, 2), np.inf, np.float64)),
+                ValueError,
+                "finite",
+            ),
             (np.zeros(5), ValueError, r"shape \(n, m\)"),
             (np.zeros((2, 2, 2)), ValueError, r"shape \(n, m\)"),
             (np.zeros((5, 0)), ValueError, r"shape \(n, m\)"),
             (np.float32(1.0), ValueError, r"shape \(n, m\)"),
             ([], ValueError, r"shape \(n, m\)"),
-            (cp.zeros(5, cp.float32), ValueError, r"shape \(n, m\)"),
+            (cuda.to_device(np.zeros(5, np.float32)), ValueError, r"shape \(n, m\)"),
             (np.zeros((5, 2), bool), TypeError, "real numbers"),
             (np.zeros((5, 2), np.complex64), TypeError, "real numbers"),
             (np.array([["a", "b"]]), TypeError, "real numbers"),
-            (cp.zeros((5, 2), cp.bool_), TypeError, "real numbers"),
-        )
+            (cuda.to_device(np.zeros((5, 2), np.bool_)), TypeError, "real numbers"),
+        ]
+        if cp is not None:
+            cases += [
+                (cp.full((10, 2), cp.nan, cp.float32), ValueError, "finite"),
+                (cp.full((10, 2), cp.inf, cp.float64), ValueError, "finite"),
+                (cp.zeros(5, cp.float32), ValueError, r"shape \(n, m\)"),
+                (cp.zeros((5, 2), cp.bool_), TypeError, "real numbers"),
+            ]
         for position, (data, error, message) in enumerate(cases):
             with self.subTest(case=position), self.assertRaisesRegex(error, message):
                 gputree.KDTree(data)

@@ -4,10 +4,14 @@ import gc
 import threading
 import unittest
 
-import cupy as cp
 import numpy as np
-from cuda.core import Device
-from numba import cuda
+from cuda.core import Device, StreamOptions
+from numba_cuda_mlir import cuda
+
+try:
+    import cupy as cp
+except ImportError:
+    cp = None
 
 import gputree
 from _support import require_gpu
@@ -26,7 +30,14 @@ class StreamProtocol:
 
 def host(arrays):
     """Return device arrays as NumPy arrays."""
-    return tuple(cp.asarray(array).get() for array in arrays)
+    return tuple(array.copy_to_host() for array in arrays)
+
+
+def nonblocking_stream():
+    """Return a non-blocking ``cuda.core.Stream`` on the current device."""
+    device = Device()
+    device.set_current()
+    return device.create_stream(options=StreamOptions(nonblocking=True))
 
 
 @require_gpu
@@ -38,28 +49,29 @@ class StreamsAndMemory(unittest.TestCase):
         cls.points = rng.random((200_000, 3)).astype(np.float32)
         cls.queries = rng.random((140_000, 3)).astype(np.float32)
         cls.tree = gputree.KDTree(cls.points)
-        cls.device_queries = cp.asarray(cls.queries)
+        cls.device_queries = cuda.to_device(cls.queries)
         # Arrays made on one stream must be ready before another stream reads
         # them: gputree orders its own work, not the caller's.
-        cp.cuda.Device().synchronize()
+        cuda.synchronize()
 
     def reference(self, tree, queries, radius):
         """Return k-NN, sorted radius CSR and counts, computed on the default stream."""
         knn = host(gpu.device_query(tree, queries, 8))
         csr = host(gpu.device_query_radius(tree, queries, radius, return_sorted=True))
-        counts = cp.asarray(gpu.device_query_length(tree, queries, radius)).get()
+        counts = gpu.device_query_length(tree, queries, radius).copy_to_host()
         return knn, csr, counts
 
     def test_streams_and_memory(self):
         """Calls on any stream, queued without synchronization, give the same results.
 
         Inputs are ready on the stream that uses them, as the caller must
-        ensure. Covers Numba, CuPy and ``cuda.core`` streams, raw handles and the
-        ``__cuda_stream__`` protocol; several calls queued on busy non-blocking
-        streams with caller buffers (temporaries must outlive the kernels that
-        use them); searches issued right after a build on another stream;
-        results that outlive their tree; host results that stay intact while
-        later calls reuse pinned memory; and calls from several threads.
+        ensure. Covers Numba, ``cuda.core`` (and CuPy if installed) streams,
+        raw handles and the ``__cuda_stream__`` protocol; several calls queued
+        on busy non-blocking streams with caller buffers (temporaries must
+        outlive the kernels that use them); searches issued right after a build
+        on another stream; results that outlive their tree; host results that
+        stay intact while later calls reuse pinned memory; and calls from
+        several threads.
         """
         self.check_stream_kinds()
         self.check_queued_work()
@@ -72,20 +84,17 @@ class StreamsAndMemory(unittest.TestCase):
         """Every kind of stream object is accepted and orders the work."""
         queries = self.device_queries[:20_000]
         expected = self.reference(self.tree, queries, 0.02)
-        device = Device()
-        device.set_current()
         # The streams behind the raw handles must stay alive while they are used.
-        raw, protocol = cp.cuda.Stream(non_blocking=True), cp.cuda.Stream(
-            non_blocking=True
-        )
+        raw, protocol = nonblocking_stream(), nonblocking_stream()
         streams = {
             "Numba": cuda.stream(),
-            "CuPy": cp.cuda.Stream(non_blocking=True),
-            "cuda.core": device.create_stream(),
-            "raw handle": raw.ptr,
-            "__cuda_stream__": StreamProtocol(protocol.ptr),
+            "cuda.core": nonblocking_stream(),
+            "raw handle": int(raw.handle),
+            "__cuda_stream__": StreamProtocol(int(protocol.handle)),
             "per-thread default": 2,
         }
+        if cp is not None:
+            streams["CuPy"] = cp.cuda.Stream(non_blocking=True)
         for name, stream in streams.items():
             with self.subTest(stream=name):
                 knn = gpu.device_query(self.tree, queries, 8, stream=stream)
@@ -96,30 +105,35 @@ class StreamsAndMemory(unittest.TestCase):
                     self.tree, queries, 0.02, stream=stream
                 )
                 cuda.synchronize()
-                cp.cuda.Device().synchronize()
                 for got, want in zip(host(knn), expected[0], strict=True):
                     np.testing.assert_array_equal(got, want)
                 for got, want in zip(host(csr), expected[1], strict=True):
                     np.testing.assert_array_equal(got, want)
-                np.testing.assert_array_equal(cp.asarray(counts).get(), expected[2])
+                np.testing.assert_array_equal(counts.copy_to_host(), expected[2])
         # Non-contiguous & float64 queries and 1-element device r on a stream.
-        nb = cp.cuda.Stream(non_blocking=True)
-        with nb:
-            wide = cp.asarray(self.queries[:40_000].astype(np.float64))[::2]
-            one_r = cp.array([0.02], dtype=cp.float32)
+        nb = nonblocking_stream()
+        nb_numba = cuda.external_stream(int(nb.handle))
+        wide = cuda.to_device(
+            self.queries[:40_000].astype(np.float64), stream=nb_numba
+        )[::2]
+        one_r = cuda.to_device(np.array([0.02], dtype=np.float32), stream=nb_numba)
         knn_nb = gpu.device_query(self.tree, wide, 8, stream=nb)
         cnt_nb = gpu.device_query_length(self.tree, wide, one_r, stream=nb)
-        nb.synchronize()
-        want_nb = self.reference(self.tree, wide.astype(cp.float32), 0.02)
+        nb.sync()
+        want_nb = self.reference(
+            self.tree,
+            cuda.to_device(np.ascontiguousarray(self.queries[:40_000:2])),
+            0.02,
+        )
         np.testing.assert_array_equal(host(knn_nb)[1], want_nb[0][1])
-        np.testing.assert_array_equal(cp.asarray(cnt_nb).get(), want_nb[2])
+        np.testing.assert_array_equal(cnt_nb.copy_to_host(), want_nb[2])
         # Many rapid async calls exercise amortized O(1) stream retention cleanup.
-        fast = cp.cuda.Stream(non_blocking=True)
+        fast = nonblocking_stream()
         small = queries[:32]
         last = None
         for _ in range(500):
             last = gpu.device_query(self.tree, small, 4, stream=fast)
-        fast.synchronize()
+        fast.sync()
         np.testing.assert_array_equal(host(last)[1], expected[0][1][:32, :4])
 
     def check_queued_work(self):
@@ -127,15 +141,16 @@ class StreamsAndMemory(unittest.TestCase):
         radii = (0.01, 0.02, 0.03, 0.015)
         expected = [self.reference(self.tree, self.device_queries, r) for r in radii]
         for repeat in range(3):
-            stream = cp.cuda.Stream(non_blocking=True)
-            with stream:  # inputs and buffers are prepared on the searches' stream
-                busy = cp.asarray(self.points[:100_000])
+            stream = nonblocking_stream()
+            nb_numba = cuda.external_stream(int(stream.handle))
+            busy = cuda.to_device(self.points[:100_000], stream=nb_numba)
             with self.subTest(repeat=repeat):
                 gpu.device_query(self.tree, busy, 32, stream=stream)  # keeps it busy
                 results, others = [], []
                 for (_, csr, _), r in zip(expected, radii, strict=True):
-                    with stream:
-                        indices = cp.full(len(csr[0]) + 11, -1, cp.int32)
+                    indices = cuda.to_device(
+                        np.full(len(csr[0]) + 11, -1, np.int32), stream=nb_numba
+                    )
                     results.append(
                         gpu.device_query_radius(
                             self.tree,
@@ -160,7 +175,7 @@ class StreamsAndMemory(unittest.TestCase):
                             self.tree, self.device_queries, 4, stream=stream
                         )
                     )
-                stream.synchronize()
+                stream.sync()
                 for position, (_, csr, counts) in enumerate(expected):
                     found, found_counts, offsets = host(results[2 * position])
                     np.testing.assert_array_equal(offsets, csr[2])
@@ -174,24 +189,22 @@ class StreamsAndMemory(unittest.TestCase):
         rng = np.random.default_rng(83)
         for n in (300_000, 2_000_000):
             with self.subTest(n=n):
-                points = cp.asarray(rng.random((n, 3)).astype(np.float32))
-                queries = cp.asarray(rng.random((50_000, 3)).astype(np.float32))
-                cp.cuda.Device().synchronize()  # the uploads, not the builds
+                points = cuda.to_device(rng.random((n, 3)).astype(np.float32))
+                queries = cuda.to_device(rng.random((50_000, 3)).astype(np.float32))
+                cuda.synchronize()  # the uploads, not the builds
                 expected = None
                 for _ in range(3):
-                    stream = cp.cuda.Stream(non_blocking=True)
+                    stream = nonblocking_stream()
                     tree = gputree.KDTree(points)
                     found = gpu.device_query(tree, queries, 4, stream=stream)
                     counts = gpu.device_query_length(tree, queries, 0.01, stream=stream)
-                    stream.synchronize()
-                    result = (*host(found), cp.asarray(counts).get())
+                    stream.sync()
+                    result = (*host(found), counts.copy_to_host())
                     if expected is None:
-                        cp.cuda.Device().synchronize()
+                        cuda.synchronize()
                         expected = (
                             *host(gpu.device_query(tree, queries, 4)),
-                            cp.asarray(
-                                gpu.device_query_length(tree, queries, 0.01)
-                            ).get(),
+                            gpu.device_query_length(tree, queries, 0.01).copy_to_host(),
                         )
                     for got, want in zip(result, expected, strict=True):
                         np.testing.assert_array_equal(got, want)
@@ -200,12 +213,12 @@ class StreamsAndMemory(unittest.TestCase):
         """Results outlive their tree, and host results survive later calls."""
         rng = np.random.default_rng(85)
         points = rng.random((100_000, 3)).astype(np.float32)
-        queries = cp.asarray(rng.random((100_000, 3)).astype(np.float32))
+        queries = cuda.to_device(rng.random((100_000, 3)).astype(np.float32))
         tree = gputree.KDTree(points)
         expected = host(gpu.device_query(tree, queries, 6))
-        stream = cp.cuda.Stream(non_blocking=True)
+        stream = nonblocking_stream()
         found = gpu.device_query(tree, queries, 6, stream=stream)
-        stream.synchronize()
+        stream.sync()
         del tree
         gc.collect()
         replacement = gputree.KDTree(points[::-1].copy())  # reuses the freed memory
@@ -213,7 +226,7 @@ class StreamsAndMemory(unittest.TestCase):
         for got, want in zip(host(found), expected, strict=True):
             np.testing.assert_array_equal(got, want)
 
-        host_queries = queries.get()
+        host_queries = queries.copy_to_host()
         rows, _ = self.tree.query_radius(host_queries, 0.02, return_sorted=True)
         values, offsets = rows.values.copy(), rows.offsets.copy()
         kept = rows[5:9]

@@ -2,9 +2,13 @@
 
 import unittest
 
-import cupy as cp
 import numpy as np
-from numba import cuda
+from numba_cuda_mlir import cuda
+
+try:
+    import cupy as cp
+except ImportError:
+    cp = None
 
 import gputree
 from _support import (
@@ -182,11 +186,12 @@ class NearestNeighbors(unittest.TestCase):
         data = tricky_points(rng, 5000, 6)
         queries = query_points(rng, data, 150)
         tree = gputree.KDTree(data)
-        device_queries = cp.asarray(queries)
+        device_queries = cuda.to_device(queries)
         allocators = {
-            "CuPy": lambda shape, dtype: cp.full(shape, -7, dtype),
             "Numba": lambda shape, dtype: cuda.to_device(np.full(shape, -7, dtype)),
         }
+        if cp is not None:
+            allocators["CuPy"] = lambda shape, dtype: cp.full(shape, -7, dtype)
         for k in (5, 70):
             shapes = ((len(queries), k), (len(queries), k), (len(queries),))
             for name, allocate in allocators.items():
