@@ -18,7 +18,7 @@ import sys
 import time
 
 import numpy as np
-from numba import cuda
+from numba_cuda_mlir import cuda
 
 import gputree
 from gputree import cuda as gpu

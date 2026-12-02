@@ -23,7 +23,7 @@ import time
 import warnings
 
 import numpy as np
-from numba import cuda
+from numba_cuda_mlir import cuda
 from scipy.spatial import cKDTree
 
 import gputree

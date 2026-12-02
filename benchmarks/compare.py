@@ -18,7 +18,7 @@ import time
 
 import numba_kdtree
 import numpy as np
-from numba import cuda
+from numba_cuda_mlir import cuda
 from pykdtree.kdtree import KDTree as PyKDTree
 from scipy.spatial import cKDTree
 
