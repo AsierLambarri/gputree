@@ -44,9 +44,11 @@ traversal logic and float32 FMA arithmetic.
 
 Code shared between CPU and GPU (such as the box-tree index helpers in
 `_box_tree.py` and the squared distance in `_arithmetic.py`) is written once as
-plain Python and decorated with `_jit.jitable`, which installs a generic Numba
-overload. Where CPU and GPU primitives must differ (such as fused
-multiply-add), target-specific overloads are registered.
+plain Python and decorated with `_jit.jitable`, which installs both a CPU Numba
+overload and a `numba-cuda-mlir` GPU overload. Where CPU and GPU primitives
+must differ (such as fused multiply-add), target-specific overloads are
+registered. `_jit.register_namedtuple` also registers MLIR lowering for
+constructing `DeviceView` subclasses inside kernels.
 
 ## The box tree
 
@@ -211,9 +213,10 @@ host synchronization:
 ## Device functions
 
 `_device_functions.py` provides four CUDA device functions (`nearest`,
-`nearest_k`, `radius_count`, `radius_next`) for `@numba.cuda.jit` kernels. Each
-is a documented Python stub (raising `TypeError` on host calls) paired with an
-`@overload(..., target="cuda")` built directly from `_stack_search.py`:
+`nearest_k`, `radius_count`, `radius_next`) for `@numba_cuda_mlir.cuda.jit`
+kernels. Each is a documented Python stub (raising `TypeError` on host calls)
+paired with a `numba_cuda_mlir.extending.overload` built directly from
+`_stack_search.py`:
 
 | Function | Walk | Result object |
 | --- | --- | --- |
@@ -247,22 +250,24 @@ at the same speed.
 ## Streams, lifetimes and pickling
 
 - **Memory, streams and context safety.** Device buffers come from `cuda.core`'s
-  stream-ordered memory pool (`_device.py`), wrapped as Numba device arrays.
-  Internally everything uses `cuda.core` streams, accepting Numba, CuPy,
+  stream-ordered memory pool (`_device.py`), wrapped as `numba-cuda-mlir` device
+  arrays. Internally everything uses `cuda.core` streams, accepting Numba, CuPy,
   PyTorch, `cuda.core`, `__cuda_stream__` objects, or raw handles (including
   the legacy default `0` and per-thread default `2`). Per-context caches
   (`_launchers`, scratch singletons, `PinnedPool`, `Pipeline` streams) are
-  keyed by the active CUDA context handle so `numba.cuda.close()` resets
-  cleanly.
+  keyed by the active CUDA context handle so `numba_cuda_mlir.cuda.close()`
+  resets cleanly.
 - **Readiness and amortized O(1) retention.** `Engine` records a readiness
   event after construction or upload; `use_stream` waits on it once until
   completed. Temporaries and caller inputs are kept alive via per-stream
   `deque`s (`Engine.retain` and `_device.release_after`) and reclaimed from
   the front as events complete in amortized O(1) time.
 - **Direct launches and fast small calls.** `_launch.launch_kernel` caches
-  compiled CUDA functions and packs each tree's six arrays into one
-  `LaunchArrays` created at build time. Single-chunk host calls (`< 131,072`
-  queries) bypass `Pipeline` and finish in one `download_many` stream sync.
+  compiled CUDA `CUfunction` handles wrapped as `cuda.core.Kernel` and packs
+  each tree's six arrays into one `LaunchArrays` of MLIR memref descriptors
+  (`(allocated_ptr, aligned_ptr, offset, *shape, *element_strides)`) created at
+  build time. Single-chunk host calls (`< 131,072` queries) bypass `Pipeline`
+  and finish in one `download_many` stream sync.
 - **Multi-stream host pipelines (`_pipeline.py`).** Large host batches split
   into up to 8 chunks of at least 65,536 queries on cached per-thread
   non-blocking streams so uploads, searches, sorts, and pinned downloads

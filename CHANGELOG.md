@@ -1,5 +1,72 @@
 # Changelog
 
+## 0.9.0 (2026-12-02)
+
+### Breaking changes
+
+- Migrated the GPU compiler backend from `numba-cuda` (now in maintenance mode
+  and capped at Python 3.14 / NumPy `<2.5` / Numba `<0.67`) to NVIDIA's
+  `numba-cuda-mlir` (`>=0.6.1`) with CUDA 13 (`[cu13]`, requires driver
+  `>= r580`).
+  - Plain Python, `gputree.sklearn.KDTree`, and `@numba.njit` callers require
+    no code changes.
+  - Custom CUDA kernels calling `gputree.cuda` device functions or using
+    `gpu.tree_argument` should switch `from numba import cuda` to
+    `from numba_cuda_mlir import cuda` (and scalar types from
+    `numba_cuda_mlir.types`), and can pass `lto=True` to `@cuda.jit(...)` for
+    whole-program device LTO.
+
+### New
+
+- Added full support for **Python 3.12–3.15**, **NumPy 2.5**, **Numba 0.68**,
+  **`numba-cuda-mlir` 0.6.1**, and **CUDA 13** (`cuda-core[cu13]>=1.3`).
+- Updated `_launch.py` fast `cuda.core.launch` dispatch to pack MLIR memref
+  descriptors (`(allocated_ptr, aligned_ptr, offset, *shape, *element_strides)`)
+  directly, keeping small-call launch overhead at ~1.6 µs.
+- Made CuPy completely optional in the test suite and `examples/gputree_tour.ipynb`
+  so tests and examples run end-to-end in a minimal zero-CuPy environment.
+
+### Performance
+
+Measured on an NVIDIA GeForce RTX 4060 (CUDA 13.5) against `0.8.0` (`numba-cuda 0.30.4`):
+
+- **Whole-program device LTO (`lto=True`) and MLIR-aligned kernels:** Enabled
+  `@cuda.jit(cache=True, lto=True)` across all GPU kernels (routing through
+  NVVM LTO-IR and `nvJitLink -lto` instead of `ptxas -c` relocatable mode),
+  adopted `cuda.selp`, `cuda.laneid`, `cuda.experimental.inline_ptx("membar.gl;")`,
+  and branchless `brev`+`clz` bit-scanning, eliminated all MLIR `memref<1xT>`
+  local-memory spills (`0 B` local memory across every build, warp, and sort
+  kernel), and cut register pressure nearly in half across all major kernels.
+- **GPU tree construction:** Specialized ordered keys to `uint32` for `float32`,
+  compacted `_build_subtrees` shared memory (41 KB → 29 KB, reaching 100% SM
+  occupancy), switched to power-of-2 chunking, and removed dead shuffles in
+  `_finish_buckets`. Device builds improved by **1.35×–1.59×** vs `0.8.0`
+  (`1M × 3D`: 6.98 → **4.40 ms**; `1M × 6D`: 9.50 → **7.02 ms**; `4M × 3D`:
+  27.88 → **19.13 ms**).
+- **k-NN, radius, and sorting:** Warp k-NN and radius searches improved by
+  **1.11×–1.20×** vs `0.8.0` (`1M × 6D` `k = 16`: 1.79 → **1.56 ms**; `k = 64`:
+  3.60 → **3.16 ms**; radius: 7.99 → **6.72 ms**; `1M × 3D` self k-NN: 16.71 →
+  **14.39 ms**; host sorted lists: 1.38 → **1.12 ms**). End-to-end NumPy runs
+  at 1M × 3D are now **34× faster than scipy** (and **52× at 10M points**), and
+  device runs beat C++ `cudaKDTree` in every tested size and dimension.
+
+### Fixes and hardening
+
+- Fixed a cross-process disk-cache miss across all 9 search kernels in
+  `_warp_search.py` and `_stack_search.py` caused by `numba-cuda-mlir` hashing
+  per-process random `MLIRDispatcher._uuid` values in `__closure__`, by
+  dispatching via module-level `@extending.overload(..., prefer_literal=True)`
+  functions keyed by deterministic integer IDs (100% warm disk-cache hit, zero
+  duplicate `.nbc` files, `<100 ms` warm ops).
+- Hardened all GPU kernels for safety by construction: provably bounded,
+  overflow-safe `uint32`/`uint64` loops and index guards near
+  `MAX_POINTS = 2**31 - 1`, strict matching scalar widths on every `cuda.selp`
+  call (avoiding `numba-cuda-mlir 0.6.1`'s mixed-width zero-extension bug),
+  `build_block_into` support for `n > 32767` (removed `int16` truncation) and
+  `n == 0` dtype handling without memory loads, `_results.py` bitonic shift
+  overflow fix at `padded == 2**31`, and exact finite `distance_upper_bound`
+  parity in `_closest_kernel`.
+
 ## 0.8.0 (2026-11-30)
 
 ### Documentation and benchmarks

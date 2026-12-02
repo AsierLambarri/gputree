@@ -1,5 +1,67 @@
 # Benchmark results
 
+## 0.9.0
+
+NVIDIA GeForce RTX 4060 (driver 580.178.04, CUDA 13.5 runtime, 8 GiB), 24-thread
+CPU, Python 3.15.2, NumPy 2.5.5, Numba 0.68.1, `numba-cuda-mlir` 0.6.1 (`lto=True`),
+`cuda-core` 1.3.1, uniform float32 points, warmed medians in ms.
+
+### Against CPU libraries and cudaKDTree (1,048,576 queries, k = 16, ~32 radius matches)
+
+CPU baselines (`scipy`, `numba-kdtree`, `pykdtree`) and `cudaKDTree` timings are
+from the same RTX 4060 / 24-thread host; `gputree` columns are re-measured on
+`0.9.0`:
+
+| Points | Library | Build | k-NN, k = 16 | Radius | Total |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 100,000 × 3D | **gputree (NumPy)** | **0.88** | **16.8** | **27.3** | **45.0** |
+|  | **gputree (device)** | **0.73** | **12.9** | **24.6** | **38.2** |
+|  | cudaKDTree (device) | 3.5 | 14.6 | 29.7 | 47.8 (1.3×) |
+|  | scipy cKDTree (24T) | 17.2 | 163 | 1,177 | 1,357 (30×) |
+|  | numba-kdtree (24T) | 9.66 | 203 | 387 | 600 (13×) |
+|  | pykdtree (24T) | 7.03 | 137 | — | — |
+| 1,048,576 × 3D | **gputree (NumPy)** | **5.15** | **17.5** | **33.4** | **56.0** |
+|  | **gputree (device)** | **4.03** | **15.1** | **29.9** | **49.0** |
+|  | cudaKDTree (device) | 52.9 | 15.4 | 32.2 | 101 (2.1×) |
+|  | scipy cKDTree (24T) | 251 | 287 | 1,386 | 1,924 (34×) |
+|  | numba-kdtree (24T) | 129 | 268 | 592 | 989 (18×) |
+|  | pykdtree (24T) | 91.6 | 236 | — | — |
+| 10,000,000 × 3D | **gputree (NumPy)** | **61.5** | **21.1** | **37.7** | **120** |
+|  | **gputree (device)** | **51.2** | **19.0** | **35.1** | **105** |
+|  | cudaKDTree (device) | 671 | 52.4 | 106 | 830 (7.9×) |
+|  | scipy cKDTree (24T) | 4,123 | 488 | 1,611 | 6,221 (52×) |
+|  | numba-kdtree (24T) | 1,593 | 468 | 869 | 2,931 (24×) |
+|  | pykdtree (24T) | 1,269 | 449 | — | — |
+| 1,048,576 × 6D | **gputree (NumPy)** | **8.76** | **103** | **199** | **310** |
+|  | **gputree (device)** | **6.72** | **102** | **194** | **303** |
+|  | cudaKDTree (device) | 225 | 371 | 665 | 1,261 (4.2×) |
+|  | scipy cKDTree (24T) | 304 | 2,854 | 4,799 | 7,957 (26×) |
+|  | numba-kdtree (24T) | 135 | 2,267 | 4,123 | 6,526 (21×) |
+|  | pykdtree (24T) | 99.1 | 1,926 | — | — |
+
+### 0.8.0 (`numba-cuda 0.30.4`) vs 0.9.0 (`numba-cuda-mlir 0.6.1`, `suite.py` & `heavy.py`)
+
+| Case | 0.8.0 (ms) | 0.9.0 (ms) | Speedup |
+| --- | ---: | ---: | ---: |
+| `build_dev_1048576_3_float32` | 6.98 | 4.40 | 1.59× |
+| `build_dev_1048576_6_float32` | 9.50 | 7.02 | 1.35× |
+| `build_dev_4194304_3_float32` | 27.88 | 19.13 | 1.46× |
+| `build_clustered_1M_3` | 7.56 | 5.88 | 1.29× |
+| `knn_1048576_6_2048_k1` | 0.168 | 0.147 | 1.14× |
+| `knn_1048576_6_2048_k16` | 0.332 | 0.302 | 1.10× |
+| `knn_1048576_6_2048_k64` | 0.588 | 0.520 | 1.13× |
+| `knn_1048576_6_16384_k16` | 1.788 | 1.564 | 1.14× |
+| `knn_1048576_6_16384_k64` | 3.598 | 3.157 | 1.14× |
+| `radius_1048576_6_16384` | 7.992 | 6.724 | 1.19× |
+| `knn_65536_3_16384_k64` | 0.535 | 0.482 | 1.11× |
+| `self_radius_1048576_3` | 9.488 | 9.179 | 1.03× |
+| `self_knn16_1048576_3` | 16.71 | 14.39 | 1.16× |
+| `self_radius_1048576_6` | 83.01 | 69.30 | 1.20× |
+| `self_knn16_1048576_6` | 110.4 | 98.66 | 1.12× |
+| `self_knn16_262144_2` | 2.387 | 2.170 | 1.10× |
+| `thread_knn_k100_1M_6` | 17.24 | 18.34 | 0.94× |
+| `host_sorted_lists_8192` | 1.375 | 1.124 | 1.22× |
+
 ## 0.7.0
 
 NVIDIA GeForce RTX 4060 (driver 580.178.04, CUDA 12.9, 8 GiB), 24-thread CPU,

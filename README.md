@@ -1,7 +1,7 @@
 # gputree
 
 **Exact k-d trees on NVIDIA GPUs, for plain Python, `@numba.njit` functions
-and `@numba.cuda.jit` kernels.**
+and `@numba_cuda_mlir.cuda.jit` kernels.**
 
 [![PyPI](https://img.shields.io/pypi/v/gpu-kdtree)](https://pypi.org/project/gpu-kdtree/)
 [![Python](https://img.shields.io/pypi/pyversions/gpu-kdtree)](https://pypi.org/project/gpu-kdtree/)
@@ -15,10 +15,10 @@ and `@numba.cuda.jit` kernels.**
   arrays, inside `@njit` functions, and as device functions inside your own
   `@cuda.jit` kernels.
 - **Fast**: on an RTX 4060, with a million 3D points and a million queries
-  (NumPy in and out), building takes **8 ms**, 16-nearest-neighbor search
-  **22 ms** and radius search (~32 matches per query) **32 ms** — **31× faster
-  than scipy** and **16× faster than numba-kdtree** end to end, **11× faster
-  than pykdtree** for build + k-NN, and up to **43× faster than scipy** at 10M
+  (NumPy in and out), building takes **5.1 ms**, 16-nearest-neighbor search
+  **17.5 ms** and radius search (~32 matches per query) **33.4 ms** — **34× faster
+  than scipy** and **18× faster than numba-kdtree** end to end, **14× faster
+  than pykdtree** for build + k-NN, and up to **52× faster than scipy** at 10M
   points ([details](#performance)).
 
 ## Contents
@@ -44,9 +44,9 @@ an unrelated project) and imported as `gputree`.
 | Requirement | Details |
 | --- | --- |
 | OS | Linux (POSIX) |
-| GPU | NVIDIA GPU with a CUDA 12 driver |
-| Python | 3.12 or later |
-| Dependencies | NumPy (`>=1.26,<2.5`), Numba (`>=0.65`), `numba-cuda[cu12]` (`>=0.30`), `cuda-core` (`>=1.3`) |
+| GPU | NVIDIA GPU with a CUDA 13 driver (`>= r580`) |
+| Python | 3.12–3.15 |
+| Dependencies | NumPy (`>=2.0`), Numba (`>=0.68`), `numba-cuda-mlir[cu13]` (`>=0.6.1`), `cuda-core[cu13]` (`>=1.3`) |
 | Optional extras | CuPy is **not** required by `gputree`; optional test, benchmark and notebook extras can be installed with `pip install "gpu-kdtree[test]"`, `"[benchmarks]"` or `"[examples]"` |
 
 The first call in a fresh environment compiles CUDA kernels, which takes a few
@@ -78,6 +78,9 @@ counts = tree.query_length(queries, r=0.02)             # counts only
 
 ![gputree benchmark comparison on RTX 4060 against 24-thread CPU libraries and C++ cudaKDTree](https://raw.githubusercontent.com/AsierLambarri/gputree/main/docs/assets/benchmark.png)
 
+*Chart illustrates the `0.8.0` baseline; the tables below reflect `0.9.0` on
+`numba-cuda-mlir` + CUDA 13 on the same hardware.*
+
 Warm medians on an NVIDIA GeForce RTX 4060 with a 24-thread CPU; uniform
 float32 points, 1,048,576 random queries, `k = 16` and a radius holding about
 32 matches per query. Build times include copying points to the GPU; query
@@ -91,21 +94,21 @@ total is how many times longer it takes than `gputree`. Reproduce with
 
 | Points | Library | Build | k-NN, k = 16 | Radius | Total |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 100,000 × 3D | **gputree** | **1.0 ms** | **19.8 ms** | **28.3 ms** | **49.1 ms** |
-|  | scipy cKDTree | 17.2 ms | 163 ms | 1.18 s | 1.36 s (28×) |
-|  | numba-kdtree | 9.7 ms | 203 ms | 387 ms | 600 ms (12×) |
+| 100,000 × 3D | **gputree** | **0.9 ms** | **16.8 ms** | **27.3 ms** | **45.0 ms** |
+|  | scipy cKDTree | 17.2 ms | 163 ms | 1.18 s | 1.36 s (30×) |
+|  | numba-kdtree | 9.7 ms | 203 ms | 387 ms | 600 ms (13×) |
 |  | pykdtree | 7.0 ms | 137 ms | — | — |
-| 1,048,576 × 3D | **gputree** | **8.1 ms** | **21.5 ms** | **31.7 ms** | **61.3 ms** |
-|  | scipy cKDTree | 251 ms | 287 ms | 1.39 s | 1.92 s (31×) |
-|  | numba-kdtree | 129 ms | 268 ms | 592 ms | 989 ms (16×) |
+| 1,048,576 × 3D | **gputree** | **5.1 ms** | **17.5 ms** | **33.4 ms** | **56.0 ms** |
+|  | scipy cKDTree | 251 ms | 287 ms | 1.39 s | 1.92 s (34×) |
+|  | numba-kdtree | 129 ms | 268 ms | 592 ms | 989 ms (18×) |
 |  | pykdtree | 91.6 ms | 236 ms | — | — |
-| 10,000,000 × 3D | **gputree** | **79.3 ms** | **24.2 ms** | **42.9 ms** | **146 ms** |
-|  | scipy cKDTree | 4.12 s | 488 ms | 1.61 s | 6.22 s (43×) |
-|  | numba-kdtree | 1.59 s | 468 ms | 869 ms | 2.93 s (20×) |
+| 10,000,000 × 3D | **gputree** | **61.5 ms** | **21.1 ms** | **37.7 ms** | **120 ms** |
+|  | scipy cKDTree | 4.12 s | 488 ms | 1.61 s | 6.22 s (52×) |
+|  | numba-kdtree | 1.59 s | 468 ms | 869 ms | 2.93 s (24×) |
 |  | pykdtree | 1.27 s | 449 ms | — | — |
-| 1,048,576 × 6D | **gputree** | **11.7 ms** | **114 ms** | **239 ms** | **365 ms** |
-|  | scipy cKDTree | 304 ms | 2.85 s | 4.80 s | 7.96 s (22×) |
-|  | numba-kdtree | 135 ms | 2.27 s | 4.12 s | 6.53 s (18×) |
+| 1,048,576 × 6D | **gputree** | **8.8 ms** | **103 ms** | **199 ms** | **310 ms** |
+|  | scipy cKDTree | 304 ms | 2.85 s | 4.80 s | 7.96 s (26×) |
+|  | numba-kdtree | 135 ms | 2.27 s | 4.12 s | 6.53 s (21×) |
 |  | pykdtree | 99.1 ms | 1.93 s | — | — |
 
 ### Against cudaKDTree (data on the GPU)
@@ -120,14 +123,14 @@ that a CSR result needs.
 
 | Points | Library | Build | k-NN, k = 16 | Radius | Total |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 100,000 × 3D | **gputree** | **0.8 ms** | **15.3 ms** | **25.2 ms** | **41.3 ms** |
-|  | cudaKDTree | 3.5 ms | 14.6 ms | 29.7 ms | 47.8 ms (1.2×) |
-| 1,048,576 × 3D | **gputree** | **6.3 ms** | **17.0 ms** | **30.0 ms** | **53.2 ms** |
-|  | cudaKDTree | 52.9 ms | 15.4 ms | 32.2 ms | 101 ms (1.9×) |
-| 10,000,000 × 3D | **gputree** | **69.2 ms** | **22.1 ms** | **40.9 ms** | **132 ms** |
-|  | cudaKDTree | 671 ms | 52.4 ms | 106 ms | 830 ms (6.3×) |
-| 1,048,576 × 6D | **gputree** | **8.6 ms** | **110 ms** | **240 ms** | **359 ms** |
-|  | cudaKDTree | 225 ms | 371 ms | 665 ms | 1.26 s (3.5×) |
+| 100,000 × 3D | **gputree** | **0.7 ms** | **12.9 ms** | **24.6 ms** | **38.2 ms** |
+|  | cudaKDTree | 3.5 ms | 14.6 ms | 29.7 ms | 47.8 ms (1.3×) |
+| 1,048,576 × 3D | **gputree** | **4.0 ms** | **15.1 ms** | **29.9 ms** | **49.0 ms** |
+|  | cudaKDTree | 52.9 ms | 15.4 ms | 32.2 ms | 101 ms (2.1×) |
+| 10,000,000 × 3D | **gputree** | **51.2 ms** | **19.0 ms** | **35.1 ms** | **105 ms** |
+|  | cudaKDTree | 671 ms | 52.4 ms | 106 ms | 830 ms (7.9×) |
+| 1,048,576 × 6D | **gputree** | **6.7 ms** | **102 ms** | **194 ms** | **303 ms** |
+|  | cudaKDTree | 225 ms | 371 ms | 665 ms | 1.26 s (4.2×) |
 
 ### Small batches
 
@@ -223,7 +226,7 @@ GPU. Only the Euclidean metric is supported for now: `"euclidean"`, `"l2"`, or
 `gputree.cuda` keeps whole batches resident on the GPU:
 
 ```python
-from numba import cuda
+from numba_cuda_mlir import cuda
 from gputree import cuda as gpu
 
 device_points = cuda.to_device(points)
@@ -261,12 +264,13 @@ counts_only = gpu.device_query_length(tree, device_points[:1000], 0.01)
 
 ```python
 import numpy as np
-from numba import cuda, float32, int32
+from numba_cuda_mlir import cuda
+from numba_cuda_mlir.types import float32, int32
 from gputree import cuda as gpu
 
 K = 4
 
-@cuda.jit(extensions=[gpu.tree_argument])
+@cuda.jit(extensions=[gpu.tree_argument], lto=True)
 def search(tree, queries, output):
     i = cuda.grid(1)
     if i < queries.shape[0]:
@@ -311,6 +315,9 @@ while node >= 0:
   the same speed (`nearest` and `nearest_k(k=1)` also agree on ties).
 - `radius_next` runs the stack-free walk and visits matches in the order of an
   unsorted `device_query_radius(..., walk="stack")`.
+- Tip: pass `lto=True` to `@cuda.jit(...)` in your own `numba-cuda-mlir`
+  kernels for whole-program device LTO (lower register usage and higher SM
+  occupancy, especially when calling `build_block` or warp primitives).
 - Without `tree_argument`, pass `gpu.device_view(tree, stream)` and keep `tree`
   alive until the kernel completes. Inside kernels that build or slice views
   directly, construct the view with `gpu.DeviceView.for_dimensions(m)` bound to
@@ -326,7 +333,8 @@ and `gpu.bucket_count(n)`:
 
 ```python
 import numpy as np
-from numba import cuda, float32, int32
+from numba_cuda_mlir import cuda
+from numba_cuda_mlir.types import float32, int32
 from gputree import cuda as gpu
 
 n, m = 1000, 3
@@ -444,8 +452,8 @@ results against `scipy`, and plots timings and scaling.
 ## Development
 
 ```sh
-conda create -p "$PWD/.conda/gputree" -c conda-forge python=3.12 pip
-conda activate "$PWD/.conda/gputree"
+conda create -n gputree -c conda-forge python=3.15 pip
+conda activate gputree
 python -m pip install -e ".[test]"
 python -m unittest discover -s tests -v                 # requires a CUDA GPU
 python -m pip install -e ".[benchmarks]"
