@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gpu-kdtree"
-version = "0.8.0"
+version = "0.9.0"
 description = "Exact k-d trees on NVIDIA GPUs for Python, @njit functions and CUDA kernels, with numba-kdtree and scikit-learn interfaces"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -14,19 +14,21 @@ authors = [{ name = "Asier Lambarri" }]
 keywords = ["k-d tree", "kdtree", "nearest neighbors", "radius search", "GPU", "CUDA", "numba"]
 classifiers = [
     "Development Status :: 4 - Beta",
-    "Environment :: GPU :: NVIDIA CUDA :: 12",
+    "Environment :: GPU :: NVIDIA CUDA :: 13",
     "Intended Audience :: Science/Research",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Scientific/Engineering",
 ]
-dependencies = ["numpy>=1.26,<2.5", "numba>=0.65", "numba-cuda[cu12]>=0.30", "cuda-core>=1.3"]
+dependencies = ["numpy>=2.0", "numba>=0.68", "numba-cuda-mlir[cu13]>=0.6.1", "cuda-core[cu13]>=1.3"]
 
 [project.optional-dependencies]
-test = ["scipy>=1.14", "scikit-learn>=1.5", "numba-kdtree==0.6.0", "cupy-cuda12x>=13"]
-examples = ["scipy>=1.14", "numba-kdtree==0.6.0", "cupy-cuda12x>=13", "matplotlib>=3.8", "jupyter"]
+test = ["scipy>=1.14", "scikit-learn>=1.5", "numba-kdtree==0.6.0"]
+examples = ["scipy>=1.14", "numba-kdtree==0.6.0", "matplotlib>=3.8", "jupyter"]
 benchmarks = ["scipy>=1.14", "numba-kdtree==0.6.0", "pykdtree>=1.3"]
 
 [project.urls]
