@@ -89,13 +89,18 @@ class RadiusSearchMixin:
         """Count radius matches of device queries into a new device array."""
         counts = empty(len(queries), INDEX, stream=stream)
         _search.count(
-            self.box_tree(), queries, radii, counts, stream, walk=self._walk(walk)
+            self.box_tree(),
+            queries,
+            radii,
+            counts,
+            stream,
+            walk=self._walk(walk, len(queries)),
         )
         return counts
 
-    def _walk(self, walk):
+    def _walk(self, walk, n_queries=None):
         """Return the walk of a radius search on this tree."""
-        return _search.select_walk(walk, self.n, self.m)
+        return _search.select_walk(walk, self.n, self.m, n_queries=n_queries)
 
     def radius_rows(self, queries, radii, *, order=None, walk="auto", distances=False):
         """List radius matches on the host as :class:`~gputree._rows.Rows`.
@@ -136,7 +141,7 @@ class RadiusSearchMixin:
         into its slice of one host array, overlapping later fills.
         """
         n_queries = len(queries)
-        walk = self._walk(walk)
+        walk = self._walk(walk, n_queries)
         offsets = np.empty(n_queries + 1, INDEX)
         counts = np.empty(n_queries, INDEX)
         with Pipeline(self, n_queries) as pipeline:
@@ -289,6 +294,7 @@ class RadiusSearchMixin:
         ``indices`` and ``distances`` untouched.
         """
         n_queries = len(queries)
+        resolved_walk = self._walk(walk, n_queries)
         if stream is None:
             stream = self.use_stream()
         device_queries = ensure_device(queries, stream)
@@ -298,7 +304,7 @@ class RadiusSearchMixin:
         offsets, indices = _csr_outputs(
             n_queries, device_queries, offsets, indices, stream
         )
-        counts = self._count_device(device_queries, device_radii, stream, walk)
+        counts = self._count_device(device_queries, device_radii, stream, resolved_walk)
         exclusive_offsets(counts, offsets, stream)
         if indices is None:
             indices = empty(_total(offsets, stream), INDEX, stream=stream)
@@ -315,7 +321,7 @@ class RadiusSearchMixin:
             indices,
             distances,
             order,
-            self._walk(walk),
+            resolved_walk,
             stream,
         )
         self.retain(

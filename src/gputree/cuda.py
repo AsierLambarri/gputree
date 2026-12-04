@@ -68,11 +68,14 @@ __all__ = [
 
 
 def _engine_of(tree: TreeAdapter) -> Engine:
-    """Return the :class:`~gputree._engine.Engine` of a public tree."""
+    """Return the :class:`~gputree._engine.Engine` of a public GPU tree."""
     if not isinstance(tree, TreeAdapter):
+        hint = (
+            "; call tree.to_gpu() first" if type(tree).__name__ == "cpuKDTree" else ""
+        )
         raise TypeError(
-            f"expected a gputree.KDTree or gputree.sklearn.KDTree, "
-            f"got {type(tree).__name__}"
+            f"expected a gputree.gpuKDTree or gputree.sklearn.gpuKDTree, "
+            f"got {type(tree).__name__}{hint}"
         )
     return tree._engine
 

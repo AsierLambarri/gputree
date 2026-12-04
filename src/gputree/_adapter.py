@@ -1,21 +1,31 @@
-"""Behavior shared by the public tree classes."""
+"""Behavior shared by the public GPU tree classes."""
 
 from typing import Any
 
-from ._device import is_device_array
-from ._engine import Engine
-from ._pinned import download_many
+from ._validation import is_device_array
+
+
+def _import_engine():
+    """Lazily import ``Engine``, raising a clear error if CUDA is absent."""
+    try:
+        from ._engine import Engine
+    except ImportError as exc:
+        raise RuntimeError(
+            "gpuKDTree requires CUDA dependencies (numba-cuda-mlir and cuda-core); "
+            "use cpuKDTree on CPU-only environments"
+        ) from exc
+    return Engine
 
 
 class TreeAdapter:
-    """Base class of the public trees.
+    """Base class of the public GPU trees.
 
     Subclasses translate one library's interface into :class:`Engine` calls.
     This class provides pickling and the CUDA kernel argument support in
     :mod:`gputree.cuda`.
     """
 
-    _engine: Engine
+    _engine: Any
 
     def __getstate__(self) -> Any:
         """Return the engine's pickle state."""
@@ -23,7 +33,8 @@ class TreeAdapter:
 
     def __setstate__(self, state: Any) -> None:
         """Restore the engine from pickle state."""
-        engine = Engine.__new__(Engine)
+        engine_cls = _import_engine()
+        engine = engine_cls.__new__(engine_cls)
         engine.__setstate__(state)
         self._engine = engine
 
@@ -41,6 +52,8 @@ class TreeAdapter:
         device_indices = [i for i, array in enumerate(arrays) if is_device_array(array)]
         if not device_indices:
             return arrays
+        from ._pinned import download_many
+
         downloaded = download_many(tuple(arrays[i] for i in device_indices))
         result = list(arrays)
         for index, host in zip(device_indices, downloaded, strict=True):

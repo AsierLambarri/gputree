@@ -22,6 +22,7 @@ from numba.core import cgutils
 from numba.extending import (
     NativeValue,
     box,
+    intrinsic,
     make_attribute_wrapper,
     models,
     overload_attribute,
@@ -263,4 +264,33 @@ def _counts_rows(rows):
     return lambda rows: rows.offsets[1:] - rows.offsets[:-1]
 
 
-__all__ = ["Rows", "RowsType", "rows_type"]
+@intrinsic
+def _make_rows(typingctx, values, offsets):
+    """Construct a native :class:`Rows` struct in ``@njit`` nopython mode."""
+    if (
+        not isinstance(values, types.Array)
+        or values.ndim != 1
+        or values.layout != "C"
+        or not isinstance(offsets, types.Array)
+        or offsets.ndim != 1
+        or offsets.layout != "C"
+        or offsets.dtype != from_dtype(INDEX)
+    ):
+        return None
+    rt = rows_type(values.dtype)
+    sig = rt(values, offsets)
+
+    def codegen(context, builder, signature, args):
+        vals_arg, offs_arg = args
+        vals_ty, offs_ty = signature.args
+        context.nrt.incref(builder, vals_ty, vals_arg)
+        context.nrt.incref(builder, offs_ty, offs_arg)
+        rows = cgutils.create_struct_proxy(rt)(context, builder)
+        rows.values = vals_arg
+        rows.offsets = offs_arg
+        return rows._getvalue()
+
+    return sig, codegen
+
+
+__all__ = ["Rows", "RowsType", "_make_rows", "rows_type"]

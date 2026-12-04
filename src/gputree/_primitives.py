@@ -4,6 +4,7 @@ Every primitive is a small cached Numba kernel or driver memset, so gputree need
 no external array or thrust library.
 """
 
+import math
 from functools import cache
 
 import numpy as np
@@ -304,3 +305,27 @@ def exclusive_offsets(counts, offsets, stream=None):
         )
         return
     inclusive_scan(counts, offsets, stream, shift=1)
+
+
+@cuda.jit(cache=True, lto=True)
+def normalize_radii(source, mode, out):
+    """Convert radii to float32: absolute values (1), NaN for negatives (2) or as is."""
+    for position in range(cuda.grid(1), out.size, cuda.gridsize(1)):
+        value = types.float32(source[position])
+        if mode == 1:
+            value = abs(value)
+        elif mode == 2 and value < types.float32(0.0):
+            value = types.float32(math.nan)
+        out[position] = value
+
+
+@cuda.jit(cache=True, lto=True)
+def broadcast_normalize_radii(source, mode, out):
+    """Broadcast a single device radius to ``out`` as normalized float32."""
+    value = types.float32(source[0])
+    if mode == 1:
+        value = abs(value)
+    elif mode == 2 and value < types.float32(0.0):
+        value = types.float32(math.nan)
+    for position in range(cuda.grid(1), out.size, cuda.gridsize(1)):
+        out[position] = value

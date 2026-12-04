@@ -8,8 +8,13 @@ all of them while staying importable and testable from plain Python.
 """
 
 from numba.core.extending import overload as cpu_overload
-from numba_cuda_mlir import extending as mlir_extending
-from numba_cuda_mlir import types as mlir_types
+
+try:
+    from numba_cuda_mlir import extending as mlir_extending
+    from numba_cuda_mlir import types as mlir_types
+except ImportError:
+    mlir_extending = None
+    mlir_types = None
 
 
 def jitable(function):
@@ -31,20 +36,24 @@ def jitable(function):
         """Return ``function`` itself as its own CPU overload."""
         return function
 
-    @mlir_extending.overload(
-        function,
-        strict=False,
-        typing_registry=mlir_extending.typing_registry,
-    )
-    def _gpu_implementation(*args):
-        """Return ``function`` itself as its own GPU overload."""
-        return function
+    if mlir_extending is not None:
+
+        @mlir_extending.overload(
+            function,
+            strict=False,
+            typing_registry=mlir_extending.typing_registry,
+        )
+        def _gpu_implementation(*args):
+            """Return ``function`` itself as its own GPU overload."""
+            return function
 
     return function
 
 
 def register_namedtuple(cls):
     """Register MLIR lowering for constructing ``namedtuple`` subclass ``cls``."""
+    if mlir_extending is None or mlir_types is None:
+        return
     fields = cls._fields
 
     @mlir_extending.lower_builtin(cls, *(mlir_types.Any,) * len(fields))

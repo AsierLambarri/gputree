@@ -4,21 +4,20 @@ import math
 from operator import index
 
 import numpy as np
-from numba_cuda_mlir import cuda
-from numba_cuda_mlir.types import float32
 
-from ._device import (
-    as_device_array,
-    as_stream,
-    empty,
-    is_device_array,
-    pointer,
-    release_after,
-    to_device,
-    to_host,
-)
-from ._launch import launch
-from ._primitives import ascontiguous
+PUBLIC_WALKS = ("auto", "stack", "warp")
+
+
+def is_device_array(obj):
+    """Return True if ``obj`` exposes the CUDA Array Interface (zero CUDA import)."""
+    return hasattr(obj, "__cuda_array_interface__")
+
+
+def check_walk(walk):
+    """Validate ``walk`` is one of ``("auto", "stack", "warp")``."""
+    if walk not in PUBLIC_WALKS:
+        raise ValueError(f"walk must be one of {PUBLIC_WALKS}, got {walk!r}")
+    return walk
 
 
 def check_positive_int(value, name):
@@ -124,6 +123,8 @@ def _as_array(values):
     CUDA input becomes a Numba device array view; anything else a NumPy array.
     """
     if is_device_array(values):
+        from ._device import as_device_array
+
         return True, as_device_array(values)
     return False, np.asarray(values)
 
@@ -149,7 +150,28 @@ def as_points(data):
     if array.shape[0] > INDEX_MAX:
         raise OverflowError(f"trees hold at most {INDEX_MAX} points")
     if device:
+        from ._primitives import ascontiguous
+
         return ascontiguous(array, dtype=FLOAT)
+    with np.errstate(over="ignore"):
+        return np.ascontiguousarray(array, dtype=FLOAT)
+
+
+def as_host_points(data):
+    """Return source coordinates as a C-contiguous float32 NumPy array on the host.
+
+    CUDA array inputs are downloaded to the host before conversion.
+    """
+    if is_device_array(data):
+        from ._device import as_device_array, to_host
+
+        data = to_host(as_device_array(data))
+    array = np.asarray(data)
+    check_coordinate_dtype(array.dtype, "data")
+    if array.ndim != 2 or array.shape[1] == 0:
+        raise ValueError(f"data must have shape (n, m) with m > 0, got {array.shape}")
+    if array.shape[0] > INDEX_MAX:
+        raise OverflowError(f"trees hold at most {INDEX_MAX} points")
     with np.errstate(over="ignore"):
         return np.ascontiguousarray(array, dtype=FLOAT)
 
@@ -200,6 +222,8 @@ def as_queries(X, dimensions, dtype=FLOAT, *, flatten, stream=None):
             )
         batch_shape = array.shape[:-1]
     if device:
+        from ._primitives import ascontiguous
+
         return (
             _as_rows(ascontiguous(array, stream, dtype=dtype), dimensions),
             batch_shape,
@@ -217,6 +241,20 @@ def as_queries(X, dimensions, dtype=FLOAT, *, flatten, stream=None):
     return queries, batch_shape
 
 
+def as_host_queries(X, dimensions, dtype=FLOAT, *, flatten):
+    """Return validated finite query points as a 2-D float32 NumPy array on the host.
+
+    CUDA array inputs are downloaded to the host before validation.
+    """
+    if is_device_array(X):
+        from ._device import as_device_array, to_host
+
+        return as_queries(
+            to_host(as_device_array(X)), dimensions, dtype=dtype, flatten=flatten
+        )
+    return as_queries(X, dimensions, dtype=dtype, flatten=flatten)
+
+
 def _as_rows(array, dimensions):
     """Return the contiguous ``array`` as rows of ``dimensions`` coordinates.
 
@@ -226,30 +264,6 @@ def _as_rows(array, dimensions):
     if array.ndim == 2 and array.shape[1] == dimensions:
         return array
     return array.reshape(-1, dimensions)
-
-
-@cuda.jit(cache=True, lto=True)
-def _normalize_radii(source, mode, out):
-    """Convert radii to float32: absolute values (1), NaN for negatives (2) or as is."""
-    for position in range(cuda.grid(1), out.size, cuda.gridsize(1)):
-        value = float32(source[position])
-        if mode == 1:
-            value = abs(value)
-        elif mode == 2 and value < float32(0.0):
-            value = float32(math.nan)
-        out[position] = value
-
-
-@cuda.jit(cache=True, lto=True)
-def _broadcast_normalize_radii(source, mode, out):
-    """Broadcast a single device radius to ``out`` as normalized float32."""
-    value = float32(source[0])
-    if mode == 1:
-        value = abs(value)
-    elif mode == 2 and value < float32(0.0):
-        value = float32(math.nan)
-    for position in range(cuda.grid(1), out.size, cuda.gridsize(1)):
-        out[position] = value
 
 
 def as_radii(r, batch_shape, p, *, device, keep_sign=False, stream=None):
@@ -271,6 +285,20 @@ def as_radii(r, batch_shape, p, *, device, keep_sign=False, stream=None):
     mode = 2 if keep_sign else int(p == 2.0)
     size = math.prod(batch_shape)
     if is_device_array(r):
+        from ._device import (
+            as_device_array,
+            as_stream,
+            empty,
+            release_after,
+            to_host,
+        )
+        from ._launch import launch
+        from ._primitives import (
+            ascontiguous,
+            broadcast_normalize_radii,
+            normalize_radii,
+        )
+
         device_r = as_device_array(r)
         try:
             broadcast = np.broadcast_shapes(device_r.shape, batch_shape)
@@ -294,14 +322,14 @@ def as_radii(r, batch_shape, p, *, device, keep_sign=False, stream=None):
                     return device_r if device_r.ndim == 1 else device_r.reshape(-1)
                 source = ascontiguous(device_r, stream).reshape(-1)
                 radii = empty(source.size, FLOAT, stream=stream)
-                launch(_normalize_radii, source.size, stream, source, mode, radii)
+                launch(normalize_radii, source.size, stream, source, mode, radii)
                 if source is not device_r:
                     release_after(stream, source)
                 return radii
             if device_r.size == 1:
                 source = ascontiguous(device_r, stream).reshape(-1)
                 radii = empty(size, FLOAT, stream=stream)
-                launch(_broadcast_normalize_radii, size, stream, source, mode, radii)
+                launch(broadcast_normalize_radii, size, stream, source, mode, radii)
                 if source is not device_r:
                     release_after(stream, source)
                 return radii
@@ -330,7 +358,11 @@ def as_radii(r, batch_shape, p, *, device, keep_sign=False, stream=None):
         radii = np.where(radii < 0, np.nan, radii)
     elif p == 2.0:
         radii = np.abs(radii)
-    return to_device(radii, stream) if device else radii
+    if device:
+        from ._device import to_device
+
+        return to_device(radii, stream)
+    return radii
 
 
 def check_output(buffer, shape, dtype):
@@ -343,6 +375,8 @@ def check_output(buffer, shape, dtype):
         raise TypeError("output buffers must be CUDA arrays")
     if buffer.__cuda_array_interface__["data"][1]:
         raise ValueError("output buffers must be writable")
+    from ._device import as_device_array
+
     result = as_device_array(buffer)
     if (
         result.shape != tuple(shape)
@@ -358,6 +392,8 @@ def check_output(buffer, shape, dtype):
 
 def check_disjoint(*arrays):
     """Raise if any two device arrays share memory."""
+    from ._device import pointer
+
     spans = sorted(
         (pointer(array), pointer(array) + array.size * array.dtype.itemsize)
         for array in arrays

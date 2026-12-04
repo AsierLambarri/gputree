@@ -46,11 +46,11 @@ HEAVY_POINTS = 2**21
 HEAVY_DIMENSIONS = 5
 """Trees in this many dimensions or more are heavy."""
 
-LIGHT_WARP_K = 16
-"""Smallest ``k`` that the warp walk answers on a light tree."""
+LIGHT_WARP_K = 8
+"""Smallest ``k`` that the warp walk answers on a light 3D/4D tree (16 in 1D/2D)."""
 
 SMALL_BATCH = 4096
-"""Small k-NN batches leave SMs idle at one thread per query; warps fill them."""
+"""Small batches leave SMs idle at one thread per query; warps fill them."""
 
 
 def select_walk(walk, n_points, dimensions, k=None, n_queries=None):
@@ -61,13 +61,13 @@ def select_walk(walk, n_points, dimensions, k=None, n_queries=None):
     the stack and warp walks:
 
     * ``k > 64`` always takes the stack walk;
-    * small k-NN batches (``<= 4,096`` queries) take the warp walk so all SMs
-      stay busy;
+    * small batches (``<= 4,096`` queries) take the warp walk for both k-NN
+      (``k <= 64``) and radius searches so all SMs stay busy;
     * heavy trees (``dimensions >= 5`` or ``n_points >= 2**21``) take the warp
-      walk for ``k > 1`` and radius searches, and for ``k == 1`` in 5D+ with
-      ``n_points >= 2**21`` or ``<= 16,384`` queries;
-    * other trees take the warp walk for ``16 <= k <= 64`` and the stack walk
-      otherwise, radius searches included.
+      walk for ``k > 1`` and radius searches, for all ``k == 1`` in 6D+, and
+      for ``k == 1`` in 5D with ``n_points >= 2**21`` or ``<= 16,384`` queries;
+    * light trees take the warp walk for ``8 <= k <= 64`` in 3D/4D and
+      ``16 <= k <= 64`` in 1D/2D, and the stack walk otherwise.
     """
     if walk not in PUBLIC_WALKS:
         raise ValueError(f"walk must be one of {PUBLIC_WALKS}, got {walk!r}")
@@ -77,9 +77,11 @@ def select_walk(walk, n_points, dimensions, k=None, n_queries=None):
         return walk
     if k is not None and k > WARP_MAX_K:
         return "stack"
-    if k is not None and n_queries is not None and n_queries <= SMALL_BATCH:
+    if n_queries is not None and n_queries <= SMALL_BATCH:
         return "warp"
     if k == 1:
+        if dimensions >= 6:
+            return "warp"
         if dimensions >= HEAVY_DIMENSIONS and (
             n_points >= HEAVY_POINTS or (n_queries is not None and n_queries <= 16384)
         ):
@@ -87,7 +89,10 @@ def select_walk(walk, n_points, dimensions, k=None, n_queries=None):
         return "stack"
     if dimensions >= HEAVY_DIMENSIONS or n_points >= HEAVY_POINTS:
         return "warp"
-    return "warp" if k is not None and k >= LIGHT_WARP_K else "stack"
+    if k is not None:
+        cutoff = LIGHT_WARP_K if dimensions >= 3 else 16
+        return "warp" if k >= cutoff else "stack"
+    return "stack"
 
 
 _unused_scratch = {}
