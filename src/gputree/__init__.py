@@ -1,19 +1,21 @@
-"""Exact k-d trees on NVIDIA GPUs for Python, Numba and CUDA kernels.
+"""Exact k-d trees on NVIDIA GPUs and CPUs for Python, Numba and CUDA kernels.
 
-Two interfaces share one GPU implementation:
+Both backends share one balanced box-tree layout and identical APIs:
 
-- :class:`gputree.KDTree` follows ``numba_kdtree.KDTree`` and can be passed
-  to, built in and returned from ``@numba.njit`` functions;
-- :class:`gputree.sklearn.KDTree` follows :class:`sklearn.neighbors.KDTree`.
-
-:mod:`gputree.cuda` keeps batches on the device and provides device
-functions for ``@numba_cuda_mlir.cuda.jit`` kernels.
+- :class:`gputree.gpuKDTree` (aliased as :class:`gputree.KDTree`) builds and
+  searches on an NVIDIA GPU, and supports ``@numba.njit`` and
+  ``@numba_cuda_mlir.cuda.jit`` kernels (:mod:`gputree.cuda`);
+- :class:`gputree.cpuKDTree` builds and searches in parallel on the CPU with
+  ``@numba.njit(parallel=True)`` (zero CUDA required, native nopython
+  ``@njit`` support);
+- :class:`gputree.sklearn.gpuKDTree` (aliased as :class:`gputree.sklearn.KDTree`)
+  and :class:`gputree.sklearn.cpuKDTree` follow :class:`sklearn.neighbors.KDTree`.
 """
 
 from . import _numba_support  # noqa: F401  (registers Numba support)
 from ._rows import Rows
-from .kd_tree import KDTree, KDTreeType
+from .kd_tree import KDTree, KDTreeType, cpuKDTree, gpuKDTree
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 
-__all__ = ["KDTree", "KDTreeType", "Rows"]
+__all__ = ["KDTree", "KDTreeType", "Rows", "cpuKDTree", "gpuKDTree"]
