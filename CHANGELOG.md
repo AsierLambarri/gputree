@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.10.0 (2026-12-04)
+
+### New
+
+- Added **`gputree.cpuKDTree`** and **`gputree.sklearn.cpuKDTree`**: a pure-Python
+  + `@numba.njit(parallel=True)` CPU backend sharing the exact same balanced
+  box-tree layout and API as the GPU backend, with **zero CUDA requirement**
+  (runs on Linux, macOS, and Windows).
+  - Exported explicit **`gpuKDTree`** and **`cpuKDTree`** classes in both
+    `gputree` and `gputree.sklearn`, while keeping **`KDTree = gpuKDTree`** and
+    **`KDTreeType = gpuKDTree`** as backward-compatible aliases.
+  - Added zero-rebuild RAM ↔ VRAM transfers via **`cpu_tree.to_gpu()`** and
+    **`gpu_tree.to_cpu()`** (moving the 6 shared box-tree arrays directly).
+  - Parallelism is enabled by default via Numba `prange` and controlled globally
+    through `numba.set_num_threads()` / `NUMBA_NUM_THREADS`, with an automatic
+    serial fast path for tiny batches (`< 64` queries).
+  - **100% native `nopython` `@njit` support** for `cpuKDTree` (zero `objmode`
+    transitions) including `cpuKDTree(data)`, `query`, `query_radius` (returning
+    native `Rows`), `query_length`, `data`, `idx`, and `size`.
+  - Lazy CUDA imports across `_jit.py`, `_validation.py`, `_adapter.py`,
+    `kd_tree.py`, and `sklearn.py`, plus platform-marked CUDA dependencies in
+    `pyproject.toml` (`; sys_platform == "linux"`), so CPU-only environments
+    import and run `cpuKDTree` without `numba-cuda-mlir` or a CUDA driver.
+
+### Performance
+
+- **`cpuKDTree` (24 threads, NumPy in/out, 1M queries):** Beats both
+  `numba-kdtree` and `scipy cKDTree` on every single operation across
+  `100k×3D`, `1M×3D`, `10M×3D`, and `1M×6D`:
+  - **Build:** **2.9×–5.6× faster** than `numba-kdtree` (`1M×3D`: **24.1 ms**
+    vs `134 ms`; `1M×6D`: **33.3 ms** vs `139 ms`) using parallel top-level
+    radix histogram selection + L2-resident indirect subtree introselect and
+    AoS bounding-box packing.
+  - **k-NN (`k = 16`):** **1.8×–2.5× faster** than `numba-kdtree` (`1M×3D`:
+    **142 ms** vs `355 ms`; `1M×6D`: **1.24 s** vs `2.28 s`) with zero-malloc
+    chunked traversal and register-pinned dimension overloads.
+  - **Radius (~32 matches):** **3.3×–4.3× faster** than `numba-kdtree` and
+    **3.9×–11.2× faster** than `scipy` (`1M×3D`: **146 ms** vs `628 ms` /
+    `1.49 s`; `1M×6D`: **1.17 s** vs `4.53 s`) using a sample-sized optimistic
+    1-pass chunked collector with automatic exact refill on skewed chunks.
+- **`gpuKDTree` `walk="auto"` tuning (`numba-cuda-mlir 0.6.1` + `lto=True`):**
+  Extended small-batch (`<= 4,096` queries) `"warp"` dispatch to radius
+  searches (**1.1×–3.4× faster** small-batch radius), lowered the 3D/4D light
+  tree `"warp"` threshold to `k >= 8` (**1.05×–1.27× faster**), and enabled
+  `"warp"` for all 6D+ `k = 1` queries (**1.14×–1.46× faster**).
+
 ## 0.9.0 (2026-12-02)
 
 ### Breaking changes

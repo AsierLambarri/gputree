@@ -19,8 +19,12 @@ import time
 import numba_kdtree
 import numpy as np
 from numba_cuda_mlir import cuda
-from pykdtree.kdtree import KDTree as PyKDTree
 from scipy.spatial import cKDTree
+
+try:
+    from pykdtree.kdtree import KDTree as PyKDTree
+except ImportError:
+    PyKDTree = None
 
 import gputree
 from gputree import cuda as gpu
@@ -122,6 +126,32 @@ def main():
         )
         del tree, device_tree, device_points, device_queries
 
+        cpu_tree = gputree.cpuKDTree(points)
+        emit(
+            "gputree cpu",
+            n,
+            m,
+            "build",
+            median_ms(lambda pts=points: gputree.cpuKDTree(pts), repeat),
+        )
+        emit(
+            "gputree cpu",
+            n,
+            m,
+            "knn",
+            median_ms(lambda t=cpu_tree, q=queries: t.query(q, K), repeat),
+        )
+        emit(
+            "gputree cpu",
+            n,
+            m,
+            "radius",
+            median_ms(
+                lambda t=cpu_tree, q=queries, rad=r: t.query_radius(q, rad), repeat
+            ),
+        )
+        del cpu_tree
+
         scipy_tree = cKDTree(points)
         emit(
             "scipy",
@@ -180,22 +210,23 @@ def main():
         )
         del numba_tree
 
-        py_tree = PyKDTree(points)
-        emit(
-            "pykdtree",
-            n,
-            m,
-            "build",
-            median_ms(lambda pts=points: PyKDTree(pts), repeat),
-        )
-        emit(
-            "pykdtree",
-            n,
-            m,
-            "knn",
-            median_ms(lambda t=py_tree, q=queries: t.query(q, K), repeat),
-        )
-        del py_tree
+        if PyKDTree is not None:
+            py_tree = PyKDTree(points)
+            emit(
+                "pykdtree",
+                n,
+                m,
+                "build",
+                median_ms(lambda pts=points: PyKDTree(pts), repeat),
+            )
+            emit(
+                "pykdtree",
+                n,
+                m,
+                "knn",
+                median_ms(lambda t=py_tree, q=queries: t.query(q, K), repeat),
+            )
+            del py_tree
 
 
 if __name__ == "__main__":

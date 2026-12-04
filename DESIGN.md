@@ -21,7 +21,8 @@ traversal logic and float32 FMA arithmetic.
 
 | Module | Role |
 | --- | --- |
-| `kd_tree.py`, `sklearn.py` | Public tree classes (`gputree.KDTree`, `gputree.sklearn.KDTree`). Validate inputs, call `Engine` and format results. |
+| `kd_tree.py`, `sklearn.py` | Public tree classes (`gpuKDTree` / `KDTree`, `cpuKDTree`, and their `gputree.sklearn` counterparts). Validate inputs, dispatch to GPU `Engine` or CPU kernels, and provide zero-rebuild `to_gpu()` / `to_cpu()`. |
+| `_cpu_build.py`, `_cpu_search.py` | Parallel `@numba.njit(parallel=True)` CPU engine: top-level radix histogram selection + L2-resident indirect subtree introselect, AoS bounding-box packing, zero-malloc chunked k-NN, and sample-sized 1-pass chunked radius search. |
 | `cuda.py` | Public CUDA API: device-resident batches (`device_query`, `device_query_radius`, `device_query_length`), device functions, `DeviceView`, `build_block`, `build_block_into`, `leaf_count`, `bucket_count`. |
 | `_validation.py` | Input validation, float32 normalization, device-array checks and overlap verification. |
 | `_engine.py` | `Engine`: owns the `BoxTree`, stream readiness, buffer retention, derived device/host caches, k-NN dispatch and pickling. |
