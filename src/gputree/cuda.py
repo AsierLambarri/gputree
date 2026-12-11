@@ -254,7 +254,7 @@ def device_query_radius(
         As in :meth:`gputree.KDTree.query_radius`.
     stream : optional
         Stream for all work.
-    offsets : CUDA array of int32, shape (q + 1,), optional
+    offsets : CUDA array of int64, shape (q + 1,), optional
         Caller-owned offsets (writable, C-contiguous, disjoint from other
         inputs and outputs).
     indices : CUDA array of int32, optional
@@ -285,7 +285,7 @@ def device_query_radius(
         Original indices of the matches, query after query.
     counts : numba_cuda_mlir.cuda.DeviceNDArray of int32, shape (q,)
         The number of matches of every query.
-    offsets : numba_cuda_mlir.cuda.DeviceNDArray of int32, shape (q + 1,)
+    offsets : numba_cuda_mlir.cuda.DeviceNDArray of int64, shape (q + 1,)
         Matches of query ``i`` are ``indices[offsets[i]:offsets[i + 1]]``;
         ``offsets[-1]`` is the total number of matches.
 
@@ -299,7 +299,7 @@ def device_query_radius(
         ``distances`` is supplied without ``return_distance`` and ``indices``,
         or buffer shapes/dtypes/overlaps are invalid.
     OverflowError
-        If the total number of matches exceeds ``2**31 - 2`` (checked when
+        If the total number of matches exceeds ``2**63 - 2`` (checked when
         allocating ``indices``).
 
     Notes

@@ -197,6 +197,8 @@ class CPUKDTreeTests(unittest.TestCase):
                     )
                     self.assertIsInstance(d_rows, Rows)
                     self.assertIsInstance(i_rows, Rows)
+                    self.assertEqual(i_rows.offsets.dtype, np.int64)
+                    self.assertEqual(d_rows.offsets.dtype, np.int64)
                     np.testing.assert_array_equal(cnt, cnt_len)
                     np.testing.assert_array_equal(i_rows.counts, cnt)
                     for qi in range(len(q)):
@@ -563,6 +565,29 @@ print("OK")
 
         with self.assertRaisesRegex(TypeError, "to_gpu"):
             gpu.device_view(ct)
+
+    def test_int64_offsets_beyond_int32(self):
+        """CSR prefix sums use int64 and support totals exceeding 2**31 - 1."""
+        from gputree._cpu_search import _prefix_sum_offsets
+
+        big_counts = np.array([1_500_000_000, 1_500_000_000], dtype=np.int32)
+        offsets, total = _prefix_sum_offsets(big_counts)
+        self.assertEqual(offsets.dtype, np.int64)
+        self.assertEqual(int(total), 3_000_000_000)
+        np.testing.assert_array_equal(
+            offsets, np.array([0, 1_500_000_000, 3_000_000_000], dtype=np.int64)
+        )
+        if _has_gpu():
+            from numba_cuda_mlir import cuda
+
+            from gputree._primitives import exclusive_offsets
+
+            d_counts = cuda.to_device(big_counts)
+            d_offsets = cuda.device_array(3, dtype=np.int64)
+            exclusive_offsets(d_counts, d_offsets)
+            got = d_offsets.copy_to_host()
+            self.assertEqual(got.dtype, np.int64)
+            np.testing.assert_array_equal(got, offsets)
 
 
 if __name__ == "__main__":

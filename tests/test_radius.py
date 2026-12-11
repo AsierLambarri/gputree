@@ -220,7 +220,7 @@ class RadiusSearches(unittest.TestCase):
             total = len(want[1])
             for size in (total, total + 37, total - 1, 0):
                 with self.subTest(sort=sort, size=size - total):
-                    offsets = cuda.to_device(np.full(len(queries) + 1, -9, np.int32))
+                    offsets = cuda.to_device(np.full(len(queries) + 1, -9, np.int64))
                     indices = cuda.to_device(np.full(size, -5, np.int32))
                     distances = cuda.to_device(np.full(size, -3.0, np.float32))
                     found = gpu.device_query_radius(

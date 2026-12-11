@@ -88,6 +88,7 @@ class RowsSequence(unittest.TestCase):
         for result, dtype in ((indices, np.int32), (distances, np.float32)):
             self.assertIsInstance(result, Rows)
             self.assertEqual(result.values.dtype, dtype)
+            self.assertEqual(result.offsets.dtype, np.int64)
             self.assertEqual(len(result), len(queries))
             np.testing.assert_array_equal(result.counts, counts)
         np.testing.assert_array_equal(indices.offsets, distances.offsets)

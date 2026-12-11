@@ -440,10 +440,10 @@ real (floating or integer) arrays on host or device and are converted to
 are converted to `float32`. Values overflowing `float32` become infinite and
 are rejected as non-finite; booleans and complex numbers raise `TypeError`.
 
-Every output is `float32` (`data`, distances) or `int32` (indices, counts,
-`idx`, radius offsets) across Python, `@njit`, scikit-learn and `gputree.cuda`.
-Trees hold at most `2**31 - 1` points, and radius queries return at most
-`2**31 - 2` total matches; exceeding either raises `OverflowError`. Pickles of
+Every output is `float32` (`data`, distances), `int32` (indices, counts, `idx`),
+or `int64` (CSR radius `offsets`) across Python, `@njit`, scikit-learn and
+`gputree.cuda`. Trees hold at most `2**31 - 1` points, while CSR radius queries
+use 64-bit offsets and support graphs exceeding `2**31` total edges. Pickles of
 `float64` trees from earlier versions convert automatically on load.
 
 ### Distances and ties

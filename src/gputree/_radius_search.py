@@ -25,7 +25,14 @@ from ._pipeline import Pipeline, chunk_count
 from ._primitives import exclusive_offsets
 from ._results import KEY, sort_keys
 from ._rows import Rows
-from ._validation import FLOAT, INDEX, INDEX_MAX, check_disjoint, check_output
+from ._validation import (
+    FLOAT,
+    INDEX,
+    OFFSET,
+    OFFSET_MAX,
+    check_disjoint,
+    check_output,
+)
 
 
 class RadiusSearchMixin:
@@ -142,7 +149,7 @@ class RadiusSearchMixin:
         """
         n_queries = len(queries)
         walk = self._walk(walk, n_queries)
-        offsets = np.empty(n_queries + 1, INDEX)
+        offsets = np.empty(n_queries + 1, OFFSET)
         counts = np.empty(n_queries, INDEX)
         with Pipeline(self, n_queries) as pipeline:
             counted = [
@@ -153,12 +160,14 @@ class RadiusSearchMixin:
             for chunk, arrays in zip(pipeline.chunks, counted, strict=True):
                 local = to_host(arrays[2], chunk.stream)
                 matches = _checked_total(local[-1])
-                if total + matches >= INDEX_MAX:
+                if total + matches >= OFFSET_MAX:
                     raise OverflowError(
-                        f"radius searches return at most {INDEX_MAX - 1} matches"
+                        f"radius searches return at most {OFFSET_MAX - 1} matches"
                     )
                 offsets[chunk.start : chunk.stop] = local[:-1] + total
-                np.subtract(local[1:], local[:-1], out=chunk.rows(counts))
+                np.subtract(
+                    local[1:], local[:-1], out=chunk.rows(counts), casting="unsafe"
+                )
                 if sorted_before is not None:
                     # Sorted chunks fill one after another. Otherwise every
                     # fill is ready at once and they share the GPU, so every
@@ -252,7 +261,7 @@ class RadiusSearchMixin:
             radii if isinstance(radii, float) else to_device(chunk.rows(radii), stream)
         )
         counts = self._count_device(device_queries, device_radii, stream, walk)
-        offsets = empty(len(chunk) + 1, INDEX, stream=stream)
+        offsets = empty(len(chunk) + 1, OFFSET, stream=stream)
         exclusive_offsets(counts, offsets, stream)
         chunk.hold(device_queries, device_radii, counts, offsets)
         return device_queries, device_radii, offsets
@@ -288,8 +297,8 @@ class RadiusSearchMixin:
 
         With a caller-provided ``indices`` buffer (and ``distances`` buffer of
         the same shape), counting, scanning, filling and sorting run without a
-        host synchronization. Offsets are int32: more than ``INDEX_MAX - 1``
-        matches saturate ``offsets[-1]`` at ``INDEX_MAX``, which raises
+        host synchronization. Offsets are int64: more than ``OFFSET_MAX - 1``
+        matches saturate ``offsets[-1]`` at ``OFFSET_MAX``, which raises
         ``OverflowError`` when the total is read and otherwise leaves
         ``indices`` and ``distances`` untouched.
         """
@@ -350,8 +359,8 @@ def _total(offsets, stream):
 def _checked_total(total):
     """Return the CSR total ``total`` as an int, raising if the offsets saturated."""
     total = int(total)
-    if total >= INDEX_MAX:
-        raise OverflowError(f"radius searches return at most {INDEX_MAX - 1} matches")
+    if total >= OFFSET_MAX:
+        raise OverflowError(f"radius searches return at most {OFFSET_MAX - 1} matches")
     return total
 
 
@@ -372,9 +381,9 @@ def _csr_outputs(n_queries, queries, offsets, indices, stream):
     """
     caller_offsets = offsets is not None
     if caller_offsets:
-        offsets = check_output(offsets, (n_queries + 1,), INDEX)
+        offsets = check_output(offsets, (n_queries + 1,), OFFSET)
     else:
-        offsets = empty(n_queries + 1, INDEX, stream=stream)
+        offsets = empty(n_queries + 1, OFFSET, stream=stream)
     if indices is not None:
         if not hasattr(indices, "__cuda_array_interface__"):
             raise TypeError("output buffers must be CUDA arrays")

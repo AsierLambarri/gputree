@@ -16,6 +16,6 @@ from . import _numba_support  # noqa: F401  (registers Numba support)
 from ._rows import Rows
 from .kd_tree import KDTree, KDTreeType, cpuKDTree, gpuKDTree
 
-__version__ = "0.10.0"
+__version__ = "0.10.1"
 
 __all__ = ["KDTree", "KDTreeType", "Rows", "cpuKDTree", "gpuKDTree"]

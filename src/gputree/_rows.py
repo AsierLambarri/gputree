@@ -1,6 +1,6 @@
 """Variable-length result rows: an ``(n,)`` sequence of 1-D arrays without n objects.
 
-:class:`Rows` holds one flat array of values and int32 ``offsets``; row ``i``
+:class:`Rows` holds one flat array of values and int64 ``offsets``; row ``i``
 is ``values[offsets[i]:offsets[i + 1]]``. A row is created only when it is
 read, as a NumPy view, so building rows costs nothing however many queries
 there are. Rows do not overlap: writing to one never changes another, and
@@ -35,7 +35,7 @@ from numba.extending import (
 )
 from numpy.typing import ArrayLike, NDArray
 
-from ._validation import INDEX
+from ._validation import OFFSET
 
 
 class Rows(Sequence["NDArray[Any]"]):
@@ -45,16 +45,16 @@ class Rows(Sequence["NDArray[Any]"]):
     ----------
     values : array_like, shape (total,)
         The entries of every row, stored contiguously row after row.
-    offsets : array_like of int32, shape (n + 1,)
+    offsets : array_like of int64, shape (n + 1,)
         Row ``i`` is ``values[offsets[i]:offsets[i + 1]]``.
 
     Attributes
     ----------
     values : ndarray, shape (total,)
         Flat C-contiguous array holding all row entries.
-    offsets : ndarray of int32, shape (n + 1,)
+    offsets : ndarray of int64, shape (n + 1,)
         Row boundaries into ``values``.
-    counts : ndarray of int32, shape (n,)
+    counts : ndarray of int64, shape (n,)
         Length of every row (``np.diff(offsets)``).
 
     Raises
@@ -89,12 +89,12 @@ class Rows(Sequence["NDArray[Any]"]):
     __slots__ = ("offsets", "values")
 
     values: NDArray[Any]
-    offsets: NDArray[np.int32]
+    offsets: NDArray[np.int64]
 
     def __init__(self, values: ArrayLike, offsets: ArrayLike) -> None:
         """Wrap ``values`` and ``offsets``; see the class docstring."""
         values = np.asarray(values)
-        offsets = np.ascontiguousarray(offsets, dtype=INDEX)
+        offsets = np.ascontiguousarray(offsets, dtype=OFFSET)
         if values.ndim != 1 or offsets.ndim != 1 or not len(offsets):
             raise ValueError("values and offsets must be 1-D, offsets non-empty")
         self.values = np.ascontiguousarray(values)
@@ -141,8 +141,8 @@ class Rows(Sequence["NDArray[Any]"]):
             yield values[start:stop]
 
     @property
-    def counts(self) -> NDArray[np.int32]:
-        """ndarray of int32, shape (n,): the length of every row."""
+    def counts(self) -> NDArray[np.int64]:
+        """ndarray of int64, shape (n,): the length of every row."""
         return np.diff(self.offsets)
 
     def __repr__(self) -> str:
@@ -161,7 +161,7 @@ class RowsType(types.Type):
         """Create the type for values of Numba type ``dtype``."""
         self.dtype = dtype
         self.values_type = types.Array(dtype, 1, "C")
-        self.offsets_type = types.Array(from_dtype(INDEX), 1, "C")
+        self.offsets_type = types.Array(from_dtype(OFFSET), 1, "C")
         super().__init__(name=f"gputree.Rows({dtype})")
 
     def __reduce__(self):
@@ -274,7 +274,7 @@ def _make_rows(typingctx, values, offsets):
         or not isinstance(offsets, types.Array)
         or offsets.ndim != 1
         or offsets.layout != "C"
-        or offsets.dtype != from_dtype(INDEX)
+        or offsets.dtype != from_dtype(OFFSET)
     ):
         return None
     rt = rows_type(values.dtype)

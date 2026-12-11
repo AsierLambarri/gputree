@@ -100,10 +100,16 @@ FLOAT = np.dtype(np.float32)
 """The type of every coordinate, radius and distance gputree stores or returns."""
 
 INDEX = np.dtype(np.int32)
-"""The type of every index, count and offset gputree stores or returns."""
+"""The type of every point index and per-query count gputree stores or returns."""
 
 INDEX_MAX = int(np.iinfo(INDEX).max)
-"""Largest index, count or offset: trees and results are limited to it."""
+"""Largest point index or per-query count: trees are limited to it."""
+
+OFFSET = np.dtype(np.int64)
+"""The type of every CSR row offset gputree stores or returns."""
+
+OFFSET_MAX = int(np.iinfo(OFFSET).max)
+"""Largest CSR offset."""
 
 
 def check_coordinate_dtype(dtype, name):

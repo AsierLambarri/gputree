@@ -36,7 +36,7 @@ _SERIAL_MAX_QUERIES = 64
 _ONEPASS_MIN_QUERIES = 256
 _ONEPASS_MAX_ESTIMATE = 48_000_000
 _LOCAL_D2_CAP = 4096
-_INDEX_MAX = np.int64(2_147_483_647)
+_OFFSET_MAX = np.int64(9_223_372_036_854_775_807)
 
 ORDER_NONE = 0
 ORDER_INDEX = 1
@@ -3715,16 +3715,17 @@ _COLLECT_A_RUNNERS = {
 
 @njit(cache=True)
 def _prefix_sum_offsets(counts):
-    """Compute exclusive int32 ``offsets`` of length ``len(counts) + 1`` and total."""
+    """Compute exclusive int64 ``offsets`` of length ``len(counts) + 1`` and total."""
     n = counts.shape[0]
-    offsets = np.empty(n + 1, dtype=np.int32)
+    offsets = np.empty(n + 1, dtype=np.int64)
     total = np.int64(0)
-    offsets[0] = np.int32(0)
+    offsets[0] = np.int64(0)
     for i in range(n):
-        total += np.int64(counts[i])
-        if total >= _INDEX_MAX:
+        c = np.int64(counts[i])
+        if _OFFSET_MAX - total <= c:
             return offsets, np.int64(-1)
-        offsets[i + 1] = np.int32(total)
+        total += c
+        offsets[i + 1] = total
     return offsets, total
 
 
@@ -3854,7 +3855,7 @@ def radius_rows_cpu(
     n_q = queries.shape[0]
     if n_q == 0:
         return (
-            np.zeros(1, dtype=np.int32),
+            np.zeros(1, dtype=np.int64),
             np.empty(0, dtype=np.int32),
             (np.empty(0, dtype=np.float32) if distances else None),
             np.empty(0, dtype=np.int32),
@@ -3916,7 +3917,7 @@ def radius_rows_cpu(
             offsets, total = _prefix_sum_offsets(counts)
             if total < 0:
                 raise OverflowError(
-                    f"radius search returned more than {_INDEX_MAX - 1} matches"
+                    f"radius search returned more than {_OFFSET_MAX - 1} matches"
                 )
             out_ids = np.empty(int(total), dtype=np.int32)
             out_d2 = (
@@ -3952,7 +3953,7 @@ def radius_rows_cpu(
     offsets, total = _prefix_sum_offsets(counts)
     if total < 0:
         raise OverflowError(
-            f"radius search returned more than {_INDEX_MAX - 1} matches"
+            f"radius search returned more than {_OFFSET_MAX - 1} matches"
         )
     out_ids = np.empty(int(total), dtype=np.int32)
     out_d2 = (
@@ -4141,7 +4142,7 @@ def radius_rows_scalar_njit(
     n_q = queries.shape[0]
     if n_q == 0:
         return (
-            np.zeros(1, dtype=np.int32),
+            np.zeros(1, dtype=np.int64),
             np.empty(0, dtype=np.int32),
             np.empty(0, dtype=np.float32),
             np.empty(0, dtype=np.int32),
@@ -4258,7 +4259,7 @@ def radius_rows_scalar_njit(
             offsets, total = _prefix_sum_offsets(counts)
             if total < 0:
                 raise OverflowError(
-                    "radius search returned more than 2**31 - 2 matches"
+                    "radius search returned more than 2**63 - 2 matches"
                 )
             out_ids = np.empty(total, dtype=np.int32)
             out_d2 = np.empty(total if write_d2 else 0, dtype=np.float32)
@@ -4350,7 +4351,7 @@ def radius_rows_scalar_njit(
     )
     offsets, total = _prefix_sum_offsets(counts)
     if total < 0:
-        raise OverflowError("radius search returned more than 2**31 - 2 matches")
+        raise OverflowError("radius search returned more than 2**63 - 2 matches")
     out_ids = np.empty(total, dtype=np.int32)
     out_d2 = np.empty(total if write_d2 else 0, dtype=np.float32)
     if total > 0:
@@ -4506,7 +4507,7 @@ def radius_rows_array_njit(
     n_q = queries.shape[0]
     if n_q == 0:
         return (
-            np.zeros(1, dtype=np.int32),
+            np.zeros(1, dtype=np.int64),
             np.empty(0, dtype=np.int32),
             np.empty(0, dtype=np.float32),
             np.empty(0, dtype=np.int32),
@@ -4625,7 +4626,7 @@ def radius_rows_array_njit(
             offsets, total = _prefix_sum_offsets(counts)
             if total < 0:
                 raise OverflowError(
-                    "radius search returned more than 2**31 - 2 matches"
+                    "radius search returned more than 2**63 - 2 matches"
                 )
             out_ids = np.empty(total, dtype=np.int32)
             out_d2 = np.empty(total if write_d2 else 0, dtype=np.float32)
@@ -4717,7 +4718,7 @@ def radius_rows_array_njit(
     )
     offsets, total = _prefix_sum_offsets(counts)
     if total < 0:
-        raise OverflowError("radius search returned more than 2**31 - 2 matches")
+        raise OverflowError("radius search returned more than 2**63 - 2 matches")
     out_ids = np.empty(total, dtype=np.int32)
     out_d2 = np.empty(total if write_d2 else 0, dtype=np.float32)
     if total > 0:

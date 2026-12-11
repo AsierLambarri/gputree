@@ -34,7 +34,7 @@ from ._device import (
 from ._launch import launch, launch_kernel
 from ._primitives import zeros
 from ._search import no_distances
-from ._stack_search import MAX_POINTS
+from ._stack_search import MAX_OFFSETS
 from ._warp_search import WARP, _warp_merge_64, _warp_sort_32
 
 KEY = np.dtype(np.int64)
@@ -169,15 +169,15 @@ def _write_match(key, slot, indices, distances, by_distance, with_distances):
     """
     high = int32(key >> 32)
     low = int32(key & 0xFFFFFFFF)
-    uslot = uint32(slot)
+    slot64 = int64(slot)
     if by_distance:
-        indices[uslot] = low
+        indices[slot64] = low
         if with_distances:
-            distances[uslot] = libdevice.int_as_float(high)
+            distances[slot64] = libdevice.int_as_float(high)
     else:
-        indices[uslot] = high
+        indices[slot64] = high
         if with_distances:
-            distances[uslot] = libdevice.int_as_float(low)
+            distances[slot64] = libdevice.int_as_float(low)
 
 
 @cuda.jit(cache=True, lto=True)
@@ -202,7 +202,7 @@ def _sort_short_rows(
     if n_rows <= 0:
         return
     total = offsets[n_rows]
-    if total < 0 or total > keys.size or total >= MAX_POINTS:
+    if total < 0 or total > keys.size or total >= int64(MAX_OFFSETS):
         return
     warp = int32(cuda.threadIdx.x >> 5)
     lane = int32(cuda.laneid)
@@ -211,14 +211,13 @@ def _sort_short_rows(
     row = int64(cuda.blockIdx.x) * WARPS_PER_BLOCK + warp
     stride = int64(cuda.gridDim.x) * WARPS_PER_BLOCK
     while row < n_rows:
-        start_i = offsets[row]
+        start_i = int64(offsets[row])
         length = int32(offsets[row + 1] - start_i)
         if length == int32(1):
             if lane == int32(0):
-                ustart = uint32(start_i)
                 _write_match(
-                    keys[ustart],
-                    ustart,
+                    keys[start_i],
+                    start_i,
                     indices,
                     distances,
                     by_distance,
@@ -228,18 +227,17 @@ def _sort_short_rows(
             if lane == int32(0):
                 long_rows[cuda.atomic.add(long_count, 0, 1)] = int32(row)
         elif length > int32(0):
-            ustart = uint32(start_i)
             ulength = uint32(length)
             if length <= int32(REGISTER_ROW):
                 # One or two keys per lane: sort and unpack straight from
                 # registers, avoiding shared-memory traffic and warp barriers.
-                k0 = keys[uint32(ustart + ulane)] if ulane < ulength else int64(LARGEST)
+                k0 = keys[start_i + int64(ulane)] if ulane < ulength else int64(LARGEST)
                 lower = _sort_lanes(k0, lane)
                 if length <= int32(WARP):
                     if ulane < ulength:
                         _write_match(
                             lower,
-                            uint32(ustart + ulane),
+                            start_i + int64(ulane),
                             indices,
                             distances,
                             by_distance,
@@ -248,7 +246,7 @@ def _sort_short_rows(
                 else:
                     slot1 = uint32(ulane + uint32(WARP))
                     k1 = (
-                        keys[uint32(ustart + slot1)]
+                        keys[start_i + int64(slot1)]
                         if slot1 < ulength
                         else int64(LARGEST)
                     )
@@ -256,7 +254,7 @@ def _sort_short_rows(
                     lower, upper = _merge_lanes(lower, upper, lane)
                     _write_match(
                         lower,
-                        uint32(ustart + ulane),
+                        start_i + int64(ulane),
                         indices,
                         distances,
                         by_distance,
@@ -265,7 +263,7 @@ def _sort_short_rows(
                     if slot1 < ulength:
                         _write_match(
                             upper,
-                            uint32(ustart + slot1),
+                            start_i + int64(slot1),
                             indices,
                             distances,
                             by_distance,
@@ -274,7 +272,7 @@ def _sort_short_rows(
             else:
                 item = ulane
                 while item < ulength:
-                    tile[item] = keys[uint32(ustart + item)]
+                    tile[item] = keys[start_i + int64(item)]
                     item = uint32(item + uint32(WARP))
                 cuda.syncwarp()
                 _sort_by_warp(tile, length, lane, int32(WARP))
@@ -282,7 +280,7 @@ def _sort_short_rows(
                 while item < ulength:
                     _write_match(
                         tile[item],
-                        uint32(ustart + item),
+                        start_i + int64(item),
                         indices,
                         distances,
                         by_distance,
@@ -320,16 +318,15 @@ def _sort_long_rows(
     entry = int64(cuda.blockIdx.x)
     while entry < count:
         row = long_rows[entry]
-        start_i = offsets[row]
-        end_i = offsets[row + 1]
+        start_i = int64(offsets[row])
+        end_i = int64(offsets[row + 1])
         length = int32(end_i - start_i)
         if length > int32(0):
-            ustart = uint32(start_i)
             ulength = uint32(length)
             if length <= int32(BLOCK_ROW):
                 item = uthread
                 while item < ulength:
-                    tile[item] = keys[uint32(ustart + item)]
+                    tile[item] = keys[start_i + int64(item)]
                     item = uint32(item + ubdim)
                 cuda.syncthreads()
                 _sort_by_block(tile, length, thread, bdim)
@@ -337,7 +334,7 @@ def _sort_long_rows(
                 while item < ulength:
                     _write_match(
                         tile[item],
-                        uint32(ustart + item),
+                        start_i + int64(item),
                         indices,
                         distances,
                         by_distance,
@@ -351,7 +348,7 @@ def _sort_long_rows(
                 while item < ulength:
                     _write_match(
                         sorted_keys[item],
-                        uint32(ustart + item),
+                        start_i + int64(item),
                         indices,
                         distances,
                         by_distance,
@@ -385,7 +382,7 @@ def sort_keys(offsets, keys, indices, distances, order, stream):
 
     Parameters
     ----------
-    offsets : device array of int32, shape (rows + 1,)
+    offsets : device array of int64, shape (rows + 1,)
         CSR row offsets.
     keys : device array of int64
         One key per match, as written by a fill with ``key_order=order``.

@@ -59,7 +59,7 @@ def run_searches(tree, queries, k, bound, r, offsets, total):
         cuda.device_array(n, np.int32),
     )
     counts = cuda.device_array(n, np.int32)
-    ends = cuda.device_array(n, np.int32)
+    ends = cuda.device_array(n, np.int64)
     matches = cuda.to_device(np.full(max(total, 1), -7, np.int32))
     search_kernel(k)[(n + 63) // 64, 64](
         tree,
@@ -152,7 +152,7 @@ class Kernels(unittest.TestCase):
         device_queries = cuda.to_device(queries)
         if np.isnan(r):
             want_matches = np.empty(0, np.int32)
-            offsets = cuda.to_device(np.zeros(len(queries) + 1, np.int32))
+            offsets = cuda.to_device(np.zeros(len(queries) + 1, np.int64))
         else:
             indices, _, offsets = gpu.device_query_radius(
                 tree, device_queries, r, walk="stack"

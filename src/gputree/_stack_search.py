@@ -60,7 +60,10 @@ THREADS = 128
 """Threads per block."""
 
 MAX_POINTS = 2**31 - 1
-"""Largest tree searched: rows are int32."""
+"""Largest tree searched: point rows are int32."""
+
+MAX_OFFSETS = 2**63 - 1
+"""Largest CSR offset: offsets are int64."""
 
 LARGEST_KEY = 0x7FFFFFFFFFFFFFFF
 
@@ -1188,7 +1191,7 @@ def _fill_kernel(dimensions, dtype, walk, layout="indices", scalar=False):
         if query >= n_queries:
             return
         total = offsets[n_queries]
-        if total < 0 or total > output.shape[0] or total >= MAX_POINTS:
+        if total < 0 or total > output.shape[0] or total >= int64(MAX_OFFSETS):
             return
         point = cuda.local.array(dimensions, element)
         _load_query(queries, query, point, dimensions)

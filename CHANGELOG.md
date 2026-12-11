@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.10.1 (2026-12-11)
+
+### Changed
+
+- Changed CSR radius offsets (`Rows.offsets`, `gputree.cuda.device_query_radius`
+  `offsets`, and internal GPU/CPU radius fill & sort kernels) from `int32` to
+  **`int64`**, supporting neighborhood graphs with more than `2**31 - 2` total
+  edges without overflow.
+
 ## 0.10.0 (2026-12-04)
 
 ### New

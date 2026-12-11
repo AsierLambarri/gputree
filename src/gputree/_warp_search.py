@@ -25,7 +25,7 @@ from numba_cuda_mlir.types import float32, int32, int64, uint32
 from ._arithmetic import fused_multiply_add_in_type, narrow
 from ._stack_search import (
     LARGEST_KEY,
-    MAX_POINTS,
+    MAX_OFFSETS,
     THREADS,
     _corner_distance,
     _decode_row,
@@ -421,8 +421,8 @@ def _fill_leaf(
             hit = float32(squared) <= squared_radius
         hits = _ballot(hit)
         if hit:
-            output[uint32(slot + uint32(cuda.popc(hits & below)))] = ids[row]
-        slot = uint32(slot + uint32(cuda.popc(hits)))
+            output[slot + int64(cuda.popc(hits & below))] = ids[row]
+        slot = slot + int64(cuda.popc(hits))
         base = uint32(base + uint32(WARP))
     return slot, cull
 
@@ -459,10 +459,10 @@ def _fill_leaf_distances(
             hit = squared <= squared_radius
         hits = _ballot(hit)
         if hit:
-            target = uint32(slot + uint32(cuda.popc(hits & below)))
+            target = slot + int64(cuda.popc(hits & below))
             indices[target] = ids[row]
             distances[target] = squared
-        slot = uint32(slot + uint32(cuda.popc(hits)))
+        slot = slot + int64(cuda.popc(hits))
         base = uint32(base + uint32(WARP))
     return slot, cull
 
@@ -504,10 +504,10 @@ def _make_fill_key_leaf(encode):
                 hit = squared <= squared_radius
             hits = _ballot(hit)
             if hit:
-                output[uint32(slot + uint32(cuda.popc(hits & below)))] = encode(
+                output[slot + int64(cuda.popc(hits & below))] = encode(
                     squared, ids[row]
                 )
-            slot = uint32(slot + uint32(cuda.popc(hits)))
+            slot = slot + int64(cuda.popc(hits))
             base = uint32(base + uint32(WARP))
         return slot, cull
 
@@ -1018,7 +1018,7 @@ def _warp_fill_kernel(dimensions, dtype, layout="indices", scalar=False):
         if query >= n_queries:
             return
         total = offsets[n_queries]
-        if total < 0 or total > output.shape[0] or total >= MAX_POINTS:
+        if total < 0 or total > output.shape[0] or total >= int64(MAX_OFFSETS):
             return
         lane = int32(cuda.laneid)
         point = cuda.local.array(dimensions, element)
@@ -1037,7 +1037,7 @@ def _warp_fill_kernel(dimensions, dtype, layout="indices", scalar=False):
             leaves,
             leaf_depth,
             libdevice.nextafterf(squared_radius, float32(math.inf)),
-            uint32(offsets[query]),
+            int64(offsets[query]),
             squared_radius,
             output,
             distances,
