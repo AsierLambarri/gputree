@@ -317,8 +317,6 @@ _I32_1D = types.Array(types.int32, 1, "C")
 _CPU_FIELDS = (
     ("_points", "points", _F32_2D),
     ("_ids", "ids", _I32_1D),
-    ("_lower", "lower", _F32_2D),
-    ("_upper", "upper", _F32_2D),
     ("_split_axes", "split_axes", _I32_1D),
     ("_split_values", "split_values", _F32_1D),
     ("_boxes", "boxes", _F32_3D),
@@ -352,15 +350,13 @@ def _typeof_cpu_tree(tree, context):
 
 @register_model(CPUKDTreeNumbaType)
 class _CPUTreeModel(models.StructModel):
-    """Native Numba struct holding the seven host arrays of a :class:`cpuKDTree`."""
+    """Native Numba struct holding the five host arrays of a :class:`cpuKDTree`."""
 
     def __init__(self, manager, fe_type):
         """Store all box-tree arrays and point count natively."""
         members = [
             ("points", _F32_2D),
             ("ids", _I32_1D),
-            ("lower", _F32_2D),
-            ("upper", _F32_2D),
             ("split_axes", _I32_1D),
             ("split_values", _F32_1D),
             ("boxes", _F32_3D),
@@ -424,27 +420,23 @@ def _box_cpu_tree(typ, value, c):
 
 
 @intrinsic
-def _make_cpu_tree(
-    typingctx, points, ids, lower, upper, split_axes, split_values, boxes, size
-):
+def _make_cpu_tree(typingctx, points, ids, split_axes, split_values, boxes, size):
     """Construct a native :class:`CPUKDTreeNumbaType` struct in nopython mode."""
     rt = cpu_tree_type(types.float32)
-    sig = rt(_F32_2D, _I32_1D, _F32_2D, _F32_2D, _I32_1D, _F32_1D, _F32_3D, types.int64)
+    sig = rt(_F32_2D, _I32_1D, _I32_1D, _F32_1D, _F32_3D, types.int64)
 
     def codegen(context, builder, signature, args):
-        arr_args = args[:7]
-        arr_tys = signature.args[:7]
+        arr_args = args[:5]
+        arr_tys = signature.args[:5]
         for ty, val in zip(arr_tys, arr_args, strict=True):
             context.nrt.incref(builder, ty, val)
         tree = cgutils.create_struct_proxy(rt)(context, builder)
         tree.points = args[0]
         tree.ids = args[1]
-        tree.lower = args[2]
-        tree.upper = args[3]
-        tree.split_axes = args[4]
-        tree.split_values = args[5]
-        tree.boxes = args[6]
-        tree.size = args[7]
+        tree.split_axes = args[2]
+        tree.split_values = args[3]
+        tree.boxes = args[4]
+        tree.size = args[5]
         return tree._getvalue()
 
     return sig, codegen
@@ -582,7 +574,7 @@ def _ol_as_queries_f32_njit(X, m):
     return impl_nd
 
 
-@njit(cache=True, inline="always")
+@njit(inline="always")
 def _check_search_params_njit(p, eps, walk):
     """Validate common search parameters in nopython mode."""
     pf = float(p)
@@ -681,8 +673,8 @@ def _construct_cpu(data):
 
     def implementation(data):
         pts_in = _as_points_f32_njit(data)
-        pts, ids, lo, hi, sa, sv, boxes = build_tree_cpu_njit(pts_in)
-        return _make_cpu_tree(pts, ids, lo, hi, sa, sv, boxes, np.int64(pts.shape[0]))
+        pts, ids, sa, sv, boxes = build_tree_cpu_njit(pts_in)
+        return _make_cpu_tree(pts, ids, sa, sv, boxes, np.int64(pts.shape[0]))
 
     return implementation
 

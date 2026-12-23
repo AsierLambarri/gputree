@@ -30,6 +30,7 @@ from numba_cuda_mlir.types import float32, int32, int64
 
 from ._arithmetic import coordinate_squared_distance
 from ._box_tree import bucket_depth, leaf_count, leaf_start
+from ._jit import ensure_cuda_registered
 from ._stack_search import (
     _closest_process,
     _count_process,
@@ -41,6 +42,8 @@ from ._stack_search import (
     _make_stack_free_move,
     _make_stack_traversal,
 )
+
+ensure_cuda_registered()
 
 # Stubs -----------------------------------------------------------------------------
 

@@ -1,20 +1,23 @@
 """Parallel cache-aware CPU builder for the box tree.
 
-Builds the exact same six box-tree arrays as :mod:`gputree._build`
-(``points``, ``ids``, ``lower``, ``upper``, ``split_axes``, ``split_values``)
-plus an AoS-packed ``boxes`` array of shape ``(2 * leaves, 2, m)`` so each
-node's bounding box sits in a single CPU cache line during traversal.
+Builds the exact same balanced box-tree layout as :mod:`gputree._build`,
+storing bounding boxes directly in AoS layout ``boxes`` of shape
+``(2 * leaves, 2, m)`` so each node's bounding box sits in a single CPU cache
+line during traversal with zero duplicate SoA ``lower``/``upper`` storage.
+``pack_boxes`` and ``unpack_boxes`` convert to/from SoA ``(lower, upper)`` on
+demand for :meth:`~gputree.cpuKDTree.to_gpu`, :meth:`~gputree.gpuKDTree.to_cpu`
+and pickle compatibility.
 
 Algorithm
 ---------
-* **Top levels** (``level < top_depth``, creating 64 or 128 independent
+* **Top levels** (``level < top_depth``, creating 32 or 64 independent
   subtrees for large ``n``): parallel 11-bit/8-bit radix histogram across all
   active Numba threads (``numba.get_num_threads()``). On typical continuous
-  data, 1 histogram pass narrows the median to a tiny bucket (<= 4,096 items)
+  data, 1 histogram pass narrows the median to a tiny bucket (<= 8,192 items)
   that is resolved directly without scanning the full array again; degenerate
   / all-equal data seamlessly falls back to passes 2 and 3 (all 32 bits).
   A single parallel ping-pong scatter then partitions the level and reduces
-  child bounding boxes simultaneously.
+  child bounding boxes directly into ``boxes``.
 * **Subtree levels** (``level >= top_depth``): ``prange`` over independent
   L2-resident subtrees. Each thread partitions an indirect 4-byte index array
   with fast 2-way Hoare / 3-way Dutch National Flag introselect on direct
@@ -33,7 +36,6 @@ from ._box_tree import (
     bucket_depth,
     leaf_depth,
     node_rows,
-    widest_axis,
 )
 
 # Below this point count, a single-threaded build avoids parallel launch overhead.
@@ -79,7 +81,7 @@ def _u32_to_f32(typingctx, val):
     return sig, codegen
 
 
-@njit(cache=True, inline="always")
+@njit(inline="always")
 def _ordered_key_f32(value):
     """Map finite ``float32`` monotonically to ``uint32`` (with ``-0.0 == 0.0``)."""
     bits = _f32_bits(np.float32(value))
@@ -90,14 +92,28 @@ def _ordered_key_f32(value):
     return bits ^ np.uint32(0x80000000)
 
 
-@njit(cache=True, inline="always")
+@njit(inline="always")
 def _key_to_f32(key):
     """Invert :func:`_ordered_key_f32` back to ``float32``."""
     bits = key ^ np.uint32(0x80000000) if key & np.uint32(0x80000000) else ~key
     return _u32_to_f32(bits)
 
 
-@njit(cache=True, inline="always")
+@njit(inline="always")
+def _widest_axis_box(boxes, node):
+    """Return the axis of widest extent of AoS ``boxes[node]`` (first on ties)."""
+    m = boxes.shape[2]
+    best = np.int32(0)
+    best_extent = np.float64(boxes[node, 1, 0]) - np.float64(boxes[node, 0, 0])
+    for axis in range(1, m):
+        extent = np.float64(boxes[node, 1, axis]) - np.float64(boxes[node, 0, axis])
+        if extent > best_extent:
+            best = np.int32(axis)
+            best_extent = extent
+    return best
+
+
+@njit(inline="always")
 def _select_u32_kth(arr, length, k):
     """Return the ``k``-th smallest ``uint32`` in ``arr[0:length]`` (in place)."""
     lo = 0
@@ -139,7 +155,7 @@ def _select_u32_kth(arr, length, k):
     return arr[k]
 
 
-@njit(cache=True)
+@njit
 def _select_indirect(vals, slots, start, stop, middle):
     """Partition ``(vals, slots)[start:stop]`` around ``middle`` by ``vals``.
 
@@ -234,7 +250,7 @@ def _select_indirect(vals, slots, start, stop, middle):
     return best
 
 
-@njit(cache=True, inline="always")
+@njit(inline="always")
 def _sort_bucket_slots(slots, orig_ids, start, stop):
     """Insertion-sort ``slots[start:stop]`` by ascending ``orig_ids[slot]``."""
     for i in range(start + 1, stop):
@@ -249,9 +265,9 @@ def _sort_bucket_slots(slots, orig_ids, start, stop):
         slots[j + 1] = s_cur
 
 
-@njit(cache=True)
-def _compute_bbox_indirect(src_pts, slots, start, stop, m, lower, upper, node):
-    """Compute exact per-axis min/max of ``src_pts[slots[start:stop]]``."""
+@njit
+def _compute_bbox_indirect(src_pts, slots, start, stop, m, boxes, node):
+    """Compute per-axis min/max of ``src_pts[slots[start:stop]]`` into ``boxes``."""
     if start >= stop:
         return
     s0 = slots[start]
@@ -264,11 +280,11 @@ def _compute_bbox_indirect(src_pts, slots, start, stop, m, lower, upper, node):
                 lo = v
             if v > hi:
                 hi = v
-        lower[d, node] = lo
-        upper[d, node] = hi
+        boxes[node, 0, d] = lo
+        boxes[node, 1, d] = hi
 
 
-@njit(cache=True)
+@njit
 def _widest_axis_indirect(src_pts, slots, start, stop, m):
     """Return widest axis of ``src_pts[slots[start:stop]]`` without storing a box."""
     best = np.int32(0)
@@ -290,12 +306,11 @@ def _widest_axis_indirect(src_pts, slots, start, stop, m):
     return best
 
 
-@njit(cache=True)
+@njit
 def _build_subtree_indirect(
     pts,
     ids,
-    lower,
-    upper,
+    boxes,
     split_axes,
     split_values,
     root_node,
@@ -339,7 +354,7 @@ def _build_subtree_indirect(
             _sort_bucket_slots(slots, src_ids, start, stop)
             continue
         if node < boxed:
-            axis = np.int32(widest_axis(lower, upper, node))
+            axis = _widest_axis_box(boxes, node)
         else:
             axis = _widest_axis_indirect(src_pts, slots, start, stop, m)
         split_axes[node] = axis
@@ -354,10 +369,10 @@ def _build_subtree_indirect(
         split_values[node] = _select_indirect(vals, slots, start, stop, middle)
         if left_node < boxed:
             _compute_bbox_indirect(
-                src_pts, slots, start, left_stop, m, lower, upper, left_node
+                src_pts, slots, start, left_stop, m, boxes, left_node
             )
             _compute_bbox_indirect(
-                src_pts, slots, left_stop, stop, m, lower, upper, right_node
+                src_pts, slots, left_stop, stop, m, boxes, right_node
             )
         stack_node[top] = right_node
         stack_level[top] = next_level
@@ -373,6 +388,34 @@ def _build_subtree_indirect(
         ids[dst] = src_ids[s]
         for d in range(m):
             pts[dst, d] = src_pts[s, d]
+
+
+@njit(cache=True)
+def _build_subtree_serial(
+    pts,
+    ids,
+    boxes,
+    split_axes,
+    split_values,
+    bdepth,
+    ldepth,
+    n,
+    m,
+):
+    """Cached single-threaded entry point for small-tree construction."""
+    _build_subtree_indirect(
+        pts,
+        ids,
+        boxes,
+        split_axes,
+        split_values,
+        np.int64(1),
+        np.int64(0),
+        bdepth,
+        ldepth,
+        n,
+        m,
+    )
 
 
 @njit(parallel=True, cache=True)
@@ -502,7 +545,7 @@ def _radix_hist_pass(
     return totals
 
 
-@njit(cache=True)
+@njit
 def _select_radix_bucket(
     totals, n_nodes, n_bins, remaining, shift, prefix_vals, bucket_counts
 ):
@@ -626,7 +669,7 @@ def _direct_refine_pivots(
     return pivots
 
 
-@njit(cache=True)
+@njit
 def _select_top_level_pivots(pts, starts, stops, middles, axes, n_nodes, n_threads):
     """Find exact median ``uint32`` keys for every node at a top level."""
     prefix_vals = np.zeros(n_nodes, dtype=np.uint32)
@@ -947,8 +990,7 @@ def _parallel_partition_level(
 def _build_subtrees_parallel(
     pts,
     ids,
-    lower,
-    upper,
+    boxes,
     split_axes,
     split_values,
     top_depth,
@@ -964,8 +1006,7 @@ def _build_subtrees_parallel(
         _build_subtree_indirect(
             pts,
             ids,
-            lower,
-            upper,
+            boxes,
             split_axes,
             split_values,
             first_node + sub,
@@ -1001,11 +1042,44 @@ def _pack_boxes_serial(lower, upper):
     return boxes
 
 
+@njit(parallel=True, cache=True)
+def _unpack_boxes_parallel(boxes):
+    """Unpack AoS ``(boxed, 2, m)`` into SoA ``lower``/``upper`` ``(m, boxed)``."""
+    boxed, _, m = boxes.shape
+    lower = np.empty((m, boxed), dtype=np.float32)
+    upper = np.empty((m, boxed), dtype=np.float32)
+    for node in prange(boxed):
+        for d in range(m):
+            lower[d, node] = boxes[node, 0, d]
+            upper[d, node] = boxes[node, 1, d]
+    return lower, upper
+
+
+@njit(cache=True)
+def _unpack_boxes_serial(boxes):
+    """Unpack AoS ``(boxed, 2, m)`` into SoA ``lower``/``upper`` ``(m, boxed)``."""
+    boxed, _, m = boxes.shape
+    lower = np.empty((m, boxed), dtype=np.float32)
+    upper = np.empty((m, boxed), dtype=np.float32)
+    for node in range(boxed):
+        for d in range(m):
+            lower[d, node] = boxes[node, 0, d]
+            upper[d, node] = boxes[node, 1, d]
+    return lower, upper
+
+
 def pack_boxes(lower, upper):
     """Return AoS ``(2 * leaves, 2, m)`` float32 boxes from ``lower`` and ``upper``."""
     if lower.shape[1] >= 1024 and get_num_threads() > 1:
         return _pack_boxes_parallel(lower, upper)
     return _pack_boxes_serial(lower, upper)
+
+
+def unpack_boxes(boxes):
+    """Return SoA ``(lower, upper)`` of shape ``(m, 2 * leaves)`` from AoS ``boxes``."""
+    if boxes.shape[0] >= 1024 and get_num_threads() > 1:
+        return _unpack_boxes_parallel(boxes)
+    return _unpack_boxes_serial(boxes)
 
 
 @njit(cache=True)
@@ -1014,8 +1088,7 @@ def _build_top_levels(
     ids_a,
     pts_b,
     ids_b,
-    lower,
-    upper,
+    boxes,
     split_axes,
     split_values,
     top_depth,
@@ -1045,7 +1118,7 @@ def _build_top_levels(
             stops[idx] = e
             left_stop = node_rows(node << 1, level + 1, bdepth, n)[1]
             middles[idx] = left_stop - s
-            ax = np.int32(widest_axis(lower, upper, node))
+            ax = _widest_axis_box(boxes, node)
             axes[idx] = ax
             split_axes[node] = ax
         pivots = _select_top_level_pivots(
@@ -1072,8 +1145,8 @@ def _build_top_levels(
             for c in range(2 * n_nodes):
                 node_c = child_first + c
                 for d in range(m):
-                    lower[d, node_c] = c_lo[c, d]
-                    upper[d, node_c] = c_hi[c, d]
+                    boxes[node_c, 0, d] = c_lo[c, d]
+                    boxes[node_c, 1, d] = c_hi[c, d]
         cur_pts, nxt_pts = nxt_pts, cur_pts
         cur_ids, nxt_ids = nxt_ids, cur_ids
     return cur_pts, cur_ids
@@ -1093,16 +1166,18 @@ def build_tree_cpu(points):
     boxed = 2 << ldepth
     buckets = 1 << bdepth
 
-    lower = np.full((m, boxed), np.float32(np.inf), dtype=np.float32)
-    upper = np.full((m, boxed), np.float32(-np.inf), dtype=np.float32)
+    boxes = np.empty((boxed, 2, m), dtype=np.float32)
+    boxes[0, 0, :] = np.float32(np.inf)
+    boxes[0, 1, :] = np.float32(-np.inf)
     split_axes = np.zeros(buckets, dtype=np.int32)
     split_values = np.zeros(buckets, dtype=np.float32)
 
     if n == 0:
+        boxes[:, 0, :] = np.float32(np.inf)
+        boxes[:, 1, :] = np.float32(-np.inf)
         packed = np.empty((0, m), dtype=np.float32)
         ids = np.empty(0, dtype=np.int32)
-        boxes = _pack_boxes_serial(lower, upper)
-        return packed, ids, lower, upper, split_axes, split_values, boxes
+        return packed, ids, split_axes, split_values, boxes
 
     n_threads = get_num_threads()
     pts_a = np.empty((n, m), dtype=np.float32)
@@ -1118,8 +1193,8 @@ def build_tree_cpu(points):
         )
     if not finite:
         raise ValueError("data must contain only finite coordinates")
-    lower[:, 1] = root_lo
-    upper[:, 1] = root_hi
+    boxes[1, 0, :] = root_lo
+    boxes[1, 1, :] = root_hi
 
     if n >= _PARALLEL_MIN_N and n_threads > 1 and ldepth >= 4:
         top_depth = _choose_top_depth(n, ldepth)
@@ -1130,8 +1205,7 @@ def build_tree_cpu(points):
             ids_a,
             pts_b,
             ids_b,
-            lower,
-            upper,
+            boxes,
             split_axes,
             split_values,
             top_depth,
@@ -1145,8 +1219,7 @@ def build_tree_cpu(points):
         _build_subtrees_parallel(
             packed,
             ids,
-            lower,
-            upper,
+            boxes,
             split_axes,
             split_values,
             top_depth,
@@ -1155,26 +1228,21 @@ def build_tree_cpu(points):
             n,
             m,
         )
-        boxes = _pack_boxes_parallel(lower, upper)
     else:
         packed, ids = pts_a, ids_a
-        _build_subtree_indirect(
+        _build_subtree_serial(
             packed,
             ids,
-            lower,
-            upper,
+            boxes,
             split_axes,
             split_values,
-            np.int64(1),
-            np.int64(0),
             bdepth,
             ldepth,
             n,
             m,
         )
-        boxes = _pack_boxes_serial(lower, upper)
 
-    return packed, ids, lower, upper, split_axes, split_values, boxes
+    return packed, ids, split_axes, split_values, boxes
 
 
 @njit(cache=True)
@@ -1186,16 +1254,21 @@ def build_tree_cpu_njit(points):
     boxed = 2 << ldepth
     buckets = 1 << bdepth
 
-    lower = np.full((m, boxed), np.float32(np.inf), dtype=np.float32)
-    upper = np.full((m, boxed), np.float32(-np.inf), dtype=np.float32)
+    boxes = np.empty((boxed, 2, m), dtype=np.float32)
+    for d in range(m):
+        boxes[0, 0, d] = np.float32(np.inf)
+        boxes[0, 1, d] = np.float32(-np.inf)
     split_axes = np.zeros(buckets, dtype=np.int32)
     split_values = np.zeros(buckets, dtype=np.float32)
 
     if n == 0:
+        for node in range(boxed):
+            for d in range(m):
+                boxes[node, 0, d] = np.float32(np.inf)
+                boxes[node, 1, d] = np.float32(-np.inf)
         packed = np.empty((0, m), dtype=np.float32)
         ids = np.empty(0, dtype=np.int32)
-        boxes = _pack_boxes_serial(lower, upper)
-        return packed, ids, lower, upper, split_axes, split_values, boxes
+        return packed, ids, split_axes, split_values, boxes
 
     pts_a = np.empty((n, m), dtype=np.float32)
     ids_a = np.empty(n, dtype=np.int32)
@@ -1212,8 +1285,8 @@ def build_tree_cpu_njit(points):
     if not finite:
         raise ValueError("data must contain only finite coordinates")
     for d in range(m):
-        lower[d, 1] = root_lo[d]
-        upper[d, 1] = root_hi[d]
+        boxes[1, 0, d] = root_lo[d]
+        boxes[1, 1, d] = root_hi[d]
 
     if n >= _PARALLEL_MIN_N and ldepth >= 4:
         target = 5 if n < 262_144 else 6
@@ -1225,8 +1298,7 @@ def build_tree_cpu_njit(points):
             ids_a,
             pts_b,
             ids_b,
-            lower,
-            upper,
+            boxes,
             split_axes,
             split_values,
             top_depth,
@@ -1239,8 +1311,7 @@ def build_tree_cpu_njit(points):
         _build_subtrees_parallel(
             packed,
             ids,
-            lower,
-            upper,
+            boxes,
             split_axes,
             split_values,
             top_depth,
@@ -1249,14 +1320,12 @@ def build_tree_cpu_njit(points):
             n,
             m,
         )
-        boxes = _pack_boxes_parallel(lower, upper)
     else:
         packed, ids = pts_a, ids_a
         _build_subtree_indirect(
             packed,
             ids,
-            lower,
-            upper,
+            boxes,
             split_axes,
             split_values,
             np.int64(1),
@@ -1266,9 +1335,8 @@ def build_tree_cpu_njit(points):
             n,
             m,
         )
-        boxes = _pack_boxes_serial(lower, upper)
 
-    return packed, ids, lower, upper, split_axes, split_values, boxes
+    return packed, ids, split_axes, split_values, boxes
 
 
 @njit(parallel=True, cache=True)
@@ -1288,4 +1356,5 @@ __all__ = [
     "build_tree_cpu_njit",
     "pack_boxes",
     "scatter_original_points",
+    "unpack_boxes",
 ]

@@ -7,7 +7,7 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from ._adapter import TreeAdapter, _import_engine
-from ._cpu_build import pack_boxes
+from ._cpu_build import pack_boxes, unpack_boxes
 from ._cpu_search import query_cpu, radius_counts_cpu, radius_rows_cpu
 from ._rows import Rows
 from ._validation import (
@@ -96,9 +96,7 @@ class gpuKDTree(TreeAdapter):  # noqa: N801
         """Copy tree arrays to RAM as :class:`gputree.sklearn.cpuKDTree`."""
         points, ids, lower, upper, split_axes, split_values = self._engine.host_arrays()
         boxes = pack_boxes(lower, upper)
-        base = _BaseCPUKDTree._from_arrays(
-            points, ids, lower, upper, split_axes, split_values, boxes
-        )
+        base = _BaseCPUKDTree._from_arrays(points, ids, split_axes, split_values, boxes)
         tree = cpuKDTree.__new__(cpuKDTree)
         tree.metric = self.metric
         tree.p = self.p
@@ -287,14 +285,15 @@ class cpuKDTree:  # noqa: N801
 
     def to_gpu(self) -> gpuKDTree:
         """Upload tree arrays to GPU as :class:`gputree.sklearn.gpuKDTree`."""
+        lower, upper = unpack_boxes(self._tree._boxes)
         engine_cls = _import_engine()
         engine = engine_cls.__new__(engine_cls)
         engine._install(
             host=(
                 self._tree._points,
                 self._tree._ids,
-                self._tree._lower,
-                self._tree._upper,
+                lower,
+                upper,
                 self._tree._split_axes,
                 self._tree._split_values,
             )

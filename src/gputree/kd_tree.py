@@ -14,7 +14,12 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from ._adapter import TreeAdapter, _import_engine
-from ._cpu_build import build_tree_cpu, pack_boxes, scatter_original_points
+from ._cpu_build import (
+    build_tree_cpu,
+    pack_boxes,
+    scatter_original_points,
+    unpack_boxes,
+)
 from ._cpu_search import query_cpu, radius_counts_cpu, radius_rows_cpu
 from ._rows import Rows
 from ._validation import (
@@ -112,9 +117,7 @@ class gpuKDTree(TreeAdapter):  # noqa: N801
         """Copy tree arrays to host RAM as :class:`cpuKDTree` without rebuilding."""
         points, ids, lower, upper, split_axes, split_values = self._engine.host_arrays()
         boxes = pack_boxes(lower, upper)
-        return cpuKDTree._from_arrays(
-            points, ids, lower, upper, split_axes, split_values, boxes
-        )
+        return cpuKDTree._from_arrays(points, ids, split_axes, split_values, boxes)
 
     @property
     def data(self) -> FloatArray:
@@ -342,17 +345,13 @@ class cpuKDTree:  # noqa: N801
     def __init__(self, data: ArrayLike | Any) -> None:
         """Build the box tree on the CPU; see the class docstring."""
         points = as_host_points(data)
-        packed, ids, lower, upper, split_axes, split_values, boxes = build_tree_cpu(
-            points
-        )
-        self._install(packed, ids, lower, upper, split_axes, split_values, boxes)
+        packed, ids, split_axes, split_values, boxes = build_tree_cpu(points)
+        self._install(packed, ids, split_axes, split_values, boxes)
 
     def _install(
         self,
         points: FloatArray,
         ids: IntArray,
-        lower: FloatArray,
-        upper: FloatArray,
         split_axes: IntArray,
         split_values: FloatArray,
         boxes: FloatArray,
@@ -360,8 +359,6 @@ class cpuKDTree:  # noqa: N801
         """Store validated C-contiguous host box-tree arrays."""
         self._points = points
         self._ids = ids
-        self._lower = lower
-        self._upper = upper
         self._split_axes = split_axes
         self._split_values = split_values
         self._boxes = boxes
@@ -376,39 +373,37 @@ class cpuKDTree:  # noqa: N801
         cls,
         points: FloatArray,
         ids: IntArray,
-        lower: FloatArray,
-        upper: FloatArray,
         split_axes: IntArray,
         split_values: FloatArray,
-        boxes: FloatArray | None = None,
+        boxes: FloatArray,
     ) -> "cpuKDTree":
         """Construct a :class:`cpuKDTree` directly from existing box-tree arrays."""
-        if boxes is None:
-            boxes = pack_boxes(lower, upper)
         tree = cls.__new__(cls)
-        tree._install(points, ids, lower, upper, split_axes, split_values, boxes)
+        tree._install(points, ids, split_axes, split_values, boxes)
         return tree
 
     def to_gpu(self) -> gpuKDTree:
         """Upload tree arrays to GPU as :class:`gpuKDTree` without rebuilding."""
+        lower, upper = unpack_boxes(self._boxes)
         return gpuKDTree._from_host_arrays(
             self._points,
             self._ids,
-            self._lower,
-            self._upper,
+            lower,
+            upper,
             self._split_axes,
             self._split_values,
         )
 
     def __getstate__(self) -> tuple[int, tuple[Any, ...]]:
         """Return the six box-tree arrays for pickling (same format as gpuKDTree)."""
+        lower, upper = unpack_boxes(self._boxes)
         return (
             _PICKLE_VERSION,
             (
                 self._points,
                 self._ids,
-                self._lower,
-                self._upper,
+                lower,
+                upper,
                 self._split_axes,
                 self._split_values,
             ),
@@ -436,7 +431,7 @@ class cpuKDTree:  # noqa: N801
         split_axes = np.ascontiguousarray(split_axes, dtype=INDEX)
         split_values = np.ascontiguousarray(split_values, dtype=FLOAT)
         boxes = pack_boxes(lower, upper)
-        self._install(points, ids, lower, upper, split_axes, split_values, boxes)
+        self._install(points, ids, split_axes, split_values, boxes)
 
     def __repr__(self) -> str:
         """Return the class, size, dimension and dtype."""

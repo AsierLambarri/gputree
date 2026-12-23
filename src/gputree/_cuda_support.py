@@ -3,6 +3,9 @@
 from numba_cuda_mlir.extending import typeof_impl
 
 from ._adapter import TreeAdapter
+from ._jit import ensure_cuda_registered
+
+ensure_cuda_registered()
 
 
 @typeof_impl.register(TreeAdapter)

@@ -93,9 +93,21 @@ def release_after(stream, *buffers):
     them: freed buffers return to the pool ordered on the legacy default
     stream, which does not wait for non-blocking streams. Completed entries
     are popped from the front of each stream's FIFO queue in amortized O(1).
+    Owned pooled buffers are closed directly on ``stream`` via stream-ordered
+    ``cuMemFreeAsync`` without retaining Python references.
     """
-    event = record(stream)
+    stream = as_stream(stream)
+    remaining = []
+    for buf in buffers:
+        if buf is None:
+            continue
+        if _try_close_pooled(buf, stream):
+            continue
+        remaining.append(buf)
+    if not remaining:
+        return
     handle = int(stream.handle)
+    event = record(stream)
     with _in_flight_lock:
         for stream_handle in list(_in_flight):
             queue = _in_flight[stream_handle]
@@ -106,7 +118,27 @@ def release_after(stream, *buffers):
         queue = _in_flight.get(handle)
         if queue is None:
             queue = _in_flight[handle] = deque()
-        queue.append((event, buffers))
+        queue.append((event, tuple(remaining)))
+
+
+def _try_close_pooled(array, stream):
+    """Close an owned pooled ``DeviceNDArray`` on ``stream``; return True if closed."""
+    if not isinstance(array, DeviceNDArray):
+        return False
+    gpu_data = getattr(array, "gpu_data", None)
+    owner = getattr(gpu_data, "owner", None)
+    if isinstance(owner, _PooledBlock):
+        owner.close(stream)
+        return True
+    return False
+
+
+def close_on_stream(stream, *arrays):
+    """Release owned pooled device arrays asynchronously on ``stream``."""
+    stream = as_stream(stream)
+    for array in arrays:
+        if array is not None:
+            _try_close_pooled(array, stream)
 
 
 def wait_for(stream, event):
@@ -204,15 +236,30 @@ class _PooledBlock:
         """Own ``buffer``."""
         self.buffer = buffer
 
+    def close(self, stream=None):
+        """Idempotently free the underlying buffer on ``stream``."""
+        buf = self.buffer
+        if buf is None:
+            return
+        self.buffer = None
+        try:  # noqa: SIM105
+            buf.close(default_stream() if stream is None else stream)
+        except Exception:
+            pass
+
     def __del__(self):
-        """Free the buffer on the default stream.
+        """Free the buffer on the default stream if not already closed.
 
         The allocation stream may be destroyed by now, the default stream never is.
         """
+        buf = self.buffer
+        if buf is None:
+            return
+        self.buffer = None
         # Not contextlib.suppress: at interpreter shutdown the module's globals
         # may already be None, and then there is nothing left to free.
         try:  # noqa: SIM105
-            self.buffer.close(default_stream())
+            buf.close(default_stream())
         except Exception:
             pass
 

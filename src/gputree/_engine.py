@@ -20,9 +20,12 @@ from . import _search
 from ._box_tree import build_tree_host
 from ._build import bounding_box, build_tree, device_view, make_box_tree
 from ._device import (
+    LEGACY_HANDLES,
+    _PooledBlock,
     as_host,
     as_stream,
     check_device,
+    close_on_stream,
     current_device,
     default_stream,
     empty,
@@ -33,11 +36,14 @@ from ._device import (
     to_host,
     wait_for,
 )
+from ._jit import ensure_cuda_registered
 from ._pinned import download_many, host_empty
 from ._pipeline import Pipeline, chunk_count
 from ._primitives import scatter_rows
 from ._radius_search import RadiusSearchMixin
 from ._validation import FLOAT, INDEX, as_points, check_disjoint, check_output
+
+ensure_cuda_registered()
 
 PICKLE_VERSION = 2
 
@@ -54,13 +60,21 @@ class Engine(RadiusSearchMixin):
     def __init__(self, data):
         """Validate the input and build the tree on the GPU."""
         check_device(current_device().device_id)
-        source = ensure_device(as_points(data))
+        points = as_points(data)
+        source = ensure_device(points)
+        owned_source = source is not data
         stream = default_stream()
         lower, upper, finite = bounding_box(source, stream)
         if not finite:
+            if owned_source:
+                close_on_stream(stream, source)
             raise ValueError("data must contain only finite coordinates")
         tree = build_tree(source, lower, upper, stream)
-        self._install(device=tree, stream=stream, owners=(source,))
+        if owned_source:
+            close_on_stream(stream, source)
+            self._install(device=tree, stream=stream)
+        else:
+            self._install(device=tree, stream=stream, owners=(source,))
 
     def _install(self, *, host=None, device=None, stream=None, owners=()):
         """Adopt tree arrays held on the host or the device.
@@ -161,8 +175,20 @@ class Engine(RadiusSearchMixin):
 
     def retain(self, stream, *owners):
         """Keep ``owners`` alive until the work queued on ``stream`` completes."""
-        event = record(stream)
         handle = int(stream.handle)
+        if handle in LEGACY_HANDLES:
+            kept = tuple(
+                o
+                for o in owners
+                if o is not None
+                and not isinstance(
+                    getattr(getattr(o, "gpu_data", None), "owner", None), _PooledBlock
+                )
+            )
+            if not kept:
+                return
+            owners = kept
+        event = record(stream)
         with self._lock:
             queue = self._pending.get(handle)
             if queue is None:
@@ -277,11 +303,17 @@ class Engine(RadiusSearchMixin):
             sort=sort,
             walk=walk,
         )
-        self.retain(
-            stream, queries, device_queries, distances, indices, counts, scratch
-        )
+        if scratch is not None:
+            close_on_stream(stream, scratch)
+        if device_queries is not queries:
+            close_on_stream(stream, device_queries)
+            self.retain(stream, queries, distances, indices, counts)
+        else:
+            self.retain(stream, queries, distances, indices, counts)
         if isinstance(queries, np.ndarray):
-            return download_many((distances, indices, counts), stream)
+            host_res = download_many((distances, indices, counts), stream)
+            close_on_stream(stream, distances, indices, counts)
+            return host_res
         return distances, indices, counts
 
     def _nearest_host(self, queries, k, bound, sort, walk):
@@ -311,7 +343,7 @@ class Engine(RadiusSearchMixin):
                 walk=walk,
             )
             host_results = download_many(results, stream)
-            del device_queries, results, scratch
+            close_on_stream(stream, device_queries, *results, scratch)
             return host_results
         shapes = ((n_queries, k), (n_queries, k), (n_queries,))
         dtypes = (FLOAT, INDEX, INDEX)

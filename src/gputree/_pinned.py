@@ -18,6 +18,9 @@ from ._device import as_device_array, as_stream, context_key, record, to_host
 PINNED_LIMIT = 1 << 30
 """Most host memory, in bytes, that results keep pinned, lent and cached together."""
 
+PINNED_CACHE_LIMIT = 512 << 20
+"""Most idle pinned memory, in bytes, kept cached after results are collected."""
+
 PINNED_MINIMUM = 1 << 20
 """Results smaller than this many bytes go to ordinary memory."""
 
@@ -85,11 +88,13 @@ class PinnedPool:
     ordinary memory.
     """
 
-    def __init__(self, limit=PINNED_LIMIT):
+    def __init__(self, limit=PINNED_LIMIT, cache_limit=PINNED_CACHE_LIMIT):
         """Create an empty pool that pins at most ``limit`` bytes."""
         self.limit = limit
+        self.cache_limit = min(cache_limit, limit)
         self._free = {}
         self._pinned = 0
+        self._cached = 0
         self._context = None
         # Blocks come back from garbage collection, which may run inside
         # ``empty`` on the same thread: the lock must be reentrant.
@@ -130,10 +135,12 @@ class PinnedPool:
                 # Cached blocks belong to a closed or different CUDA context.
                 freed = sum(sz * len(blocks) for sz, blocks in self._free.items())
                 self._free.clear()
+                self._cached = 0
                 self._pinned = max(0, self._pinned - freed)
                 self._context = ctx
             cached = self._free.get(size)
             if cached:
+                self._cached -= size
                 return cached.pop()
             while self._pinned + size > self.limit and self._evict():
                 pass
@@ -155,6 +162,7 @@ class PinnedPool:
         largest = max(sizes)
         self._free[largest].pop()
         self._pinned -= largest
+        self._cached -= largest
         return True
 
     def _give_back(self, block, copies, ctx):
@@ -167,10 +175,16 @@ class PinnedPool:
                 self._pinned = max(0, self._pinned - block.size)
             return
         with self._lock:
-            if self._context != ctx:
+            if self._context != ctx or block.size > self.cache_limit:
+                self._pinned = max(0, self._pinned - block.size)
+                return
+            while self._cached + block.size > self.cache_limit and self._evict():
+                pass
+            if self._cached + block.size > self.cache_limit:
                 self._pinned = max(0, self._pinned - block.size)
                 return
             self._free.setdefault(block.size, []).append(block)
+            self._cached += block.size
 
 
 _pinned_pool = PinnedPool()

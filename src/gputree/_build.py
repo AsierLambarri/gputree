@@ -57,9 +57,12 @@ from ._box_tree import (
     node_rows,
     widest_axis,
 )
-from ._device import as_numba, empty, last_item, release_after
+from ._device import as_numba, close_on_stream, empty, last_item, release_after
+from ._jit import ensure_cuda_registered
 from ._launch import LaunchArrays, launch_kernel
 from ._primitives import full, inclusive_scan, zeros
+
+ensure_cuda_registered()
 
 POINT_ORDER = "C"
 """Memory order of the stored points: one row per point."""
@@ -1763,6 +1766,7 @@ def bounding_box(points, stream):
         *as_numba(lower, upper, nonfinite),
     )
     finite = not int(last_item(nonfinite, stream))
+    close_on_stream(stream, nonfinite)
     return lower, upper, finite
 
 
@@ -1798,7 +1802,10 @@ def _split_levels(source, top, depth, arrays, stream):
     scanned = empty(n, np.int64, stream=stream)
     totals = empty(chunks, np.int64, stream=stream)
     partials = empty((chunks, 4, source.shape[1], 2), key_dtype, stream=stream)
-    buffers = [empty(source.shape, source.dtype, "F", stream=stream) for _ in range(2)]
+    buffers = [
+        empty(source.shape, source.dtype, "F", stream=stream)
+        for _ in range(2 if top >= 2 else 1)
+    ]
     id_buffers = [empty(n, np.int32, stream=stream) for _ in range(2)]
     points, ids = source, id_buffers[1]
     launch_kernel(
@@ -1860,7 +1867,11 @@ def _split_levels(source, top, depth, arrays, stream):
             int(level + 1 < top),
         )
         points, ids = out_points, out_ids
-    return points, ids, buffers[top % 2], id_buffers[top % 2]
+    dead_points = buffers[top % 2] if top >= 2 else None
+    close_on_stream(
+        stream, state, histogram, arrivals, scanned, totals, partials, dead_points
+    )
+    return points, ids, id_buffers[top % 2]
 
 
 def build_tree(source, root_lower, root_upper, stream):
@@ -1900,7 +1911,7 @@ def build_tree(source, root_lower, root_upper, stream):
     arrays = (lower, upper, split_axes, split_values)
     top = _top_levels(n, depth)
     if top:
-        points, ids, _, out_ids = _split_levels(source, top, depth, arrays, stream)
+        points, ids, out_ids = _split_levels(source, top, depth, arrays, stream)
         out_points = empty(source.shape, dtype, POINT_ORDER, stream=stream)
         launch_kernel(
             _build_subtrees,
@@ -1911,6 +1922,7 @@ def build_tree(source, root_lower, root_upper, stream):
             top,
             depth,
         )
+        close_on_stream(stream, points, ids)
     else:
         out_points = empty(source.shape, dtype, POINT_ORDER, stream=stream)
         out_ids = empty(n, np.int32, stream=stream)

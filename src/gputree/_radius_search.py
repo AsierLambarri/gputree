@@ -13,6 +13,7 @@ import numpy as np
 
 from . import _search
 from ._device import (
+    close_on_stream,
     empty,
     ensure_device,
     last_item,
@@ -55,9 +56,15 @@ class RadiusSearchMixin:
             radii if isinstance(radii, float) else ensure_device(radii, stream)
         )
         counts = self._count_device(device_queries, device_radii, stream, walk)
-        self.retain(stream, queries, radii, device_queries, device_radii, counts)
+        if device_queries is not queries:
+            close_on_stream(stream, device_queries)
+        if not isinstance(radii, float) and device_radii is not radii:
+            close_on_stream(stream, device_radii)
+        self.retain(stream, queries, radii, counts)
         if isinstance(queries, np.ndarray):
-            return download(counts, stream)
+            host_counts = download(counts, stream)
+            close_on_stream(stream, counts)
+            return host_counts
         return counts
 
     def _counts_host(self, queries, radii, walk):
@@ -72,7 +79,14 @@ class RadiusSearchMixin:
             device_counts = self._count_device(
                 device_queries, device_radii, stream, walk
             )
-            return download(device_counts, stream)
+            host_counts = download(device_counts, stream)
+            close_on_stream(
+                stream,
+                device_queries,
+                None if isinstance(radii, float) else device_radii,
+                device_counts,
+            )
+            return host_counts
         counts, copies = host_empty((n_queries,), INDEX)
         is_scalar = isinstance(radii, float)
         with Pipeline(self, n_queries) as pipeline:
@@ -133,6 +147,9 @@ class RadiusSearchMixin:
         )
         offsets, indices, counts, found_distances = download_many(
             (device_offsets, device_indices, device_counts, device_distances), stream
+        )
+        close_on_stream(
+            stream, device_offsets, device_indices, device_counts, device_distances
         )
         rows = Rows(indices, offsets)
         if distances:
@@ -206,10 +223,8 @@ class RadiusSearchMixin:
         stream = chunk.stream
         indices = empty(matches, INDEX, stream=stream)
         found = empty(matches, FLOAT, stream=stream) if distances else None
-        keys = self._fill_sorted(
-            queries, radii, offsets, indices, found, order, walk, stream
-        )
-        chunk.hold(indices, found, keys)
+        self._fill_sorted(queries, radii, offsets, indices, found, order, walk, stream)
+        chunk.hold(indices, found)
         return (indices,) if found is None else (indices, found)
 
     def _fill_sorted(
@@ -221,8 +236,8 @@ class RadiusSearchMixin:
         fills write one int64 key per match, which :func:`sort_keys` sorts
         and unpacks into both; the keys carry the distances.
 
-        Returns the temporary key buffer of a sorted fill, otherwise None.
-        Keep it alive until the stream's kernels finish.
+        Temporary key buffers are stream-closed immediately after
+        :func:`sort_keys` is enqueued.
         """
         if order is None:
             _search.fill(
@@ -235,7 +250,7 @@ class RadiusSearchMixin:
                 walk=walk,
                 distances=distances,
             )
-            return None
+            return
         keys = empty(indices.shape, KEY, stream=stream)
         _search.fill(
             self.box_tree(),
@@ -248,7 +263,7 @@ class RadiusSearchMixin:
             key_order=order,
         )
         sort_keys(offsets, keys, indices, distances, order, stream)
-        return keys
+        close_on_stream(stream, keys)
 
     def _count_chunk(self, chunk, queries, radii, walk):
         """Upload a chunk's queries and radii, count its matches and scan them.
@@ -263,7 +278,8 @@ class RadiusSearchMixin:
         counts = self._count_device(device_queries, device_radii, stream, walk)
         offsets = empty(len(chunk) + 1, OFFSET, stream=stream)
         exclusive_offsets(counts, offsets, stream)
-        chunk.hold(device_queries, device_radii, counts, offsets)
+        close_on_stream(stream, counts)
+        chunk.hold(device_queries, device_radii, offsets)
         return device_queries, device_radii, offsets
 
     def radius_csr(
@@ -323,7 +339,7 @@ class RadiusSearchMixin:
             )
         else:
             distances = None
-        keys = self._fill_sorted(
+        self._fill_sorted(
             device_queries,
             device_radii,
             offsets,
@@ -333,17 +349,18 @@ class RadiusSearchMixin:
             resolved_walk,
             stream,
         )
+        if device_queries is not queries:
+            close_on_stream(stream, device_queries)
+        if not isinstance(radii, float) and device_radii is not radii:
+            close_on_stream(stream, device_radii)
         self.retain(
             stream,
             queries,
             radii,
-            device_queries,
-            device_radii,
             counts,
             offsets,
             indices,
             distances,
-            keys,
         )
         return offsets, indices, counts, distances
 

@@ -36,6 +36,7 @@ from ._cuda_support import tree_argument
 from ._device import ensure_device
 from ._device_functions import nearest, nearest_k, radius_count, radius_next
 from ._engine import Engine
+from ._jit import ensure_cuda_registered
 from ._validation import (
     as_queries,
     as_radii,
@@ -45,6 +46,8 @@ from ._validation import (
     check_radius_order,
     check_upper_bound,
 )
+
+ensure_cuda_registered()
 
 Walk = Literal["auto", "stack", "warp"]
 RadiusSort = bool | Literal["index", "distance"]
