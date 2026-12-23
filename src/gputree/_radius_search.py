@@ -9,6 +9,8 @@ GPU, with the walk that ``walk`` selects
 flat arrays with row offsets, so no per-query object is built.
 """
 
+import math
+
 import numpy as np
 
 from . import _search
@@ -24,7 +26,7 @@ from ._device import (
 from ._pinned import download, download_many, host_empty
 from ._pipeline import Pipeline, chunk_count
 from ._primitives import exclusive_offsets
-from ._results import KEY, sort_keys
+from ._results import KEY, sort_indices, sort_keys
 from ._rows import Rows
 from ._validation import (
     FLOAT,
@@ -89,35 +91,92 @@ class RadiusSearchMixin:
             return host_counts
         counts, copies = host_empty((n_queries,), INDEX)
         is_scalar = isinstance(radii, float)
+        resolved = self._count_walk(walk, n_queries, radii)
         with Pipeline(self, n_queries) as pipeline:
-            staged = []
             for chunk in pipeline.chunks:
                 device_queries = to_device(chunk.rows(queries), chunk.stream)
                 device_radii = (
                     radii if is_scalar else to_device(chunk.rows(radii), chunk.stream)
                 )
                 device_counts = self._count_device(
-                    device_queries, device_radii, chunk.stream, walk
+                    device_queries, device_radii, chunk.stream, resolved
                 )
-                chunk.hold(device_queries, device_radii, device_counts)
-                staged.append((chunk, device_counts))
-            for chunk, device_counts in staged:
+                close_on_stream(
+                    chunk.stream,
+                    device_queries,
+                    None if is_scalar else device_radii,
+                )
                 to_host(device_counts, chunk.stream, out=chunk.rows(counts), sync=False)
                 copies.queued(chunk.stream)
+                close_on_stream(chunk.stream, device_counts)
         return counts
+
+    def _estimate_hits(self, radii):
+        """Estimate expected matches/query from root box volume for scalar ``radii``."""
+        log_vol = getattr(self, "_root_log_vol", None)
+        if log_vol is None or self.n <= 0 or not isinstance(radii, float):
+            return None
+        r = abs(radii)
+        if not (r > 0.0 and math.isfinite(r)):
+            return 0.0
+        half_m = 0.5 * self.m
+        log_ball = (
+            half_m * math.log(math.pi)
+            - math.lgamma(half_m + 1.0)
+            + self.m * math.log(r)
+        )
+        exponent = log_ball - log_vol
+        if exponent >= 30.0:
+            return float(self.n)
+        return min(float(self.n), float(self.n) * math.exp(exponent))
 
     def _count_device(self, queries, radii, stream, walk):
         """Count radius matches of device queries into a new device array."""
         counts = empty(len(queries), INDEX, stream=stream)
+        expected = self._estimate_hits(radii)
+        resolved = self._count_walk(walk, len(queries), radii)
+        coarse = (
+            resolved == "warp"
+            and self.m <= 4
+            and expected is not None
+            and expected >= _search.COARSE_LEAF_HITS
+        )
         _search.count(
             self.box_tree(),
             queries,
             radii,
             counts,
             stream,
-            walk=self._walk(walk, len(queries)),
+            walk=resolved,
+            coarse_leaf=coarse,
         )
         return counts
+
+    def _count_walk(self, walk, n_queries=None, radii=None):
+        """Return the walk for a radius count pass on this tree."""
+        expected = self._estimate_hits(radii) if walk == "auto" else None
+        return _search.select_walk(
+            walk, self.n, self.m, n_queries=n_queries, expected_hits=expected
+        )
+
+    def _fill_walk(self, walk, total_matches, n_queries, radii=None):
+        """Return the walk for a radius fill pass using exact mean hits if known."""
+        if walk != "auto":
+            return _search.select_walk(walk, self.n, self.m, n_queries=n_queries)
+        mean_hits = (
+            float(total_matches) / float(n_queries)
+            if total_matches is not None and n_queries
+            else None
+        )
+        expected = self._estimate_hits(radii) if mean_hits is None else None
+        return _search.select_walk(
+            walk,
+            self.n,
+            self.m,
+            n_queries=n_queries,
+            expected_hits=expected,
+            mean_hits=mean_hits,
+        )
 
     def _walk(self, walk, n_queries=None):
         """Return the walk of a radius search on this tree."""
@@ -157,23 +216,25 @@ class RadiusSearchMixin:
         return rows, counts
 
     def _rows_host(self, queries, radii, order, walk, distances):
-        """List the radius matches of host queries as a pipeline of chunks.
+        """List the radius matches of host queries as a streamed ring pipeline.
 
-        Every chunk is uploaded, counted and scanned first. Then each chunk's
-        offsets are read, which waits for that chunk only, and its fill is
-        queued at once. Once the grand total is known, every chunk downloads
-        into its slice of one host array, overlapping later fills.
+        Stage 1 counts every chunk (holding only small query/offset buffers) and
+        reads chunk totals to allocate the exact host output once. Stage 2
+        streams fill, optional sort, async D2H download and stream-ordered VRAM
+        release over the 3-stream ring so at most 3 chunks of output VRAM are
+        ever live concurrently while compute and D2H overlap fully.
         """
         n_queries = len(queries)
-        walk = self._walk(walk, n_queries)
+        count_walk = self._count_walk(walk, n_queries, radii)
+        is_scalar = isinstance(radii, float)
         offsets = np.empty(n_queries + 1, OFFSET)
         counts = np.empty(n_queries, INDEX)
         with Pipeline(self, n_queries) as pipeline:
             counted = [
-                self._count_chunk(chunk, queries, radii, walk)
+                self._count_chunk(chunk, queries, radii, count_walk)
                 for chunk in pipeline.chunks
             ]
-            filled, total, sorted_before = [], 0, None
+            plan, total = [], 0
             for chunk, arrays in zip(pipeline.chunks, counted, strict=True):
                 local = to_host(arrays[2], chunk.stream)
                 matches = _checked_total(local[-1])
@@ -185,59 +246,84 @@ class RadiusSearchMixin:
                 np.subtract(
                     local[1:], local[:-1], out=chunk.rows(counts), casting="unsafe"
                 )
-                if sorted_before is not None:
-                    # Sorted chunks fill one after another. Otherwise every
-                    # fill is ready at once and they share the GPU, so every
-                    # sort, and the download behind it, waits for the last
-                    # fill (about 10 ms lost at 1M queries).
-                    chunk.stream.wait(sorted_before)
-                found = self._fill_chunk(
-                    chunk, *arrays, matches, order, walk, distances
-                )
-                if order is not None:
-                    sorted_before = record(chunk.stream)
-                filled.append((total, chunk, found))
+                plan.append((chunk, arrays, total, matches))
                 total += matches
             offsets[n_queries] = total
             outputs = [host_empty((total,), INDEX)]
             if distances:
                 outputs.append(host_empty((total,), FLOAT))
-            for start, chunk, found in filled:
-                for (host, copies), device in zip(outputs, found, strict=True):
-                    rows = host[start : start + len(device)]
-                    to_host(device, chunk.stream, out=rows, sync=False)
-                    copies.queued(chunk.stream)
+            fill_done = None
+            for chunk, (d_queries, d_radii, d_offsets), start, matches in plan:
+                stream = chunk.stream
+                if matches == 0:
+                    close_on_stream(
+                        stream, d_queries, None if is_scalar else d_radii, d_offsets
+                    )
+                    continue
+                if fill_done is not None:
+                    # Serialize GPU fills across the ring so each chunk's fill
+                    # finishes at full SM throughput and begins its D2H copy
+                    # immediately while the next chunk fills.
+                    stream.wait(fill_done)
+                fill_walk = self._fill_walk(walk, matches, len(chunk), radii)
+                coarse = (
+                    fill_walk == "warp"
+                    and self.m <= 4
+                    and matches >= _search.COARSE_LEAF_HITS * len(chunk)
+                )
+                indices = empty(matches, INDEX, stream=stream)
+                found = empty(matches, FLOAT, stream=stream) if distances else None
+                self._fill_sorted(
+                    d_queries,
+                    d_radii,
+                    d_offsets,
+                    indices,
+                    found,
+                    order,
+                    fill_walk,
+                    stream,
+                    coarse_leaf=coarse,
+                )
+                fill_done = record(stream)
+                close_on_stream(
+                    stream, d_queries, None if is_scalar else d_radii, d_offsets
+                )
+                device_outs = (indices,) if found is None else (indices, found)
+                for (host, copies), device in zip(outputs, device_outs, strict=True):
+                    to_host(
+                        device,
+                        stream,
+                        out=host[start : start + matches],
+                        sync=False,
+                    )
+                    copies.queued(stream)
+                close_on_stream(stream, indices, found)
         rows = [Rows(host, offsets) for host, _ in outputs]
         if distances:
             return rows[1], rows[0], counts
         return rows[0], counts
 
-    def _fill_chunk(
-        self, chunk, queries, radii, offsets, matches, order, walk, distances
-    ):
-        """Fill a counted chunk on the device: its indices, and distances if asked.
-
-        Unsorted fills write the indices and distances themselves. Sorted
-        fills write one key per match, which the sort then unpacks into both.
-        """
-        stream = chunk.stream
-        indices = empty(matches, INDEX, stream=stream)
-        found = empty(matches, FLOAT, stream=stream) if distances else None
-        self._fill_sorted(queries, radii, offsets, indices, found, order, walk, stream)
-        chunk.hold(indices, found)
-        return (indices,) if found is None else (indices, found)
-
     def _fill_sorted(
-        self, queries, radii, offsets, indices, distances, order, walk, stream
+        self,
+        queries,
+        radii,
+        offsets,
+        indices,
+        distances,
+        order,
+        walk,
+        stream,
+        *,
+        coarse_leaf=False,
     ):
         """Fill the CSR rows ``offsets`` into ``indices`` (and ``distances``).
 
-        Unsorted fills write the indices and distances themselves. Sorted
-        fills write one int64 key per match, which :func:`sort_keys` sorts
-        and unpacks into both; the keys carry the distances.
-
-        Temporary key buffers are stream-closed immediately after
-        :func:`sort_keys` is enqueued.
+        Unsorted fills write indices (and distances) directly. Index-sorted
+        fills without distances fill ``indices`` directly and sort in place via
+        :func:`sort_indices`, avoiding the ``int64`` key buffer completely.
+        Distance-sorted fills and index-sorted fills with distances write
+        ``int64`` keys, sort/unpack via :func:`sort_keys`, and stream-close
+        the temporary key buffer immediately.
         """
         if order is None:
             _search.fill(
@@ -249,7 +335,21 @@ class RadiusSearchMixin:
                 stream,
                 walk=walk,
                 distances=distances,
+                coarse_leaf=coarse_leaf,
             )
+            return
+        if order == "index" and distances is None:
+            _search.fill(
+                self.box_tree(),
+                queries,
+                radii,
+                offsets,
+                indices,
+                stream,
+                walk=walk,
+                coarse_leaf=coarse_leaf,
+            )
+            sort_indices(offsets, indices, stream)
             return
         keys = empty(indices.shape, KEY, stream=stream)
         _search.fill(
@@ -261,6 +361,7 @@ class RadiusSearchMixin:
             stream,
             walk=walk,
             key_order=order,
+            coarse_leaf=coarse_leaf,
         )
         sort_keys(offsets, keys, indices, distances, order, stream)
         close_on_stream(stream, keys)
@@ -279,7 +380,6 @@ class RadiusSearchMixin:
         offsets = empty(len(chunk) + 1, OFFSET, stream=stream)
         exclusive_offsets(counts, offsets, stream)
         close_on_stream(stream, counts)
-        chunk.hold(device_queries, device_radii, offsets)
         return device_queries, device_radii, offsets
 
     def radius_csr(
@@ -319,7 +419,7 @@ class RadiusSearchMixin:
         ``indices`` and ``distances`` untouched.
         """
         n_queries = len(queries)
-        resolved_walk = self._walk(walk, n_queries)
+        count_walk = self._count_walk(walk, n_queries, radii)
         if stream is None:
             stream = self.use_stream()
         device_queries = ensure_device(queries, stream)
@@ -329,16 +429,34 @@ class RadiusSearchMixin:
         offsets, indices = _csr_outputs(
             n_queries, device_queries, offsets, indices, stream
         )
-        counts = self._count_device(device_queries, device_radii, stream, resolved_walk)
+        counts = self._count_device(device_queries, device_radii, stream, count_walk)
         exclusive_offsets(counts, offsets, stream)
+        total_matches = None
         if indices is None:
-            indices = empty(_total(offsets, stream), INDEX, stream=stream)
+            total_matches = _total(offsets, stream)
+            indices = empty(total_matches, INDEX, stream=stream)
         if with_distances:
             distances = _distance_output(
                 distances, indices, device_queries, offsets, stream
             )
         else:
             distances = None
+        fill_walk = self._fill_walk(walk, total_matches, n_queries, radii)
+        coarse_fill = (
+            fill_walk == "warp"
+            and self.m <= 4
+            and (
+                (
+                    total_matches is not None
+                    and total_matches >= _search.COARSE_LEAF_HITS * n_queries
+                )
+                or (
+                    total_matches is None
+                    and (est := self._estimate_hits(radii)) is not None
+                    and est >= _search.COARSE_LEAF_HITS
+                )
+            )
+        )
         self._fill_sorted(
             device_queries,
             device_radii,
@@ -346,8 +464,9 @@ class RadiusSearchMixin:
             indices,
             distances,
             order,
-            resolved_walk,
+            fill_walk,
             stream,
+            coarse_leaf=coarse_fill,
         )
         if device_queries is not queries:
             close_on_stream(stream, device_queries)

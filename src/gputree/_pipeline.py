@@ -1,21 +1,19 @@
-"""Pipelined host batches: chunks of queries on concurrent streams.
+"""Pipelined host batches: chunks of queries on a ring of concurrent streams.
 
 A search with host input and host output is split into up to
-:data:`MAX_CHUNKS` chunks of consecutive queries. Every chunk runs on its own
-non-blocking stream, so the upload of one chunk, the kernels of another and
-the download of a third overlap on the GPU's copy engines and SMs. The
-callers enqueue the work of all chunks stage by stage (all kernels before
-any download), so a download that blocks the host, into ordinary memory,
-never holds back the kernels of later chunks.
+:data:`MAX_CHUNKS` chunks of consecutive queries cycled across at most
+:data:`RING_STREAMS` non-blocking streams, so the upload of one chunk, the
+kernels of another and the download of a third overlap on the GPU's copy
+engines and SMs while bounding live device buffers to :data:`RING_STREAMS`
+chunks via stream-ordered allocation and deallocation.
 
 Safety rests on two rules, both enforced by :class:`Pipeline`:
 
-* Every device buffer a chunk uses is held by the pipeline until its stream
-  has been synchronized. Freed buffers return to the memory pool ordered on
-  the legacy default stream, which does not wait for non-blocking streams,
-  so a buffer must not be freed while a chunk may still use it.
+* Device buffers owned by a chunk are either closed asynchronously on that
+  chunk's stream or held by the pipeline until every stream in the ring has
+  been synchronized.
 * Leaving the pipeline, normally or through an exception, synchronizes
-  every stream before the held buffers are released.
+  every stream in the ring before any held buffers are released.
 """
 
 import threading
@@ -29,6 +27,9 @@ MIN_CHUNK = 1 << 16
 
 MAX_CHUNKS = 8
 """Most chunks per batch; the last chunk's download is the exposed part."""
+
+RING_STREAMS = 3
+"""Concurrent non-blocking streams in the pipeline ring (H2D + compute + D2H)."""
 
 _local = threading.local()
 
@@ -96,10 +97,13 @@ class Pipeline:
     def __init__(self, engine, n_queries):
         """Split ``n_queries`` queries of ``engine``'s tree into chunks."""
         count = chunk_count(n_queries)
-        streams = [engine.use_stream(stream) for stream in _streams(count)]
+        streams = [
+            engine.use_stream(stream) for stream in _streams(min(count, RING_STREAMS))
+        ]
         bounds = [n_queries * index // count for index in range(count + 1)]
+        self._streams = streams
         self.chunks = [
-            Chunk(bounds[index], bounds[index + 1], streams[index])
+            Chunk(bounds[index], bounds[index + 1], streams[index % len(streams)])
             for index in range(count)
         ]
 
@@ -110,9 +114,9 @@ class Pipeline:
     def __exit__(self, *exc_info):
         """Synchronize every stream, then release the held buffers."""
         error = None
-        for chunk in self.chunks:
+        for stream in self._streams:
             try:
-                chunk.stream.sync()
+                stream.sync()
             except BaseException as caught:
                 error = error or caught
         held = [buffer for chunk in self.chunks for buffer in chunk._held]

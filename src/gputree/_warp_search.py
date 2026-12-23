@@ -123,56 +123,53 @@ def _make_warp_walk(dimensions, element, visit):
             return state
         top = uint32(0)
         node = uint32(1)
-        while True:
-            if node >= leaves:
-                leaf = int64(uint32(node - leaves))
-                base = leaf * n
-                start = int32(base >> leaf_depth)
-                stop = int32((base + n) >> leaf_depth)
-                state, cull = visit(
-                    points,
-                    ids,
-                    point,
-                    dimensions,
-                    lane,
-                    start,
-                    stop,
-                    state,
-                    parameter,
-                    cull,
-                    output,
+        while node != uint32(0):
+            while node < leaves:
+                axis = split_axes[node]
+                coordinate = get_coord(point, axis)
+                split = split_values[node]
+                close = uint32(node << uint32(1))
+                if not coordinate < split:
+                    close = uint32(close + uint32(1))
+                far_dist = float32(
+                    _far_corner_distance(corner, point, axis, split, dimensions)
                 )
-                node = uint32(0)
-            if node == uint32(0):
-                while True:
-                    if top == uint32(0):
-                        return state
-                    top = uint32(top - uint32(1))
-                    itop = int32(top)
-                    if cuda.shfl_sync(FULL_MASK, stacked_dist, itop) >= cull:
-                        continue
-                    for axis in range(dimensions):
-                        corner[axis] = cuda.shfl_sync(FULL_MASK, stacked[axis], itop)
-                    node = uint32(cuda.shfl_sync(FULL_MASK, stacked_node, itop))
-                    break
-                continue
-            axis = split_axes[node]
-            coordinate = get_coord(point, axis)
-            split = split_values[node]
-            close = uint32(node << uint32(1))
-            if not coordinate < split:
-                close = uint32(close + uint32(1))
-            far_dist = float32(
-                _far_corner_distance(corner, point, axis, split, dimensions)
+                if far_dist < cull and top < uint32(WARP):
+                    if ulane == top:
+                        for other in range(dimensions):
+                            stacked[other] = split if other == axis else corner[other]
+                        stacked_node = uint32(close ^ uint32(1))
+                        stacked_dist = far_dist
+                    top = uint32(top + uint32(1))
+                node = close
+            leaf = int64(uint32(node - leaves))
+            base = leaf * n
+            start = int32(base >> leaf_depth)
+            stop = int32((base + n) >> leaf_depth)
+            state, cull = visit(
+                points,
+                ids,
+                point,
+                dimensions,
+                lane,
+                start,
+                stop,
+                state,
+                parameter,
+                cull,
+                output,
             )
-            if far_dist < cull and top < uint32(WARP):
-                if ulane == top:
-                    for other in range(dimensions):
-                        stacked[other] = split if other == axis else corner[other]
-                    stacked_node = uint32(close ^ uint32(1))
-                    stacked_dist = far_dist
-                top = uint32(top + uint32(1))
-            node = close
+            node = uint32(0)
+            while top > uint32(0):
+                top = uint32(top - uint32(1))
+                itop = int32(top)
+                if cuda.shfl_sync(FULL_MASK, stacked_dist, itop) >= cull:
+                    continue
+                for axis in range(dimensions):
+                    corner[axis] = cuda.shfl_sync(FULL_MASK, stacked[axis], itop)
+                node = uint32(cuda.shfl_sync(FULL_MASK, stacked_node, itop))
+                break
+        return state
 
     return walk
 
@@ -281,43 +278,53 @@ def _insert_leaf_64(
     ulane = uint32(lane)
     while base < ustop:
         row = uint32(base + ulane)
-        candidate = int64(LARGEST_KEY)
+        squared = float32(math.inf)
+        hit = False
         if row < ustop:
-            squared = _coordinate_squared_distance_u32(points, row, point, dimensions)
-            candidate = _encode(float32(squared), int32(row))
-        kth = cuda.shfl_sync(FULL_MASK, keys1, last)
-        pending = _ballot(candidate < kth)
-        if pending != uint32(0):
-            if cuda.popc(pending) > int32(4):
-                candidate = _warp_sort_32(candidate, lane)
-                keys0, overflow = _warp_merge_64(keys0, candidate, lane)
-                keys1 = _warp_merge_lower(keys1, overflow, lane)
-            else:
-                while pending != uint32(0):
-                    key = cuda.shfl_sync(
-                        FULL_MASK, candidate, cuda.clz(cuda.brev(pending))
-                    )
-                    last0 = cuda.shfl_sync(FULL_MASK, keys0, int32(WARP - 1))
-                    if key < last0:
-                        rank = cuda.popc(_ballot(keys0 < key))
-                        shifted0 = cuda.shfl_up_sync(FULL_MASK, keys0, int32(1))
-                        keys0 = cuda.selp(
-                            lane > rank, shifted0, cuda.selp(lane == rank, key, keys0)
+            squared = float32(
+                _coordinate_squared_distance_u32(points, row, point, dimensions)
+            )
+            hit = squared <= cull
+        if _ballot(hit) != uint32(0):
+            candidate = _encode(squared, int32(row)) if hit else int64(LARGEST_KEY)
+            kth = cuda.shfl_sync(FULL_MASK, keys1, last)
+            pending = _ballot(candidate < kth)
+            if pending != uint32(0):
+                if cuda.popc(pending) > int32(4):
+                    candidate = _warp_sort_32(candidate, lane)
+                    keys0, overflow = _warp_merge_64(keys0, candidate, lane)
+                    keys1 = _warp_merge_lower(keys1, overflow, lane)
+                else:
+                    while pending != uint32(0):
+                        key = cuda.shfl_sync(
+                            FULL_MASK, candidate, cuda.clz(cuda.brev(pending))
                         )
-                        shifted1 = cuda.shfl_up_sync(FULL_MASK, keys1, int32(1))
-                        keys1 = cuda.selp(lane == int32(0), last0, shifted1)
-                    else:
-                        rank = cuda.popc(_ballot(keys1 < key))
-                        shifted1 = cuda.shfl_up_sync(FULL_MASK, keys1, int32(1))
-                        keys1 = cuda.selp(
-                            lane > rank, shifted1, cuda.selp(lane == rank, key, keys1)
+                        last0 = cuda.shfl_sync(FULL_MASK, keys0, int32(WARP - 1))
+                        if key < last0:
+                            rank = cuda.popc(_ballot(keys0 < key))
+                            shifted0 = cuda.shfl_up_sync(FULL_MASK, keys0, int32(1))
+                            keys0 = cuda.selp(
+                                lane > rank,
+                                shifted0,
+                                cuda.selp(lane == rank, key, keys0),
+                            )
+                            shifted1 = cuda.shfl_up_sync(FULL_MASK, keys1, int32(1))
+                            keys1 = cuda.selp(lane == int32(0), last0, shifted1)
+                        else:
+                            rank = cuda.popc(_ballot(keys1 < key))
+                            shifted1 = cuda.shfl_up_sync(FULL_MASK, keys1, int32(1))
+                            keys1 = cuda.selp(
+                                lane > rank,
+                                shifted1,
+                                cuda.selp(lane == rank, key, keys1),
+                            )
+                        kth = cuda.shfl_sync(FULL_MASK, keys1, last)
+                        pending = uint32(
+                            pending & (pending - uint32(1)) & _ballot(candidate < kth)
                         )
-                    kth = cuda.shfl_sync(FULL_MASK, keys1, last)
-                    pending = uint32(
-                        pending & (pending - uint32(1)) & _ballot(candidate < kth)
-                    )
+                cull = cuda.shfl_sync(FULL_MASK, _decode_squared(keys1), last)
         base = uint32(base + uint32(WARP))
-    return (keys0, keys1), cuda.shfl_sync(FULL_MASK, _decode_squared(keys1), last)
+    return (keys0, keys1), cull
 
 
 @cuda.jit(device=True, inline=True)
@@ -326,10 +333,8 @@ def _insert_leaf(
 ):
     """Insert a leaf's points into the warp's sorted list of the ``k`` best keys.
 
-    Lane ``j`` holds the ``j``-th smallest key. When few points beat the
-    ``k``-th key they are inserted one by one with shifts; when many beat it
-    (such as on the home leaf), a warp bitonic sort and half-merge inserts all
-    32 candidates in one branchless pass.
+    Lane ``j`` holds the ``j``-th smallest key. Chunks where no point beats
+    the float32 ``cull`` bound skip 64-bit encoding and shuffles completely.
     """
     last = int32(k - int32(1))
     base = uint32(start)
@@ -337,32 +342,38 @@ def _insert_leaf(
     ulane = uint32(lane)
     while base < ustop:
         row = uint32(base + ulane)
-        candidate = int64(LARGEST_KEY)
+        squared = float32(math.inf)
+        hit = False
         if row < ustop:
-            squared = _coordinate_squared_distance_u32(points, row, point, dimensions)
-            candidate = _encode(float32(squared), int32(row))
-        kth = cuda.shfl_sync(FULL_MASK, keys, last)
-        pending = _ballot(candidate < kth)
-        if pending != uint32(0):
-            if cuda.popc(pending) > int32(4):
-                candidate = _warp_sort_32(candidate, lane)
-                keys = _warp_merge_lower(keys, candidate, lane)
-            else:
-                while pending != uint32(0):
-                    key = cuda.shfl_sync(
-                        FULL_MASK, candidate, cuda.clz(cuda.brev(pending))
-                    )
-                    rank = cuda.popc(_ballot(keys < key))
-                    shifted = cuda.shfl_up_sync(FULL_MASK, keys, int32(1))
-                    keys = cuda.selp(
-                        lane > rank, shifted, cuda.selp(lane == rank, key, keys)
-                    )
-                    kth = cuda.shfl_sync(FULL_MASK, keys, last)
-                    pending = uint32(
-                        pending & (pending - uint32(1)) & _ballot(candidate < kth)
-                    )
+            squared = float32(
+                _coordinate_squared_distance_u32(points, row, point, dimensions)
+            )
+            hit = squared <= cull
+        if _ballot(hit) != uint32(0):
+            candidate = _encode(squared, int32(row)) if hit else int64(LARGEST_KEY)
+            kth = cuda.shfl_sync(FULL_MASK, keys, last)
+            pending = _ballot(candidate < kth)
+            if pending != uint32(0):
+                if cuda.popc(pending) > int32(4):
+                    candidate = _warp_sort_32(candidate, lane)
+                    keys = _warp_merge_lower(keys, candidate, lane)
+                else:
+                    while pending != uint32(0):
+                        key = cuda.shfl_sync(
+                            FULL_MASK, candidate, cuda.clz(cuda.brev(pending))
+                        )
+                        rank = cuda.popc(_ballot(keys < key))
+                        shifted = cuda.shfl_up_sync(FULL_MASK, keys, int32(1))
+                        keys = cuda.selp(
+                            lane > rank, shifted, cuda.selp(lane == rank, key, keys)
+                        )
+                        kth = cuda.shfl_sync(FULL_MASK, keys, last)
+                        pending = uint32(
+                            pending & (pending - uint32(1)) & _ballot(candidate < kth)
+                        )
+                cull = cuda.shfl_sync(FULL_MASK, _decode_squared(keys), last)
         base = uint32(base + uint32(WARP))
-    return keys, cuda.shfl_sync(FULL_MASK, _decode_squared(keys), last)
+    return keys, cull
 
 
 @cuda.jit(device=True, inline=True)
@@ -516,14 +527,6 @@ def _make_fill_key_leaf(encode):
 
 _fill_leaf_index_keys = _make_fill_key_leaf(_encode_by_index)
 _fill_leaf_distance_keys = _make_fill_key_leaf(_encode)
-
-_FILL_VISITORS = {
-    "indices": (_fill_leaf, _indices_only),
-    "distances": (_fill_leaf_distances, _indices_and_distances),
-    "index_keys": (_fill_leaf_index_keys, _indices_only),
-    "distance_keys": (_fill_leaf_distance_keys, _indices_only),
-}
-"""The leaf visitor and fill output of every fill layout, for the warp walk."""
 
 _WARP_VISITORS = (
     _closest_leaf,
@@ -989,7 +992,7 @@ def _warp_count_kernel(dimensions, dtype, scalar=False):
 def _warp_fill_kernel(dimensions, dtype, layout="indices", scalar=False):
     """Return the warp radius-list kernel for one dimension, dtype and layout.
 
-    ``layout`` is one of the keys of :data:`_FILL_VISITORS`, as in
+    ``layout`` is one of the keys of :data:`_FILL_LAYOUT_IDS`, as in
     :func:`~gputree._stack_search._fill_kernel`.
     """
     element = from_dtype(dtype)

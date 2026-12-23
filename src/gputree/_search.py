@@ -52,8 +52,26 @@ LIGHT_WARP_K = 8
 SMALL_BATCH = 4096
 """Small batches leave SMs idle at one thread per query; warps fill them."""
 
+COUNT_WARP_HITS = 40.0
+"""Expected matches/query above which the warp walk beats stack on radius count."""
 
-def select_walk(walk, n_points, dimensions, k=None, n_queries=None):
+FILL_WARP_HITS = 16.0
+"""Mean matches/query above which coalesced warp writes beat stack on radius fill."""
+
+COARSE_LEAF_HITS = 64.0
+"""Matches/query above which coarse (~2x) warp leaves speed up low-D radius walks."""
+
+
+def select_walk(
+    walk,
+    n_points,
+    dimensions,
+    k=None,
+    n_queries=None,
+    *,
+    expected_hits=None,
+    mean_hits=None,
+):
     """Return the walk of one call: ``k`` nearest neighbors, or radius when None.
 
     ``walk`` must be one of :data:`PUBLIC_WALKS`. A named walk is used as is,
@@ -67,7 +85,8 @@ def select_walk(walk, n_points, dimensions, k=None, n_queries=None):
       walk for ``k > 1`` and radius searches, for all ``k == 1`` in 6D+, and
       for ``k == 1`` in 5D with ``n_points >= 2**21`` or ``<= 16,384`` queries;
     * light trees take the warp walk for ``8 <= k <= 64`` in 3D/4D and
-      ``16 <= k <= 64`` in 1D/2D, and the stack walk otherwise.
+      ``16 <= k <= 64`` in 1D/2D, for radius count when ``expected_hits >= 40``,
+      for radius fill when ``mean_hits >= 16``, and the stack walk otherwise.
     """
     if walk not in PUBLIC_WALKS:
         raise ValueError(f"walk must be one of {PUBLIC_WALKS}, got {walk!r}")
@@ -92,6 +111,10 @@ def select_walk(walk, n_points, dimensions, k=None, n_queries=None):
     if k is not None:
         cutoff = LIGHT_WARP_K if dimensions >= 3 else 16
         return "warp" if k >= cutoff else "stack"
+    if mean_hits is not None:
+        return "warp" if mean_hits >= FILL_WARP_HITS else "stack"
+    if expected_hits is not None:
+        return "warp" if expected_hits >= COUNT_WARP_HITS else "stack"
     return "stack"
 
 
@@ -130,13 +153,20 @@ def _warp_sizes(n):
     return leaf_count(n), leaf_depth(n)
 
 
-def _warp_tree_arguments(index):
+def _warp_tree_arguments(index, *, coarse_leaf=False):
     """Return the warp kernels' arguments of a :class:`~gputree._box_tree.BoxTree`.
 
     The six arrays come as one :class:`~gputree._launch.LaunchArrays`, prepared
-    when the tree was made.
+    when the tree was made. With ``coarse_leaf=True`` (high-density low-D radius
+    walks), traversal stops one level shallower (~2x points per leaf) to trade
+    an inner tree level of stack/shuffle overhead for longer contiguous leaf
+    scans.
     """
-    return (index.arrays, *_warp_sizes(index.ids.shape[0]))
+    leaves, depth = _warp_sizes(index.ids.shape[0])
+    if coarse_leaf and depth >= 1:
+        leaves >>= 1
+        depth -= 1
+    return (index.arrays, leaves, depth)
 
 
 def _warp_blocks(n_queries):
@@ -249,7 +279,7 @@ def nearest(
     return scratch
 
 
-def count(index, queries, radii, counts, stream, walk="stack"):
+def count(index, queries, radii, counts, stream, walk="stack", *, coarse_leaf=False):
     """Count the points within ``radii`` (scalar or per-query) of every query."""
     if not len(queries):
         return
@@ -262,7 +292,7 @@ def count(index, queries, radii, counts, stream, walk="stack"):
             THREADS,
             stream,
             *as_numba(queries),
-            *_warp_tree_arguments(index),
+            *_warp_tree_arguments(index, coarse_leaf=coarse_leaf),
             radii_arg,
             *as_numba(counts),
         )
@@ -289,6 +319,8 @@ def fill(
     walk="stack",
     distances=None,
     key_order=None,
+    *,
+    coarse_leaf=False,
 ):
     """Write the matches of every query ``i`` to ``output[offsets[i]:offsets[i + 1]]``.
 
@@ -321,7 +353,7 @@ def fill(
             THREADS,
             stream,
             *as_numba(queries),
-            *_warp_tree_arguments(index),
+            *_warp_tree_arguments(index, coarse_leaf=coarse_leaf),
             radii_arg,
             *as_numba(offsets, output, distances),
         )

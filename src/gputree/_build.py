@@ -57,7 +57,14 @@ from ._box_tree import (
     node_rows,
     widest_axis,
 )
-from ._device import as_numba, close_on_stream, empty, last_item, release_after
+from ._device import (
+    as_numba,
+    close_on_stream,
+    empty,
+    last_item,
+    release_after,
+    to_host,
+)
 from ._jit import ensure_cuda_registered
 from ._launch import LaunchArrays, launch_kernel
 from ._primitives import full, inclusive_scan, zeros
@@ -500,16 +507,23 @@ def _histogram(points, state, histogram, arrivals, level, depth, n):
             _pick(state, histogram, segment + slot, kbits)
 
 
+@cuda.jit(device=True, inline=True)
+def _unpack_scan(packed):
+    """Unpack chunk-local ``uint32`` ``(less << 16) | equal`` to ``int64``."""
+    return (int64(packed >> uint32(16)) << int64(32)) | int64(packed & uint32(0xFFFF))
+
+
 @cuda.jit(cache=True, lto=True)
 def _classify(points, state, scanned, totals, level, depth, n):
-    """Flag every key as below (``1 << 32``) or equal to (``1``) its node's prefix.
+    """Flag every key as below (``1 << 16``) or equal to (``1``) its node's prefix.
 
-    Reads coordinates and writes ``scanned`` coalesced across the block via
-    shared memory, avoiding redundant global round-trips.
+    Chunk-local prefix sums fit in ``uint32`` (at most :data:`CHUNK` = 1024 per
+    16-bit lane), halving ``scanned`` VRAM and memory traffic; block totals are
+    unpacked to ``int64`` ``(less << 32) | equal`` for the global scan.
     """
     s_flags = cuda.shared.array(CHUNK, int8)
-    s_scan = cuda.shared.array(CHUNK, int64)
-    sums = cuda.shared.array(CHUNK_WARPS, int64)
+    s_scan = cuda.shared.array(CHUNK, uint32)
+    sums = cuda.shared.array(CHUNK_WARPS, uint32)
     first, segment, boundary = _chunk_segments(state, level, depth, n)
     stop = min(first + CHUNK, n)
     has1 = boundary < stop
@@ -541,39 +555,41 @@ def _classify(points, state, scanned, totals, level, depth, n):
                 flag = int8(1)
         s_flags[idx] = flag
     cuda.syncthreads()
-    local = cuda.local.array(CHUNK_ITEMS, int64)
-    running = int64(0)
+    local = cuda.local.array(CHUNK_ITEMS, uint32)
+    running = uint32(0)
     base = thread * uint32(CHUNK_ITEMS)
     for item in range(CHUNK_ITEMS):
         flag = s_flags[base + uint32(item)]
         if flag == 2:
-            running += int64(1) << 32
+            running = uint32(running + uint32(1 << 16))
         elif flag == 1:
-            running += int64(1)
+            running = uint32(running + uint32(1))
         local[uint32(item)] = running
     # Inclusive scan of the thread totals across the warp, then the warps.
     total = running
-    below = cuda.shfl_up_sync(0xFFFFFFFF, total, 1)
-    total = cuda.selp(lane >= 1, total + below, total)
-    below = cuda.shfl_up_sync(0xFFFFFFFF, total, 2)
-    total = cuda.selp(lane >= 2, total + below, total)
-    below = cuda.shfl_up_sync(0xFFFFFFFF, total, 4)
-    total = cuda.selp(lane >= 4, total + below, total)
-    below = cuda.shfl_up_sync(0xFFFFFFFF, total, 8)
-    total = cuda.selp(lane >= 8, total + below, total)
-    below = cuda.shfl_up_sync(0xFFFFFFFF, total, 16)
-    total = cuda.selp(lane >= 16, total + below, total)
+    below = uint32(cuda.shfl_up_sync(0xFFFFFFFF, total, 1))
+    total = uint32(cuda.selp(lane >= 1, uint32(total + below), total))
+    below = uint32(cuda.shfl_up_sync(0xFFFFFFFF, total, 2))
+    total = uint32(cuda.selp(lane >= 2, uint32(total + below), total))
+    below = uint32(cuda.shfl_up_sync(0xFFFFFFFF, total, 4))
+    total = uint32(cuda.selp(lane >= 4, uint32(total + below), total))
+    below = uint32(cuda.shfl_up_sync(0xFFFFFFFF, total, 8))
+    total = uint32(cuda.selp(lane >= 8, uint32(total + below), total))
+    below = uint32(cuda.shfl_up_sync(0xFFFFFFFF, total, 16))
+    total = uint32(cuda.selp(lane >= 16, uint32(total + below), total))
     if lane == 31:
         sums[warp] = total
     cuda.syncthreads()
     if thread == uint32(0):
         for other in range(1, CHUNK_WARPS):
-            sums[uint32(other)] += sums[uint32(other - 1)]
-        totals[uint32(cuda.blockIdx.x)] = sums[uint32(CHUNK_WARPS - 1)]
+            sums[uint32(other)] = uint32(sums[uint32(other)] + sums[uint32(other - 1)])
+        totals[uint32(cuda.blockIdx.x)] = _unpack_scan(sums[uint32(CHUNK_WARPS - 1)])
     cuda.syncthreads()
-    before = total - running + (sums[warp - uint32(1)] if warp else int64(0))
+    before = uint32(
+        uint32(total - running) + (sums[warp - uint32(1)] if warp else uint32(0))
+    )
     for item in range(CHUNK_ITEMS):
-        s_scan[base + uint32(item)] = local[uint32(item)] + before
+        s_scan[base + uint32(item)] = uint32(local[uint32(item)] + before)
     cuda.syncthreads()
     for item in range(CHUNK_ITEMS):
         idx = uint32(item * CHUNK_THREADS) + thread
@@ -592,7 +608,7 @@ def _global_scan(scanned, totals, position):
     if position >= 0:
         pos = uint32(position)
         chunk = pos >> uint32(CHUNK_SHIFT)
-        out = scanned[pos]
+        out = _unpack_scan(scanned[pos])
         if chunk:
             out += totals[chunk - uint32(1)]
     return out
@@ -678,8 +694,12 @@ def _scatter_kernel(dtype):
                 left = cuda.selp(in0, left0, left1)
                 split_axis = cuda.selp(in0, axis0, axis1)
                 base_before = cuda.selp(in0, before_start0, before_start1)
-                local_inc = scanned[pos]
-                prev_local = scanned[pos - uint32(1)] if position > first else int64(0)
+                local_inc = _unpack_scan(scanned[pos])
+                prev_local = (
+                    _unpack_scan(scanned[pos - uint32(1)])
+                    if position > first
+                    else int64(0)
+                )
                 own = local_inc - prev_local
                 before = local_inc + chunk_base - own - base_before
                 less_before = before >> 32
@@ -1739,7 +1759,7 @@ def _bounding_box_kernel(dtype):
     return kernel
 
 
-def bounding_box(points, stream):
+def bounding_box(points, stream, *, return_host_bounds=False):
     """Return the device bounding box of device points and whether all are finite.
 
     Returns
@@ -1747,9 +1767,14 @@ def bounding_box(points, stream):
     lower, upper : numba device array or None, shape (m,)
         Per-axis bounds on the device, or ``(None, None)`` for empty input.
     finite : bool
+    host_bounds : tuple of (ndarray, ndarray) or None
+        Only returned when ``return_host_bounds=True``; fetched in the same
+        single stream synchronization as ``nonfinite``.
     """
     n, dimensions = points.shape
     if not n:
+        if return_host_bounds:
+            return None, None, True, None
         return None, None, True
     lower = full(dimensions, np.inf, points.dtype, stream=stream)
     upper = full(dimensions, -np.inf, points.dtype, stream=stream)
@@ -1765,8 +1790,17 @@ def bounding_box(points, stream):
         int(dimensions),
         *as_numba(lower, upper, nonfinite),
     )
+    host_bounds = None
+    if return_host_bounds:
+        host_lo = np.empty(dimensions, dtype=points.dtype)
+        host_hi = np.empty(dimensions, dtype=points.dtype)
+        to_host(lower, stream, out=host_lo, sync=False)
+        to_host(upper, stream, out=host_hi, sync=False)
+        host_bounds = (host_lo, host_hi)
     finite = not int(last_item(nonfinite, stream))
     close_on_stream(stream, nonfinite)
+    if return_host_bounds:
+        return lower, upper, finite, host_bounds
     return lower, upper, finite
 
 
@@ -1783,11 +1817,13 @@ def _top_levels(n, depth):
     return top
 
 
-def _split_levels(source, top, depth, arrays, stream):
+def _split_levels(source, top, depth, arrays, stream, *, consume_source=False):
     """Split the levels above ``top`` with the level kernels.
 
     Returns the points and ids of the last level, ordered by node, and the
-    free buffers for the block builds.
+    free id buffer for the block builds. When ``consume_source`` is True,
+    ``source`` is closed asynchronously right after level 0 before allocating
+    the second ping-pong buffer, cutting peak build VRAM by one full dataset.
     """
     n = source.shape[0]
     lower, upper, split_axes, split_values = arrays
@@ -1799,19 +1835,20 @@ def _split_levels(source, top, depth, arrays, stream):
     state = empty((widest, STATE_COLUMNS), np.int64, stream=stream)
     histogram = zeros((widest, BINS), np.int32, stream=stream)
     arrivals = zeros(widest, np.int32, stream=stream)
-    scanned = empty(n, np.int64, stream=stream)
+    scanned = empty(n, np.uint32, stream=stream)
     totals = empty(chunks, np.int64, stream=stream)
     partials = empty((chunks, 4, source.shape[1], 2), key_dtype, stream=stream)
-    buffers = [
-        empty(source.shape, source.dtype, "F", stream=stream)
-        for _ in range(2 if top >= 2 else 1)
-    ]
-    id_buffers = [empty(n, np.int32, stream=stream) for _ in range(2)]
-    points, ids = source, id_buffers[1]
+    buffers = [empty(source.shape, source.dtype, "F", stream=stream)]
+    id_buffers = [empty(n, np.int32, stream=stream)]
+    dummy_ids = empty(1, np.int32, stream=stream)
+    points, ids = source, dummy_ids
     launch_kernel(
         _setup_root, 1, 32, stream, *as_numba(lower, upper, split_axes, state), depth, n
     )
     for level in range(top):
+        if level == 1:
+            buffers.append(empty(source.shape, source.dtype, "F", stream=stream))
+            id_buffers.append(empty(n, np.int32, stream=stream))
         out_points, out_ids = buffers[level % 2], id_buffers[level % 2]
         for _ in range(rounds):
             launch_kernel(
@@ -1866,15 +1903,24 @@ def _split_levels(source, top, depth, arrays, stream):
             n,
             int(level + 1 < top),
         )
+        if level == 0:
+            close_on_stream(stream, dummy_ids)
+            if consume_source:
+                close_on_stream(stream, source)
         points, ids = out_points, out_ids
     dead_points = buffers[top % 2] if top >= 2 else None
     close_on_stream(
         stream, state, histogram, arrivals, scanned, totals, partials, dead_points
     )
-    return points, ids, id_buffers[top % 2]
+    free_ids = (
+        id_buffers[top % 2]
+        if len(id_buffers) >= 2
+        else empty(n, np.int32, stream=stream)
+    )
+    return points, ids, free_ids
 
 
-def build_tree(source, root_lower, root_upper, stream):
+def build_tree(source, root_lower, root_upper, stream, *, consume_source=False):
     """Build the box tree of device points.
 
     Parameters
@@ -1885,6 +1931,9 @@ def build_tree(source, root_lower, root_upper, stream):
         Device bounding box of ``source`` (None when ``n == 0``).
     stream : cuda.core.Stream
         Stream for all work.
+    consume_source : bool, default=False
+        If True, ``source`` is an internal upload owned by the builder and may
+        be asynchronously freed on ``stream`` as soon as level 0 finishes.
 
     Returns
     -------
@@ -1911,7 +1960,9 @@ def build_tree(source, root_lower, root_upper, stream):
     arrays = (lower, upper, split_axes, split_values)
     top = _top_levels(n, depth)
     if top:
-        points, ids, out_ids = _split_levels(source, top, depth, arrays, stream)
+        points, ids, out_ids = _split_levels(
+            source, top, depth, arrays, stream, consume_source=consume_source
+        )
         out_points = empty(source.shape, dtype, POINT_ORDER, stream=stream)
         launch_kernel(
             _build_subtrees,
@@ -1934,6 +1985,8 @@ def build_tree(source, root_lower, root_upper, stream):
                 stream,
                 *as_numba(source, out_points, out_ids, *arrays),
             )
+        if consume_source:
+            close_on_stream(stream, source)
     if n and buckets > leaves:
         launch_kernel(
             _finish_buckets,
