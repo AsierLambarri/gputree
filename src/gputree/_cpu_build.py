@@ -49,7 +49,6 @@ _STACK_CAP = 64
 _SAMPLE_SIZE = 512
 _SAMPLE_RADIUS = 32
 _RADIX_BINS = 256
-_DIRECT_REFINE_CAP = 8192
 
 
 # Bitcast intrinsics & ordered float32 keys -----------------------------------------
@@ -440,48 +439,6 @@ def _select_f32_kth(arr, length, k):
     return arr[k]
 
 
-@njit(inline="always")
-def _select_u32_kth(arr, length, k):
-    """Return the ``k``-th smallest ``uint32`` in ``arr[0:length]`` (in place)."""
-    lo = 0
-    hi = length - 1
-    for _ in range(2 * length + 4):
-        if lo >= hi:
-            break
-        mid = lo + ((hi - lo) >> 1)
-        a = arr[lo]
-        b = arr[mid]
-        c = arr[hi]
-        if a > b:
-            a, b = b, a
-        if b > c:
-            b, c = c, b
-            if a > b:
-                a, b = b, a
-        pivot = b
-        lt = lo
-        i = lo
-        gt = hi
-        while i <= gt:
-            v = arr[i]
-            if v < pivot:
-                arr[lt], arr[i] = arr[i], arr[lt]
-                lt += 1
-                i += 1
-            elif v > pivot:
-                arr[i], arr[gt] = arr[gt], arr[i]
-                gt -= 1
-            else:
-                i += 1
-        if k < lt:
-            hi = lt - 1
-        elif k > gt:
-            lo = gt + 1
-        else:
-            return pivot
-    return arr[k]
-
-
 # In-place branchless BlockQuickSelect subtree builder (zero allocations) -----------
 
 
@@ -827,91 +784,51 @@ def _root_bbox_and_init_serial(source, pts_out, ids_out, n, m):
     return root_lo, root_hi, finite
 
 
-@njit(parallel=True)
-def _radix_hist_pass(
-    pts,
-    starts,
-    stops,
-    axes,
-    prefix_vals,
-    prefix_mask,
-    shift,
-    n_nodes,
-    n_threads,
-):
-    """Parallel 8-bit radix histogram fallback for heavily duplicated nodes."""
-    n = pts.shape[0]
-    hist = np.zeros((n_threads, n_nodes, _RADIX_BINS), dtype=np.int32)
-    chunk = (n + n_threads - 1) // n_threads
-    for t in prange(n_threads):
-        s = t * chunk
-        e = min(s + chunk, n)
-        if s >= e:
-            continue
-        lo_n = 0
-        hi_n = n_nodes - 1
-        while lo_n < hi_n:
-            mid_n = (lo_n + hi_n) >> 1
-            if stops[mid_n] <= s:
-                lo_n = mid_n + 1
-            else:
-                hi_n = mid_n
-        ni = lo_n
-        while ni < n_nodes and starts[ni] < e:
-            ss = max(s, starts[ni])
-            se = min(e, stops[ni])
-            ax = axes[ni]
-            pval = prefix_vals[ni]
-            if prefix_mask == np.uint32(0):
-                for i in range(ss, se):
-                    b = (_ordered_key_f32(pts[i, ax]) >> shift) & np.uint32(255)
-                    hist[t, ni, b] += np.int32(1)
-            else:
-                for i in range(ss, se):
-                    k = _ordered_key_f32(pts[i, ax])
-                    if (k & prefix_mask) == pval:
-                        b = (k >> shift) & np.uint32(255)
-                        hist[t, ni, b] += np.int32(1)
-            ni += 1
-    totals = np.zeros((n_nodes, _RADIX_BINS), dtype=np.int32)
-    for ni in prange(n_nodes):
-        for t in range(n_threads):
-            for b in range(_RADIX_BINS):
-                totals[ni, b] += hist[t, ni, b]
-    return totals
-
-
-@njit(parallel=True)
-def _select_radix_pivots_f32(pts, starts, stops, middles, axes, n_nodes, n_threads):
+@njit
+def _select_radix_pivots_f32(pts, starts, stops, middles, axes, resolved, n_nodes):
     """Exact 32-bit radix median fallback for any unresolved top-level nodes."""
-    prefix_vals = np.zeros(n_nodes, dtype=np.uint32)
-    remaining = middles.copy()
-    pmask = np.uint32(0)
-    for p in range(4):
-        shift = np.uint32(24 - 8 * p)
-        totals = _radix_hist_pass(
-            pts, starts, stops, axes, prefix_vals, pmask, shift, n_nodes, n_threads
-        )
-        for ni in range(n_nodes):
-            rem = remaining[ni]
+    pivots = np.empty(n_nodes, dtype=np.float32)
+    hist = np.empty(_RADIX_BINS, dtype=np.int64)
+    for ni in range(n_nodes):
+        if resolved[ni] != np.uint8(0):
+            pivots[ni] = np.float32(0.0)
+            continue
+        s0 = starts[ni]
+        s1 = stops[ni]
+        ax = axes[ni]
+        rem = middles[ni]
+        pval = np.uint32(0)
+        pmask = np.uint32(0)
+        for p in range(4):
+            shift = np.uint32(24 - 8 * p)
+            for b in range(_RADIX_BINS):
+                hist[b] = np.int64(0)
+            if pmask == np.uint32(0):
+                for i in range(s0, s1):
+                    b = (_ordered_key_f32(pts[i, ax]) >> shift) & np.uint32(255)
+                    hist[b] += np.int64(1)
+            else:
+                for i in range(s0, s1):
+                    k = _ordered_key_f32(pts[i, ax])
+                    if (k & pmask) == pval:
+                        b = (k >> shift) & np.uint32(255)
+                        hist[b] += np.int64(1)
             acc = np.int64(0)
             chosen = np.int64(_RADIX_BINS - 1)
             for b in range(_RADIX_BINS):
-                cnt = np.int64(totals[ni, b])
+                cnt = hist[b]
                 if acc + cnt > rem:
                     chosen = np.int64(b)
                     break
                 acc += cnt
-            remaining[ni] = rem - acc
-            prefix_vals[ni] = prefix_vals[ni] | (np.uint32(chosen) << shift)
-        pmask = pmask | (np.uint32(255) << shift)
-    pivots = np.empty(n_nodes, dtype=np.float32)
-    for ni in range(n_nodes):
-        pivots[ni] = _key_to_f32(prefix_vals[ni])
+            rem -= acc
+            pval = pval | (np.uint32(chosen) << shift)
+            pmask = pmask | (np.uint32(255) << shift)
+        pivots[ni] = _key_to_f32(pval)
     return pivots
 
 
-@njit(parallel=True)
+@njit(parallel=True, cache=True)
 def _select_top_pivots(pts, starts, stops, middles, axes, n_nodes, n_threads):
     """Return exact float32 medians for every node at a top level.
 
@@ -1076,7 +993,7 @@ def _select_top_pivots(pts, starts, stops, middles, axes, n_nodes, n_threads):
 
     if any_unresolved:
         fallback = _select_radix_pivots_f32(
-            pts, starts, stops, middles, axes, n_nodes, n_threads
+            pts, starts, stops, middles, axes, resolved, n_nodes
         )
         for ni in range(n_nodes):
             if resolved[ni] == np.uint8(0):
@@ -1084,7 +1001,7 @@ def _select_top_pivots(pts, starts, stops, middles, axes, n_nodes, n_threads):
     return pivots
 
 
-@njit(parallel=True)
+@njit(parallel=True, cache=True)
 def _level0_scatter_direct(source, packed, ids, middle, axis, pivot, n, m, n_threads):
     """Scatter read-only ``source`` directly into ``(packed, ids)`` at level 0."""
     chunk = (n + n_threads - 1) // n_threads
@@ -1256,7 +1173,7 @@ def _level0_scatter_direct(source, packed, ids, middle, axis, pivot, n, m, n_thr
     return out_lo, out_hi
 
 
-@njit(parallel=True)
+@njit(parallel=True, cache=True)
 def _parallel_partition_inplace(
     pts, ids, starts, stops, middles, axes, pivots, n_nodes, m, n_threads
 ):
@@ -1523,7 +1440,7 @@ def _parallel_partition_inplace(
     return out_lo, out_hi
 
 
-@njit(cache=True)
+@njit
 def _build_top_levels_inplace(
     source,
     packed,
@@ -1552,7 +1469,9 @@ def _build_top_levels_inplace(
     stops0[0] = np.int64(n)
     mids0[0] = mid0
     axes0[0] = ax0
-    pivots0 = _select_top_pivots(source, starts0, stops0, mids0, axes0, 1, n_threads)
+    pivots0 = _select_top_pivots(
+        source, starts0, stops0, mids0, axes0, np.int64(1), n_threads
+    )
     pv0 = pivots0[0]
     split_values[1] = pv0
     c_lo0, c_hi0 = _level0_scatter_direct(
@@ -1567,12 +1486,12 @@ def _build_top_levels_inplace(
     # Levels 1 .. top_depth - 1: parallel in-place block-swap directly on (packed, ids).
     for level in range(1, top_depth):
         first = np.int64(1) << level
-        n_nodes = int(first)
-        starts = np.empty(n_nodes, dtype=np.int64)
-        stops = np.empty(n_nodes, dtype=np.int64)
-        middles = np.empty(n_nodes, dtype=np.int64)
-        axes = np.empty(n_nodes, dtype=np.int32)
-        for idx in range(n_nodes):
+        n_nodes = np.int64(first)
+        starts = np.empty(int(n_nodes), dtype=np.int64)
+        stops = np.empty(int(n_nodes), dtype=np.int64)
+        middles = np.empty(int(n_nodes), dtype=np.int64)
+        axes = np.empty(int(n_nodes), dtype=np.int32)
+        for idx in range(int(n_nodes)):
             node = first + idx
             s, e = node_rows(node, level, bdepth, n)
             starts[idx] = s
@@ -1584,18 +1503,98 @@ def _build_top_levels_inplace(
         pivots = _select_top_pivots(
             packed, starts, stops, middles, axes, n_nodes, n_threads
         )
-        for idx in range(n_nodes):
+        for idx in range(int(n_nodes)):
             split_values[first + idx] = pivots[idx]
         c_lo, c_hi = _parallel_partition_inplace(
             packed, ids, starts, stops, middles, axes, pivots, n_nodes, m, n_threads
         )
         child_first = first << 1
         if child_first < boxed:
-            for c in range(2 * n_nodes):
+            for c in range(2 * int(n_nodes)):
                 node_c = child_first + c
                 for d in range(m):
                     boxes[node_c, 0, d] = c_lo[c, d]
                     boxes[node_c, 1, d] = c_hi[c, d]
+
+
+def _build_top_levels_py(
+    source,
+    packed,
+    ids,
+    boxes,
+    split_axes,
+    split_values,
+    top_depth,
+    bdepth,
+    ldepth,
+    n,
+    m,
+    n_threads,
+):
+    """Python orchestrator for top levels calling independently cached kernels."""
+    boxed = 2 << ldepth
+    ext0 = boxes[1, 1].astype(np.float64) - boxes[1, 0].astype(np.float64)
+    ax0 = np.int32(int(np.argmax(ext0)))
+    split_axes[1] = ax0
+    mid0 = np.int64(node_rows(2, 1, bdepth, n)[1])
+    starts0 = np.array([0], dtype=np.int64)
+    stops0 = np.array([n], dtype=np.int64)
+    mids0 = np.array([mid0], dtype=np.int64)
+    axes0 = np.array([ax0], dtype=np.int32)
+    pv0 = _select_top_pivots(
+        source, starts0, stops0, mids0, axes0, np.int64(1), np.int64(n_threads)
+    )[0]
+    split_values[1] = pv0
+    c_lo0, c_hi0 = _level0_scatter_direct(
+        source,
+        packed,
+        ids,
+        mid0,
+        ax0,
+        pv0,
+        np.int64(n),
+        np.int64(m),
+        np.int64(n_threads),
+    )
+    if boxed > 2:
+        boxes[2:4, 0, :] = c_lo0
+        boxes[2:4, 1, :] = c_hi0
+
+    for level in range(1, top_depth):
+        first = 1 << level
+        n_nodes = first
+        nodes = np.arange(first, first + n_nodes, dtype=np.int64)
+        shift = bdepth - level
+        left_shift = bdepth - (level + 1)
+        starts = ((nodes - first) << shift) * n >> bdepth
+        stops = ((nodes - first + 1) << shift) * n >> bdepth
+        left_stops = (((nodes << 1) - (first << 1) + 1) << left_shift) * n >> bdepth
+        middles = left_stops - starts
+        ext = boxes[first : first + n_nodes, 1].astype(np.float64) - boxes[
+            first : first + n_nodes, 0
+        ].astype(np.float64)
+        axes = np.argmax(ext, axis=1).astype(np.int32)
+        split_axes[first : first + n_nodes] = axes
+        pivots = _select_top_pivots(
+            packed, starts, stops, middles, axes, np.int64(n_nodes), np.int64(n_threads)
+        )
+        split_values[first : first + n_nodes] = pivots
+        c_lo, c_hi = _parallel_partition_inplace(
+            packed,
+            ids,
+            starts,
+            stops,
+            middles,
+            axes,
+            pivots,
+            np.int64(n_nodes),
+            np.int64(m),
+            np.int64(n_threads),
+        )
+        child_first = first << 1
+        if child_first < boxed:
+            boxes[child_first : child_first + 2 * n_nodes, 0, :] = c_lo
+            boxes[child_first : child_first + 2 * n_nodes, 1, :] = c_hi
 
 
 # Scalar-only @functools.cache factories for dimension-specialized subtrees ---------
@@ -1627,75 +1626,39 @@ def _make_subtree_runner(dim_tag: int, parallel: bool):
             t_off_l = np.empty((n_threads, _BLOCK_STRIDE), dtype=np.int32)
             t_off_r = np.empty((n_threads, _BLOCK_STRIDE), dtype=np.int32)
 
-            # Split level 4 (16->32) and level 5 (32->64) in parallel via fast
-            # in-place BlockQuickSelect so every subtree fits in private L2 cache
-            # and load-balances cleanly across heterogeneous P/E cores.
-            cur_depth = top_depth
-            if cur_depth == 4 and ldepth >= 5 and n >= 65_536:
-                first4 = np.int64(16)
-                for idx in prange(16):
-                    tid = get_thread_id()
-                    _split_one_node_inplace(
-                        pts,
-                        ids,
-                        boxes,
-                        split_axes,
-                        split_values,
-                        first4 + idx,
-                        np.int64(4),
-                        bdepth,
-                        boxed,
-                        n,
-                        m,
-                        t_off_l[tid],
-                        t_off_r[tid],
-                        dim_tag,
-                    )
-                cur_depth = 5
-            if cur_depth == 5 and ldepth >= 6 and n >= 262_144:
-                first5 = np.int64(32)
-                for idx in prange(32):
-                    tid = get_thread_id()
-                    _split_one_node_inplace(
-                        pts,
-                        ids,
-                        boxes,
-                        split_axes,
-                        split_values,
-                        first5 + idx,
-                        np.int64(5),
-                        bdepth,
-                        boxed,
-                        n,
-                        m,
-                        t_off_l[tid],
-                        t_off_r[tid],
-                        dim_tag,
-                    )
-                cur_depth = 6
-            if cur_depth == 6 and ldepth >= 7 and n >= 1_048_576:
-                first6 = np.int64(64)
-                for idx in prange(64):
-                    tid = get_thread_id()
-                    _split_one_node_inplace(
-                        pts,
-                        ids,
-                        boxes,
-                        split_axes,
-                        split_values,
-                        first6 + idx,
-                        np.int64(6),
-                        bdepth,
-                        boxed,
-                        n,
-                        m,
-                        t_off_l[tid],
-                        t_off_r[tid],
-                        dim_tag,
-                    )
-                cur_depth = 7
+            # Split levels 4..6 in parallel via fast in-place BlockQuickSelect so
+            # every subtree fits in private L2 cache and load-balances cleanly.
+            target_depth = top_depth
+            if target_depth == 4 and ldepth >= 5 and n >= 65_536:
+                target_depth = 5
+            if target_depth == 5 and ldepth >= 6 and n >= 262_144:
+                target_depth = 6
+            if target_depth == 6 and ldepth >= 7 and n >= 1_048_576:
+                target_depth = 7
 
-            first_node = np.int64(1) << cur_depth
+            for lvl in range(top_depth, target_depth):
+                first_lvl = np.int64(1) << lvl
+                n_lvl = int(first_lvl)
+                for idx in prange(n_lvl):
+                    tid = get_thread_id()
+                    _split_one_node_inplace(
+                        pts,
+                        ids,
+                        boxes,
+                        split_axes,
+                        split_values,
+                        first_lvl + idx,
+                        np.int64(lvl),
+                        bdepth,
+                        boxed,
+                        n,
+                        m,
+                        t_off_l[tid],
+                        t_off_r[tid],
+                        dim_tag,
+                    )
+
+            first_node = np.int64(1) << target_depth
             n_subtrees = int(first_node)
             for sub in prange(n_subtrees):
                 tid = get_thread_id()
@@ -1706,7 +1669,7 @@ def _make_subtree_runner(dim_tag: int, parallel: bool):
                     split_axes,
                     split_values,
                     first_node + sub,
-                    np.int64(cur_depth),
+                    np.int64(target_depth),
                     bdepth,
                     ldepth,
                     n,
@@ -1857,7 +1820,7 @@ def build_tree_cpu(points):
         packed = np.empty((n, m), dtype=np.float32)
         ids = np.empty(n, dtype=np.int32)
         top_depth = 4
-        _build_top_levels_inplace(
+        _build_top_levels_py(
             points,
             packed,
             ids,

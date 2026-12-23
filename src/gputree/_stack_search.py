@@ -227,7 +227,7 @@ def _make_stack_traversal(dimensions, element, process):
         gaps = cuda.local.array(STACK_DEPTH, float32)
         top = int32(0)
         node = int32(1)
-        while True:
+        while node != int32(0):
             while node < buckets:
                 coordinate = get_coord(point, split_axes[node])
                 split = split_values[node]
@@ -248,9 +248,8 @@ def _make_stack_traversal(dimensions, element, process):
             for row in range(start, stop):
                 squared = coordinate_squared_distance(points, row, point, dimensions)
                 cull = process(values, rows, keys, output, ids, row, float32(squared))
-            while True:
-                if top == 0:
-                    return
+            node = int32(0)
+            while top > int32(0):
                 top -= int32(1)
                 if gaps[top] < cull:
                     node = nodes[top]
@@ -418,51 +417,42 @@ def _make_cct_traversal(dimensions, element, process):
             return
         top = int32(0)
         node = int32(1)
-        while True:
-            if node >= buckets:
-                bucket = int64(node - buckets)
-                start = int32((bucket * n) >> depth)
-                stop = int32(((bucket + int64(1)) * n) >> depth)
-                for row in range(start, stop):
-                    squared = coordinate_squared_distance(
-                        points, row, point, dimensions
-                    )
-                    cull = process(
-                        values, rows, keys, output, ids, row, float32(squared)
-                    )
-                node = int32(0)
-            if node == 0:
-                while True:
-                    if top == 0:
-                        return
-                    top -= int32(1)
-                    for axis in range(dimensions):
-                        corner[axis] = corners[top, axis]
-                    if _corner_distance(corner, point, dimensions) >= cull:
-                        continue
+        while node != int32(0):
+            while node < buckets:
+                axis = split_axes[node]
+                coordinate = get_coord(point, axis)
+                split = split_values[node]
+                close = int32(2 * node)
+                if not coordinate < split:
+                    close += int32(1)
+                far = close ^ int32(1)
+                # The far child's region is the current one cut at the split
+                # plane, so its closest point differs only in the split coordinate.
+                for other in range(dimensions):
+                    far_corner[other] = corner[other]
+                set_coord(far_corner, axis, split)
+                if _corner_distance(
+                    far_corner, point, dimensions
+                ) < cull and top < int32(STACK_DEPTH):
+                    for other in range(dimensions):
+                        corners[top, other] = far_corner[other]
+                    nodes[top] = far
+                    top += int32(1)
+                node = close
+            bucket = int64(node - buckets)
+            start = int32((bucket * n) >> depth)
+            stop = int32(((bucket + int64(1)) * n) >> depth)
+            for row in range(start, stop):
+                squared = coordinate_squared_distance(points, row, point, dimensions)
+                cull = process(values, rows, keys, output, ids, row, float32(squared))
+            node = int32(0)
+            while top > int32(0):
+                top -= int32(1)
+                for axis in range(dimensions):
+                    corner[axis] = corners[top, axis]
+                if _corner_distance(corner, point, dimensions) < cull:
                     node = nodes[top]
                     break
-                continue
-            axis = split_axes[node]
-            coordinate = get_coord(point, axis)
-            split = split_values[node]
-            close = int32(2 * node)
-            if not coordinate < split:
-                close += int32(1)
-            far = close ^ int32(1)
-            # The far child's region is the current one cut at the split
-            # plane, so its closest point differs only in the split coordinate.
-            for other in range(dimensions):
-                far_corner[other] = corner[other]
-            set_coord(far_corner, axis, split)
-            if _corner_distance(far_corner, point, dimensions) < cull and top < int32(
-                STACK_DEPTH
-            ):
-                for other in range(dimensions):
-                    corners[top, other] = far_corner[other]
-                nodes[top] = far
-                top += int32(1)
-            node = close
 
     return traverse
 
@@ -548,10 +538,8 @@ def _make_sift_down(load, store):
     def sift_down(keys, size, key):
         """Put ``key`` at the root of a max-heap of ``size`` keys and sift it down."""
         slot = 0
-        while True:
-            child = 2 * slot + 1
-            if child >= size:
-                break
+        child = 1
+        while child < size:
             child_key = load(keys, child)
             if child + 1 < size:
                 right_key = load(keys, child + 1)
@@ -562,6 +550,7 @@ def _make_sift_down(load, store):
                 break
             store(keys, slot, child_key)
             slot = child
+            child = 2 * slot + 1
         store(keys, slot, key)
 
     return sift_down
@@ -604,24 +593,22 @@ def _make_heap_process(load, store):
         if key < load(keys, 0):
             k64 = int64(k)
             slot = int64(0)
-            while True:
-                largest_key = int64(LARGEST_KEY)
-                first = 2 * slot + 1
-                largest = k64
-                if first < k64:
-                    largest = first
-                    largest_key = load(keys, first)
+            first = int64(1)
+            while first < k64:
+                largest = first
+                largest_key = load(keys, first)
                 second = first + 1
                 if second < k64:
                     second_key = load(keys, second)
                     if second_key > largest_key:
                         largest = second
                         largest_key = second_key
-                if largest == k64 or largest_key < key:
-                    store(keys, slot, key)
+                if largest_key < key:
                     break
                 store(keys, slot, largest_key)
                 slot = largest
+                first = 2 * slot + 1
+            store(keys, slot, key)
             cull = _decode_squared(load(keys, 0))
             values[0] = cull
         return cull

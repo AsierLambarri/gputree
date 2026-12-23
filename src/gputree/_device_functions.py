@@ -549,7 +549,9 @@ def _radius_next(view, point, r, node=0, previous=-1, row=0):
             came_from = int32(0)
         elif current > 0:
             stop = int32(leaf_start(came_from - buckets + 1, n, depth))
-        while True:
+        remaining = int64(buckets) * 6 + 2
+        while remaining > 0:
+            remaining -= 1
             while current < stop:
                 candidate = current
                 current += int32(1)
@@ -581,6 +583,7 @@ def _radius_next(view, point, r, node=0, previous=-1, row=0):
                 )
                 came_from = at
                 at = following
+        return int32(-1), int32(-1), int32(-1), int32(0)
 
     return implementation
 
