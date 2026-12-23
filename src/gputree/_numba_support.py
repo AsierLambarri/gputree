@@ -13,7 +13,7 @@ import math
 from functools import cache
 
 import numpy as np
-from numba import from_dtype, njit, objmode, types
+from numba import from_dtype, objmode, types
 from numba.core import cgutils
 from numba.core.errors import TypingError
 from numba.extending import (
@@ -35,11 +35,9 @@ from ._cpu_search import (
     ORDER_DISTANCE,
     ORDER_INDEX,
     ORDER_NONE,
-    query_cpu_njit,
-    radius_counts_array_njit,
-    radius_counts_scalar_njit,
-    radius_rows_array_njit,
-    radius_rows_scalar_njit,
+    njit_knn_kernel,
+    njit_radius_counts_kernel,
+    njit_radius_fill_kernel,
 )
 from ._rows import _make_rows, rows_type
 from .kd_tree import cpuKDTree, gpuKDTree
@@ -447,7 +445,7 @@ def _as_points_f32_njit(data):
     raise NotImplementedError
 
 
-@overload(_as_points_f32_njit)
+@overload(_as_points_f32_njit, inline="always")
 def _ol_as_points_f32_njit(data):
     if data.ndim != 2:
         raise TypingError(f"data must be 2-D, got {data.ndim}-D array")
@@ -483,7 +481,7 @@ def _as_queries_f32_njit(X, m):
     raise NotImplementedError
 
 
-@overload(_as_queries_f32_njit)
+@overload(_as_queries_f32_njit, inline="always")
 def _ol_as_queries_f32_njit(X, m):
     _require_coordinates(X, "queries")
     if X.ndim == 2 and X.dtype == types.float32 and X.layout == "C":
@@ -574,18 +572,121 @@ def _ol_as_queries_f32_njit(X, m):
     return impl_nd
 
 
-@njit(inline="always")
+def _literal_str(value):
+    """Return a compile-time string value when ``value`` is omitted or literal."""
+    if isinstance(value, types.Omitted) and isinstance(value.value, str):
+        return value.value
+    if isinstance(value, types.StringLiteral):
+        return value.literal_value
+    return None
+
+
+def _literal_float(value):
+    """Return a compile-time float value when ``value`` is omitted or literal."""
+    if isinstance(value, types.Omitted) and isinstance(value.value, int | float):
+        return float(value.value)
+    if isinstance(value, types.IntegerLiteral):
+        return float(value.literal_value)
+    return None
+
+
+def _literal_int(value):
+    """Return a compile-time int value when ``value`` is omitted or literal."""
+    if isinstance(value, types.Omitted) and isinstance(value.value, int):
+        return int(value.value)
+    if isinstance(value, types.IntegerLiteral):
+        return int(value.literal_value)
+    return None
+
+
+def _literal_order_code(value):
+    """Resolve compile-time ``return_sorted`` to ``ORDER_*`` or ``-1`` if dynamic."""
+    if isinstance(value, types.Omitted):
+        raw = value.value
+    elif isinstance(value, types.BooleanLiteral | types.StringLiteral):
+        raw = value.literal_value
+    else:
+        return -1
+    if isinstance(raw, bool):
+        return ORDER_INDEX if raw else ORDER_NONE
+    if raw == "index":
+        return ORDER_INDEX
+    if raw == "distance":
+        return ORDER_DISTANCE
+    return -1
+
+
 def _check_search_params_njit(p, eps, walk):
     """Validate common search parameters in nopython mode."""
-    pf = float(p)
-    if not (pf >= 1.0):
-        raise ValueError("p must be in [1, inf]")
-    if pf != 2.0:
-        raise ValueError("only the Euclidean norm (p = 2) is supported for now")
-    if not (float(eps) >= 0.0):
-        raise ValueError("eps must be nonnegative")
-    if walk != "auto" and walk != "stack" and walk != "warp":
-        raise ValueError("walk must be one of ('auto', 'stack', 'warp')")
+    raise NotImplementedError
+
+
+@overload(_check_search_params_njit, prefer_literal=True, inline="always")
+def _ol_check_search_params_njit(p, eps, walk):
+    p_lit = _literal_float(p)
+    eps_lit = _literal_float(eps)
+    walk_lit = _literal_str(walk)
+
+    if walk_lit is not None and walk_lit not in ("auto", "stack", "warp"):
+
+        def impl_bad_walk(p, eps, walk):
+            raise ValueError("walk must be one of ('auto', 'stack', 'warp')")
+
+        return impl_bad_walk
+
+    if p_lit is not None:
+        if not (p_lit >= 1.0):
+
+            def impl_bad_p_range(p, eps, walk):
+                raise ValueError("p must be in [1, inf]")
+
+            return impl_bad_p_range
+        if p_lit != 2.0:
+
+            def impl_bad_p_val(p, eps, walk):
+                raise ValueError("only the Euclidean norm (p = 2) is supported for now")
+
+            return impl_bad_p_val
+
+    if eps_lit is not None and not (eps_lit >= 0.0):
+
+        def impl_bad_eps(p, eps, walk):
+            raise ValueError("eps must be nonnegative")
+
+        return impl_bad_eps
+
+    if p_lit is not None and eps_lit is not None and walk_lit is not None:
+
+        def impl_noop(p, eps, walk):
+            return None
+
+        return impl_noop
+
+    if walk_lit is not None:
+
+        def impl_numeric_only(p, eps, walk):
+            pf = float(p)
+            if not (pf >= 1.0):
+                raise ValueError("p must be in [1, inf]")
+            if pf != 2.0:
+                raise ValueError("only the Euclidean norm (p = 2) is supported for now")
+            if not (float(eps) >= 0.0):
+                raise ValueError("eps must be nonnegative")
+
+        return impl_numeric_only
+
+    def impl_full(p, eps, walk):
+        pf = float(p)
+        if not (pf >= 1.0):
+            raise ValueError("p must be in [1, inf]")
+        if pf != 2.0:
+            raise ValueError("only the Euclidean norm (p = 2) is supported for now")
+        if not (float(eps) >= 0.0):
+            raise ValueError("eps must be nonnegative")
+        if walk != "auto" and walk != "stack" and walk != "warp":
+            raise ValueError("walk must be one of ('auto', 'stack', 'warp')")
+
+    return impl_full
 
 
 def _radius_order_njit(return_sorted):
@@ -593,8 +694,15 @@ def _radius_order_njit(return_sorted):
     raise NotImplementedError
 
 
-@overload(_radius_order_njit)
+@overload(_radius_order_njit, prefer_literal=True, inline="always")
 def _ol_radius_order_njit(return_sorted):
+    lit = _literal_order_code(return_sorted)
+    if lit >= 0:
+
+        def impl_const(return_sorted):
+            return lit
+
+        return impl_const
     if isinstance(return_sorted, types.Boolean | types.BooleanLiteral):
 
         def impl_bool(return_sorted):
@@ -619,7 +727,7 @@ def _norm_radii_array_njit(r, n_q):
     raise NotImplementedError
 
 
-@overload(_norm_radii_array_njit)
+@overload(_norm_radii_array_njit, inline="always")
 def _ol_norm_radii_array_njit(r, n_q):
     if r.ndim == 0:
 
@@ -664,7 +772,7 @@ def _ol_norm_radii_array_njit(r, n_q):
     return impl_nd
 
 
-@overload(cpuKDTree)
+@overload(cpuKDTree, inline="always")
 def _construct_cpu(data):
     """Compile ``cpuKDTree(data)`` 100% natively in nopython mode."""
     _require_coordinates(data, "data")
@@ -703,8 +811,10 @@ def _cpu_data(tree):
     return implementation
 
 
-@overload_method(CPUKDTreeNumbaType, "query")
-@overload_method(CPUKDTreeNumbaType, "query_parallel")
+@overload_method(CPUKDTreeNumbaType, "query", prefer_literal=True, inline="always")
+@overload_method(
+    CPUKDTreeNumbaType, "query_parallel", prefer_literal=True, inline="always"
+)
 def _cpu_query(
     tree,
     X,
@@ -721,6 +831,9 @@ def _cpu_query(
         raise TypingError("k must be an integer, not bool")
     if not isinstance(k, types.Integer | types.Omitted):
         raise TypingError(f"k must be an integer, got {k}")
+    k_lit = _literal_int(k)
+    k_mode = 1 if k_lit == 1 else (2 if (k_lit is not None and k_lit > 1) else 0)
+    knn_fn = njit_knn_kernel(k_mode)
 
     def implementation(
         tree,
@@ -741,7 +854,7 @@ def _cpu_query(
             raise ValueError("distance_upper_bound must not be NaN")
         bound = abs(bound)
         q = _as_queries_f32_njit(X, tree._points.shape[1])
-        return query_cpu_njit(
+        return knn_fn(
             tree._points,
             tree._ids,
             tree._boxes,
@@ -756,12 +869,15 @@ def _cpu_query(
     return implementation
 
 
-@overload_method(CPUKDTreeNumbaType, "query_length")
+@overload_method(
+    CPUKDTreeNumbaType, "query_length", prefer_literal=True, inline="always"
+)
 def _cpu_query_length(tree, X, r, p=2.0, eps=0.0, walk="auto"):
     """Compile ``cpu_tree.query_length`` natively in nopython mode."""
     _require_coordinates(X, "queries")
     _require_radii(r)
     is_array = isinstance(r, types.Array)
+    count_fn = njit_radius_counts_kernel(not is_array)
 
     if is_array:
 
@@ -769,7 +885,7 @@ def _cpu_query_length(tree, X, r, p=2.0, eps=0.0, walk="auto"):
             _check_search_params_njit(p, eps, walk)
             q = _as_queries_f32_njit(X, tree._points.shape[1])
             radii = _norm_radii_array_njit(r, q.shape[0])
-            return radius_counts_array_njit(
+            return count_fn(
                 tree._points,
                 tree._boxes,
                 tree._split_axes,
@@ -784,7 +900,7 @@ def _cpu_query_length(tree, X, r, p=2.0, eps=0.0, walk="auto"):
         _check_search_params_njit(p, eps, walk)
         q = _as_queries_f32_njit(X, tree._points.shape[1])
         rad = abs(float(np.float32(r)))
-        return radius_counts_scalar_njit(
+        return count_fn(
             tree._points,
             tree._boxes,
             tree._split_axes,
@@ -796,8 +912,12 @@ def _cpu_query_length(tree, X, r, p=2.0, eps=0.0, walk="auto"):
     return impl_scalar
 
 
-@overload_method(CPUKDTreeNumbaType, "query_radius")
-@overload_method(CPUKDTreeNumbaType, "query_radius_parallel")
+@overload_method(
+    CPUKDTreeNumbaType, "query_radius", prefer_literal=True, inline="always"
+)
+@overload_method(
+    CPUKDTreeNumbaType, "query_radius_parallel", prefer_literal=True, inline="always"
+)
 def _cpu_query_radius(
     tree,
     X,
@@ -813,6 +933,9 @@ def _cpu_query_radius(
     _require_radii(r)
     distance = _constant_flag(return_distance, "return_distance")
     is_array = isinstance(r, types.Array)
+    order_code = _literal_order_code(return_sorted)
+    count_fn = njit_radius_counts_kernel(not is_array)
+    fill_fn = njit_radius_fill_kernel(not is_array, order_code, distance)
 
     if is_array and distance:
 
@@ -830,7 +953,15 @@ def _cpu_query_radius(
             order = _radius_order_njit(return_sorted)
             q = _as_queries_f32_njit(X, tree._points.shape[1])
             radii = _norm_radii_array_njit(r, q.shape[0])
-            offsets, out_ids, out_d2, counts = radius_rows_array_njit(
+            counts = count_fn(
+                tree._points,
+                tree._boxes,
+                tree._split_axes,
+                tree._split_values,
+                q,
+                radii,
+            )
+            offsets, out_ids, out_d2 = fill_fn(
                 tree._points,
                 tree._ids,
                 tree._boxes,
@@ -838,8 +969,8 @@ def _cpu_query_radius(
                 tree._split_values,
                 q,
                 radii,
+                counts,
                 order,
-                True,
             )
             return _make_rows(out_d2, offsets), _make_rows(out_ids, offsets), counts
 
@@ -861,7 +992,15 @@ def _cpu_query_radius(
             order = _radius_order_njit(return_sorted)
             q = _as_queries_f32_njit(X, tree._points.shape[1])
             radii = _norm_radii_array_njit(r, q.shape[0])
-            offsets, out_ids, _, counts = radius_rows_array_njit(
+            counts = count_fn(
+                tree._points,
+                tree._boxes,
+                tree._split_axes,
+                tree._split_values,
+                q,
+                radii,
+            )
+            offsets, out_ids, _ = fill_fn(
                 tree._points,
                 tree._ids,
                 tree._boxes,
@@ -869,8 +1008,8 @@ def _cpu_query_radius(
                 tree._split_values,
                 q,
                 radii,
+                counts,
                 order,
-                False,
             )
             return _make_rows(out_ids, offsets), counts
 
@@ -892,7 +1031,15 @@ def _cpu_query_radius(
             order = _radius_order_njit(return_sorted)
             q = _as_queries_f32_njit(X, tree._points.shape[1])
             rad = abs(float(np.float32(r)))
-            offsets, out_ids, out_d2, counts = radius_rows_scalar_njit(
+            counts = count_fn(
+                tree._points,
+                tree._boxes,
+                tree._split_axes,
+                tree._split_values,
+                q,
+                rad,
+            )
+            offsets, out_ids, out_d2 = fill_fn(
                 tree._points,
                 tree._ids,
                 tree._boxes,
@@ -900,8 +1047,8 @@ def _cpu_query_radius(
                 tree._split_values,
                 q,
                 rad,
+                counts,
                 order,
-                True,
             )
             return _make_rows(out_d2, offsets), _make_rows(out_ids, offsets), counts
 
@@ -921,7 +1068,15 @@ def _cpu_query_radius(
         order = _radius_order_njit(return_sorted)
         q = _as_queries_f32_njit(X, tree._points.shape[1])
         rad = abs(float(np.float32(r)))
-        offsets, out_ids, _, counts = radius_rows_scalar_njit(
+        counts = count_fn(
+            tree._points,
+            tree._boxes,
+            tree._split_axes,
+            tree._split_values,
+            q,
+            rad,
+        )
+        offsets, out_ids, _ = fill_fn(
             tree._points,
             tree._ids,
             tree._boxes,
@@ -929,8 +1084,8 @@ def _cpu_query_radius(
             tree._split_values,
             q,
             rad,
+            counts,
             order,
-            False,
         )
         return _make_rows(out_ids, offsets), counts
 

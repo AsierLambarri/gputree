@@ -4642,1074 +4642,1127 @@ def radius_rows_cpu(
     return offsets, out_ids, (out_d2 if wd2 else None), counts
 
 
-# Lean nopython @njit entry points (zero-objmode support for cpuKDTree in @njit) ----
+# Out-of-line module-level range workers for lean @njit compilation -----------------
 
 
-@njit(parallel=True, cache=True)
-def _njit_knn_par(queries, points, ids, boxes, sa, sv, k, bound, sort_rows, nc, dim3):
-    """Parallel k-NN kernel for nopython ``@njit`` callers (3D fast path + generic)."""
-    n_q, n, m = queries.shape[0], points.shape[0], points.shape[1]
-    ld, bd = leaf_depth(n), bucket_depth(n)
-    boxed, buckets = np.int32(2 << ld), np.int32(1 << bd)
-    out_dist = np.empty((n_q, k), dtype=np.float32)
-    out_idx = np.empty((n_q, k), dtype=np.int32)
-    out_cnt = np.empty(n_q, dtype=np.int32)
-    s_nodes = np.empty((nc, _STACK_STRIDE), dtype=np.int32)
-    s_dists = np.empty((nc, _STACK_STRIDE), dtype=np.float32)
-    t_keys = np.empty((nc, k + _KEY_PAD), dtype=np.int64)
-    if dim3:
-        for c in prange(nc):
-            q0 = (c * n_q) // nc
-            q1 = ((c + 1) * n_q) // nc
-            sn = s_nodes[c]
-            sd = s_dists[c]
-            if k == 1:
-                for q in range(q0, q1):
-                    _closest_one(
-                        queries,
-                        q,
-                        points,
-                        ids,
-                        boxes,
-                        sa,
-                        sv,
-                        n,
-                        m,
-                        boxed,
-                        buckets,
-                        bd,
-                        bound,
-                        sn,
-                        sd,
-                        out_dist,
-                        out_idx,
-                        out_cnt,
-                        3,
-                    )
-            else:
-                tk = t_keys[c]
-                for q in range(q0, q1):
-                    _knn_one(
-                        queries,
-                        q,
-                        points,
-                        ids,
-                        boxes,
-                        sa,
-                        sv,
-                        n,
-                        m,
-                        boxed,
-                        buckets,
-                        bd,
-                        k,
-                        bound,
-                        sort_rows,
-                        sn,
-                        sd,
-                        tk,
-                        out_dist,
-                        out_idx,
-                        out_cnt,
-                        3,
-                    )
-    else:
-        for c in prange(nc):
-            q0 = (c * n_q) // nc
-            q1 = ((c + 1) * n_q) // nc
-            sn = s_nodes[c]
-            sd = s_dists[c]
-            if k == 1:
-                for q in range(q0, q1):
-                    _closest_one(
-                        queries,
-                        q,
-                        points,
-                        ids,
-                        boxes,
-                        sa,
-                        sv,
-                        n,
-                        m,
-                        boxed,
-                        buckets,
-                        bd,
-                        bound,
-                        sn,
-                        sd,
-                        out_dist,
-                        out_idx,
-                        out_cnt,
-                        0,
-                    )
-            else:
-                tk = t_keys[c]
-                for q in range(q0, q1):
-                    _knn_one(
-                        queries,
-                        q,
-                        points,
-                        ids,
-                        boxes,
-                        sa,
-                        sv,
-                        n,
-                        m,
-                        boxed,
-                        buckets,
-                        bd,
-                        k,
-                        bound,
-                        sort_rows,
-                        sn,
-                        sd,
-                        tk,
-                        out_dist,
-                        out_idx,
-                        out_cnt,
-                        0,
-                    )
-    return out_dist, out_idx, out_cnt
-
-
-@njit(cache=True)
-def _njit_knn_ser(queries, points, ids, boxes, sa, sv, k, bound, sort_rows, dim3):
-    """Serial k-NN kernel for small batches inside ``@njit`` loops."""
-    n_q, n, m = queries.shape[0], points.shape[0], points.shape[1]
-    ld, bd = leaf_depth(n), bucket_depth(n)
-    boxed, buckets = np.int32(2 << ld), np.int32(1 << bd)
-    out_dist = np.empty((n_q, k), dtype=np.float32)
-    out_idx = np.empty((n_q, k), dtype=np.int32)
-    out_cnt = np.empty(n_q, dtype=np.int32)
-    sn = np.empty(_STACK_DEPTH, dtype=np.int32)
-    sd = np.empty(_STACK_DEPTH, dtype=np.float32)
-    if k == 1:
-        if dim3:
-            for q in range(n_q):
-                _closest_one(
-                    queries,
-                    q,
-                    points,
-                    ids,
-                    boxes,
-                    sa,
-                    sv,
-                    n,
-                    m,
-                    boxed,
-                    buckets,
-                    bd,
-                    bound,
-                    sn,
-                    sd,
-                    out_dist,
-                    out_idx,
-                    out_cnt,
-                    3,
-                )
-        else:
-            for q in range(n_q):
-                _closest_one(
-                    queries,
-                    q,
-                    points,
-                    ids,
-                    boxes,
-                    sa,
-                    sv,
-                    n,
-                    m,
-                    boxed,
-                    buckets,
-                    bd,
-                    bound,
-                    sn,
-                    sd,
-                    out_dist,
-                    out_idx,
-                    out_cnt,
-                    0,
-                )
-    else:
-        tk = np.empty(k, dtype=np.int64)
-        if dim3:
-            for q in range(n_q):
-                _knn_one(
-                    queries,
-                    q,
-                    points,
-                    ids,
-                    boxes,
-                    sa,
-                    sv,
-                    n,
-                    m,
-                    boxed,
-                    buckets,
-                    bd,
-                    k,
-                    bound,
-                    sort_rows,
-                    sn,
-                    sd,
-                    tk,
-                    out_dist,
-                    out_idx,
-                    out_cnt,
-                    3,
-                )
-        else:
-            for q in range(n_q):
-                _knn_one(
-                    queries,
-                    q,
-                    points,
-                    ids,
-                    boxes,
-                    sa,
-                    sv,
-                    n,
-                    m,
-                    boxed,
-                    buckets,
-                    bd,
-                    k,
-                    bound,
-                    sort_rows,
-                    sn,
-                    sd,
-                    tk,
-                    out_dist,
-                    out_idx,
-                    out_cnt,
-                    0,
-                )
-    return out_dist, out_idx, out_cnt
-
-
-@njit(parallel=True, cache=True)
-def _njit_cnt_s_par(queries, points, boxes, sa, sv, radius, nc, dim3):
-    """Parallel scalar-radius count for ``@njit`` callers."""
-    n_q, n, m = queries.shape[0], points.shape[0], points.shape[1]
-    ld, bd = leaf_depth(n), bucket_depth(n)
-    boxed, buckets = np.int32(2 << ld), np.int32(1 << bd)
-    counts = np.empty(n_q, dtype=np.int32)
-    s_nodes = np.empty((nc, _STACK_STRIDE), dtype=np.int32)
-    s_lvls = np.empty((nc, _STACK_STRIDE), dtype=np.int32)
-    r32 = np.float32(radius)
-    if dim3:
-        for c in prange(nc):
-            q0 = (c * n_q) // nc
-            q1 = ((c + 1) * n_q) // nc
-            sn = s_nodes[c]
-            sl = s_lvls[c]
-            for q in range(q0, q1):
-                counts[q] = _count_one(
-                    queries,
-                    q,
-                    points,
-                    boxes,
-                    sa,
-                    sv,
-                    n,
-                    m,
-                    boxed,
-                    buckets,
-                    bd,
-                    ld,
-                    r32,
-                    sn,
-                    sl,
-                    3,
-                )
-    else:
-        for c in prange(nc):
-            q0 = (c * n_q) // nc
-            q1 = ((c + 1) * n_q) // nc
-            sn = s_nodes[c]
-            sl = s_lvls[c]
-            for q in range(q0, q1):
-                counts[q] = _count_one(
-                    queries,
-                    q,
-                    points,
-                    boxes,
-                    sa,
-                    sv,
-                    n,
-                    m,
-                    boxed,
-                    buckets,
-                    bd,
-                    ld,
-                    r32,
-                    sn,
-                    sl,
-                    0,
-                )
-    return counts
-
-
-@njit(cache=True)
-def _njit_cnt_s_ser(queries, points, boxes, sa, sv, radius, dim3):
-    """Serial scalar-radius count for small ``@njit`` batches."""
-    n_q, n, m = queries.shape[0], points.shape[0], points.shape[1]
-    ld, bd = leaf_depth(n), bucket_depth(n)
-    boxed, buckets = np.int32(2 << ld), np.int32(1 << bd)
-    counts = np.empty(n_q, dtype=np.int32)
-    sn = np.empty(_STACK_DEPTH, dtype=np.int32)
-    sl = np.empty(_STACK_DEPTH, dtype=np.int32)
-    r32 = np.float32(radius)
-    if dim3:
-        for q in range(n_q):
-            counts[q] = _count_one(
-                queries,
-                q,
-                points,
-                boxes,
-                sa,
-                sv,
-                n,
-                m,
-                boxed,
-                buckets,
-                bd,
-                ld,
-                r32,
-                sn,
-                sl,
-                3,
-            )
-    else:
-        for q in range(n_q):
-            counts[q] = _count_one(
-                queries,
-                q,
-                points,
-                boxes,
-                sa,
-                sv,
-                n,
-                m,
-                boxed,
-                buckets,
-                bd,
-                ld,
-                r32,
-                sn,
-                sl,
-                0,
-            )
-    return counts
-
-
-@njit(parallel=True, cache=True)
-def _njit_cnt_a_par(queries, points, boxes, sa, sv, radii, nc, dim3):
-    """Parallel array-radius count for ``@njit`` callers."""
-    n_q, n, m = queries.shape[0], points.shape[0], points.shape[1]
-    ld, bd = leaf_depth(n), bucket_depth(n)
-    boxed, buckets = np.int32(2 << ld), np.int32(1 << bd)
-    counts = np.empty(n_q, dtype=np.int32)
-    s_nodes = np.empty((nc, _STACK_STRIDE), dtype=np.int32)
-    s_lvls = np.empty((nc, _STACK_STRIDE), dtype=np.int32)
-    if dim3:
-        for c in prange(nc):
-            q0 = (c * n_q) // nc
-            q1 = ((c + 1) * n_q) // nc
-            sn = s_nodes[c]
-            sl = s_lvls[c]
-            for q in range(q0, q1):
-                counts[q] = _count_one(
-                    queries,
-                    q,
-                    points,
-                    boxes,
-                    sa,
-                    sv,
-                    n,
-                    m,
-                    boxed,
-                    buckets,
-                    bd,
-                    ld,
-                    radii[q],
-                    sn,
-                    sl,
-                    3,
-                )
-    else:
-        for c in prange(nc):
-            q0 = (c * n_q) // nc
-            q1 = ((c + 1) * n_q) // nc
-            sn = s_nodes[c]
-            sl = s_lvls[c]
-            for q in range(q0, q1):
-                counts[q] = _count_one(
-                    queries,
-                    q,
-                    points,
-                    boxes,
-                    sa,
-                    sv,
-                    n,
-                    m,
-                    boxed,
-                    buckets,
-                    bd,
-                    ld,
-                    radii[q],
-                    sn,
-                    sl,
-                    0,
-                )
-    return counts
-
-
-@njit(cache=True)
-def _njit_cnt_a_ser(queries, points, boxes, sa, sv, radii, dim3):
-    """Serial array-radius count for small ``@njit`` batches."""
-    n_q, n, m = queries.shape[0], points.shape[0], points.shape[1]
-    ld, bd = leaf_depth(n), bucket_depth(n)
-    boxed, buckets = np.int32(2 << ld), np.int32(1 << bd)
-    counts = np.empty(n_q, dtype=np.int32)
-    sn = np.empty(_STACK_DEPTH, dtype=np.int32)
-    sl = np.empty(_STACK_DEPTH, dtype=np.int32)
-    if dim3:
-        for q in range(n_q):
-            counts[q] = _count_one(
-                queries,
-                q,
-                points,
-                boxes,
-                sa,
-                sv,
-                n,
-                m,
-                boxed,
-                buckets,
-                bd,
-                ld,
-                radii[q],
-                sn,
-                sl,
-                3,
-            )
-    else:
-        for q in range(n_q):
-            counts[q] = _count_one(
-                queries,
-                q,
-                points,
-                boxes,
-                sa,
-                sv,
-                n,
-                m,
-                boxed,
-                buckets,
-                bd,
-                ld,
-                radii[q],
-                sn,
-                sl,
-                0,
-            )
-    return counts
-
-
-@njit(parallel=True, cache=True)
-def _njit_fill_s_par(
+@njit
+def _njit_closest_range_d3(
+    q0,
+    q1,
     queries,
     points,
     ids,
     boxes,
-    sa,
-    sv,
-    radius,
-    offsets,
-    out_ids,
-    out_d2,
-    write_d2,
-    order,
-    nc,
-    dim3,
+    split_axes,
+    split_values,
+    n,
+    m,
+    boxed,
+    buckets,
+    bd,
+    bound,
+    sn,
+    sd,
+    out_dist,
+    out_idx,
+    out_cnt,
 ):
-    """Parallel scalar-radius fill for ``@njit`` callers."""
-    n_q, n, m = queries.shape[0], points.shape[0], points.shape[1]
-    ld, bd = leaf_depth(n), bucket_depth(n)
-    boxed, buckets = np.int32(2 << ld), np.int32(1 << bd)
-    s_nodes = np.empty((nc, _STACK_STRIDE), dtype=np.int32)
-    s_lvls = np.empty((nc, _STACK_STRIDE), dtype=np.int32)
-    max_row = (
-        _max_row_len(offsets)
-        if (not write_d2 and order == ORDER_DISTANCE)
-        else np.int64(1)
-    )
-    t_local = np.empty((nc, max_row + _F32_PAD), dtype=np.float32)
-    r32 = np.float32(radius)
-    if dim3:
-        for c in prange(nc):
-            q0 = (c * n_q) // nc
-            q1 = ((c + 1) * n_q) // nc
-            sn = s_nodes[c]
-            sl = s_lvls[c]
-            ld2 = t_local[c]
-            for q in range(q0, q1):
-                s0 = offsets[q]
-                s1 = offsets[q + 1]
-                if s0 < s1:
-                    _fill_one(
-                        queries,
-                        q,
-                        points,
-                        ids,
-                        boxes,
-                        sa,
-                        sv,
-                        n,
-                        m,
-                        boxed,
-                        buckets,
-                        bd,
-                        ld,
-                        r32,
-                        s0,
-                        s1,
-                        sn,
-                        sl,
-                        ld2,
-                        out_ids,
-                        out_d2,
-                        write_d2,
-                        order,
-                        3,
-                    )
-    else:
-        for c in prange(nc):
-            q0 = (c * n_q) // nc
-            q1 = ((c + 1) * n_q) // nc
-            sn = s_nodes[c]
-            sl = s_lvls[c]
-            ld2 = t_local[c]
-            for q in range(q0, q1):
-                s0 = offsets[q]
-                s1 = offsets[q + 1]
-                if s0 < s1:
-                    _fill_one(
-                        queries,
-                        q,
-                        points,
-                        ids,
-                        boxes,
-                        sa,
-                        sv,
-                        n,
-                        m,
-                        boxed,
-                        buckets,
-                        bd,
-                        ld,
-                        r32,
-                        s0,
-                        s1,
-                        sn,
-                        sl,
-                        ld2,
-                        out_ids,
-                        out_d2,
-                        write_d2,
-                        order,
-                        0,
-                    )
-
-
-@njit(cache=True)
-def _njit_fill_s_ser(
-    queries,
-    points,
-    ids,
-    boxes,
-    sa,
-    sv,
-    radius,
-    offsets,
-    out_ids,
-    out_d2,
-    write_d2,
-    order,
-    dim3,
-):
-    """Serial scalar-radius fill for small ``@njit`` batches."""
-    n_q, n, m = queries.shape[0], points.shape[0], points.shape[1]
-    ld, bd = leaf_depth(n), bucket_depth(n)
-    boxed, buckets = np.int32(2 << ld), np.int32(1 << bd)
-    sn = np.empty(_STACK_DEPTH, dtype=np.int32)
-    sl = np.empty(_STACK_DEPTH, dtype=np.int32)
-    max_row = (
-        _max_row_len(offsets)
-        if (not write_d2 and order == ORDER_DISTANCE)
-        else np.int64(1)
-    )
-    ld2 = np.empty(max_row, dtype=np.float32)
-    r32 = np.float32(radius)
-    if dim3:
-        for q in range(n_q):
-            s0 = offsets[q]
-            s1 = offsets[q + 1]
-            if s0 < s1:
-                _fill_one(
-                    queries,
-                    q,
-                    points,
-                    ids,
-                    boxes,
-                    sa,
-                    sv,
-                    n,
-                    m,
-                    boxed,
-                    buckets,
-                    bd,
-                    ld,
-                    r32,
-                    s0,
-                    s1,
-                    sn,
-                    sl,
-                    ld2,
-                    out_ids,
-                    out_d2,
-                    write_d2,
-                    order,
-                    3,
-                )
-    else:
-        for q in range(n_q):
-            s0 = offsets[q]
-            s1 = offsets[q + 1]
-            if s0 < s1:
-                _fill_one(
-                    queries,
-                    q,
-                    points,
-                    ids,
-                    boxes,
-                    sa,
-                    sv,
-                    n,
-                    m,
-                    boxed,
-                    buckets,
-                    bd,
-                    ld,
-                    r32,
-                    s0,
-                    s1,
-                    sn,
-                    sl,
-                    ld2,
-                    out_ids,
-                    out_d2,
-                    write_d2,
-                    order,
-                    0,
-                )
-
-
-@njit(parallel=True, cache=True)
-def _njit_fill_a_par(
-    queries,
-    points,
-    ids,
-    boxes,
-    sa,
-    sv,
-    radii,
-    offsets,
-    out_ids,
-    out_d2,
-    write_d2,
-    order,
-    nc,
-    dim3,
-):
-    """Parallel array-radius fill for ``@njit`` callers."""
-    n_q, n, m = queries.shape[0], points.shape[0], points.shape[1]
-    ld, bd = leaf_depth(n), bucket_depth(n)
-    boxed, buckets = np.int32(2 << ld), np.int32(1 << bd)
-    s_nodes = np.empty((nc, _STACK_STRIDE), dtype=np.int32)
-    s_lvls = np.empty((nc, _STACK_STRIDE), dtype=np.int32)
-    max_row = (
-        _max_row_len(offsets)
-        if (not write_d2 and order == ORDER_DISTANCE)
-        else np.int64(1)
-    )
-    t_local = np.empty((nc, max_row + _F32_PAD), dtype=np.float32)
-    if dim3:
-        for c in prange(nc):
-            q0 = (c * n_q) // nc
-            q1 = ((c + 1) * n_q) // nc
-            sn = s_nodes[c]
-            sl = s_lvls[c]
-            ld2 = t_local[c]
-            for q in range(q0, q1):
-                s0 = offsets[q]
-                s1 = offsets[q + 1]
-                if s0 < s1:
-                    _fill_one(
-                        queries,
-                        q,
-                        points,
-                        ids,
-                        boxes,
-                        sa,
-                        sv,
-                        n,
-                        m,
-                        boxed,
-                        buckets,
-                        bd,
-                        ld,
-                        radii[q],
-                        s0,
-                        s1,
-                        sn,
-                        sl,
-                        ld2,
-                        out_ids,
-                        out_d2,
-                        write_d2,
-                        order,
-                        3,
-                    )
-    else:
-        for c in prange(nc):
-            q0 = (c * n_q) // nc
-            q1 = ((c + 1) * n_q) // nc
-            sn = s_nodes[c]
-            sl = s_lvls[c]
-            ld2 = t_local[c]
-            for q in range(q0, q1):
-                s0 = offsets[q]
-                s1 = offsets[q + 1]
-                if s0 < s1:
-                    _fill_one(
-                        queries,
-                        q,
-                        points,
-                        ids,
-                        boxes,
-                        sa,
-                        sv,
-                        n,
-                        m,
-                        boxed,
-                        buckets,
-                        bd,
-                        ld,
-                        radii[q],
-                        s0,
-                        s1,
-                        sn,
-                        sl,
-                        ld2,
-                        out_ids,
-                        out_d2,
-                        write_d2,
-                        order,
-                        0,
-                    )
-
-
-@njit(cache=True)
-def _njit_fill_a_ser(
-    queries,
-    points,
-    ids,
-    boxes,
-    sa,
-    sv,
-    radii,
-    offsets,
-    out_ids,
-    out_d2,
-    write_d2,
-    order,
-    dim3,
-):
-    """Serial array-radius fill for small ``@njit`` batches."""
-    n_q, n, m = queries.shape[0], points.shape[0], points.shape[1]
-    ld, bd = leaf_depth(n), bucket_depth(n)
-    boxed, buckets = np.int32(2 << ld), np.int32(1 << bd)
-    sn = np.empty(_STACK_DEPTH, dtype=np.int32)
-    sl = np.empty(_STACK_DEPTH, dtype=np.int32)
-    max_row = (
-        _max_row_len(offsets)
-        if (not write_d2 and order == ORDER_DISTANCE)
-        else np.int64(1)
-    )
-    ld2 = np.empty(max_row, dtype=np.float32)
-    if dim3:
-        for q in range(n_q):
-            s0 = offsets[q]
-            s1 = offsets[q + 1]
-            if s0 < s1:
-                _fill_one(
-                    queries,
-                    q,
-                    points,
-                    ids,
-                    boxes,
-                    sa,
-                    sv,
-                    n,
-                    m,
-                    boxed,
-                    buckets,
-                    bd,
-                    ld,
-                    radii[q],
-                    s0,
-                    s1,
-                    sn,
-                    sl,
-                    ld2,
-                    out_ids,
-                    out_d2,
-                    write_d2,
-                    order,
-                    3,
-                )
-    else:
-        for q in range(n_q):
-            s0 = offsets[q]
-            s1 = offsets[q + 1]
-            if s0 < s1:
-                _fill_one(
-                    queries,
-                    q,
-                    points,
-                    ids,
-                    boxes,
-                    sa,
-                    sv,
-                    n,
-                    m,
-                    boxed,
-                    buckets,
-                    bd,
-                    ld,
-                    radii[q],
-                    s0,
-                    s1,
-                    sn,
-                    sl,
-                    ld2,
-                    out_ids,
-                    out_d2,
-                    write_d2,
-                    order,
-                    0,
-                )
-
-
-@njit(cache=True)
-def query_cpu_njit(
-    points, ids, boxes, split_axes, split_values, queries, k, bound, sort_rows
-):
-    """Nopython ``@njit`` entry point for ``cpuKDTree.query``."""
-    n_q = queries.shape[0]
-    if n_q == 0:
-        return (
-            np.empty((0, k), dtype=np.float32),
-            np.empty((0, k), dtype=np.int32),
-            np.empty(0, dtype=np.int32),
-        )
-    dim3 = points.shape[1] == 3
-    if n_q >= _SERIAL_MAX_QUERIES:
-        nc = n_q if n_q < _NJIT_MAX_CHUNKS else _NJIT_MAX_CHUNKS
-        return _njit_knn_par(
+    """Run 3D ``k=1`` search on queries ``[q0, q1)`` out-of-line from ``prange``."""
+    for q in range(q0, q1):
+        _closest_one(
             queries,
+            q,
             points,
             ids,
             boxes,
             split_axes,
             split_values,
+            n,
+            m,
+            boxed,
+            buckets,
+            bd,
+            bound,
+            sn,
+            sd,
+            out_dist,
+            out_idx,
+            out_cnt,
+            3,
+        )
+
+
+@njit
+def _njit_closest_range_d0(
+    q0,
+    q1,
+    queries,
+    points,
+    ids,
+    boxes,
+    split_axes,
+    split_values,
+    n,
+    m,
+    boxed,
+    buckets,
+    bd,
+    bound,
+    sn,
+    sd,
+    out_dist,
+    out_idx,
+    out_cnt,
+):
+    """Run generic ``k=1`` search on queries ``[q0, q1)`` (shared parallel/serial)."""
+    for q in range(q0, q1):
+        _closest_one(
+            queries,
+            q,
+            points,
+            ids,
+            boxes,
+            split_axes,
+            split_values,
+            n,
+            m,
+            boxed,
+            buckets,
+            bd,
+            bound,
+            sn,
+            sd,
+            out_dist,
+            out_idx,
+            out_cnt,
+            0,
+        )
+
+
+@njit
+def _njit_knn_range_d3(
+    q0,
+    q1,
+    queries,
+    points,
+    ids,
+    boxes,
+    split_axes,
+    split_values,
+    n,
+    m,
+    boxed,
+    buckets,
+    bd,
+    k,
+    bound,
+    sort_rows,
+    sn,
+    sd,
+    tk,
+    out_dist,
+    out_idx,
+    out_cnt,
+):
+    """Run 3D general ``k``-NN on queries ``[q0, q1)`` out-of-line from ``prange``."""
+    for q in range(q0, q1):
+        _knn_one(
+            queries,
+            q,
+            points,
+            ids,
+            boxes,
+            split_axes,
+            split_values,
+            n,
+            m,
+            boxed,
+            buckets,
+            bd,
             k,
             bound,
             sort_rows,
-            nc,
-            dim3,
+            sn,
+            sd,
+            tk,
+            out_dist,
+            out_idx,
+            out_cnt,
+            3,
         )
-    return _njit_knn_ser(
-        queries, points, ids, boxes, split_axes, split_values, k, bound, sort_rows, dim3
-    )
 
 
-@njit(cache=True)
-def radius_counts_scalar_njit(points, boxes, split_axes, split_values, queries, radius):
-    """Nopython ``@njit`` entry point for scalar-radius ``cpuKDTree.query_length``."""
-    n_q = queries.shape[0]
-    if n_q == 0:
-        return np.empty(0, dtype=np.int32)
-    dim3 = points.shape[1] == 3
-    if n_q >= _SERIAL_MAX_QUERIES:
-        nc = n_q if n_q < _NJIT_MAX_CHUNKS else _NJIT_MAX_CHUNKS
-        return _njit_cnt_s_par(
-            queries, points, boxes, split_axes, split_values, radius, nc, dim3
-        )
-    return _njit_cnt_s_ser(
-        queries, points, boxes, split_axes, split_values, radius, dim3
-    )
-
-
-@njit(cache=True)
-def radius_counts_array_njit(points, boxes, split_axes, split_values, queries, radii):
-    """Nopython ``@njit`` entry point for array-radius ``cpuKDTree.query_length``."""
-    n_q = queries.shape[0]
-    if n_q == 0:
-        return np.empty(0, dtype=np.int32)
-    dim3 = points.shape[1] == 3
-    if n_q >= _SERIAL_MAX_QUERIES:
-        nc = n_q if n_q < _NJIT_MAX_CHUNKS else _NJIT_MAX_CHUNKS
-        return _njit_cnt_a_par(
-            queries, points, boxes, split_axes, split_values, radii, nc, dim3
-        )
-    return _njit_cnt_a_ser(
-        queries, points, boxes, split_axes, split_values, radii, dim3
-    )
-
-
-@njit(cache=True)
-def radius_rows_scalar_njit(
-    points, ids, boxes, split_axes, split_values, queries, radius, order, write_d2
+@njit
+def _njit_knn_range_d0(
+    q0,
+    q1,
+    queries,
+    points,
+    ids,
+    boxes,
+    split_axes,
+    split_values,
+    n,
+    m,
+    boxed,
+    buckets,
+    bd,
+    k,
+    bound,
+    sort_rows,
+    sn,
+    sd,
+    tk,
+    out_dist,
+    out_idx,
+    out_cnt,
 ):
-    """Nopython ``@njit`` entry point for scalar-radius ``cpuKDTree.query_radius``."""
-    n_q = queries.shape[0]
-    if n_q == 0:
-        return (
-            np.zeros(1, dtype=np.int64),
-            np.empty(0, dtype=np.int32),
-            np.empty(0, dtype=np.float32),
-            np.empty(0, dtype=np.int32),
+    """Run generic ``k``-NN on queries ``[q0, q1)`` (shared parallel/serial)."""
+    for q in range(q0, q1):
+        _knn_one(
+            queries,
+            q,
+            points,
+            ids,
+            boxes,
+            split_axes,
+            split_values,
+            n,
+            m,
+            boxed,
+            buckets,
+            bd,
+            k,
+            bound,
+            sort_rows,
+            sn,
+            sd,
+            tk,
+            out_dist,
+            out_idx,
+            out_cnt,
+            0,
         )
-    counts = radius_counts_scalar_njit(
-        points, boxes, split_axes, split_values, queries, radius
-    )
-    offsets, total = _prefix_sum_offsets(counts)
-    if total < 0:
-        raise OverflowError("radius search returned more than 2**63 - 2 matches")
-    out_ids = np.empty(total, dtype=np.int32)
-    out_d2 = np.empty(total if write_d2 else 0, dtype=np.float32)
-    if total > 0:
-        dim3 = points.shape[1] == 3
+
+
+@njit
+def _njit_count_s_range_d3(
+    q0,
+    q1,
+    queries,
+    points,
+    boxes,
+    split_axes,
+    split_values,
+    n,
+    m,
+    boxed,
+    buckets,
+    bd,
+    ld,
+    r32,
+    sn,
+    sl,
+    counts,
+):
+    """Run 3D scalar-radius counts on ``[q0, q1)`` out-of-line from ``prange``."""
+    for q in range(q0, q1):
+        counts[q] = _count_one(
+            queries,
+            q,
+            points,
+            boxes,
+            split_axes,
+            split_values,
+            n,
+            m,
+            boxed,
+            buckets,
+            bd,
+            ld,
+            r32,
+            sn,
+            sl,
+            3,
+        )
+
+
+@njit
+def _njit_count_s_range_d0(
+    q0,
+    q1,
+    queries,
+    points,
+    boxes,
+    split_axes,
+    split_values,
+    n,
+    m,
+    boxed,
+    buckets,
+    bd,
+    ld,
+    r32,
+    sn,
+    sl,
+    counts,
+):
+    """Run generic scalar-radius counts on ``[q0, q1)`` (shared parallel/serial)."""
+    for q in range(q0, q1):
+        counts[q] = _count_one(
+            queries,
+            q,
+            points,
+            boxes,
+            split_axes,
+            split_values,
+            n,
+            m,
+            boxed,
+            buckets,
+            bd,
+            ld,
+            r32,
+            sn,
+            sl,
+            0,
+        )
+
+
+@njit
+def _njit_count_a_range_d3(
+    q0,
+    q1,
+    queries,
+    points,
+    boxes,
+    split_axes,
+    split_values,
+    n,
+    m,
+    boxed,
+    buckets,
+    bd,
+    ld,
+    radii,
+    sn,
+    sl,
+    counts,
+):
+    """Run 3D array-radius counts on ``[q0, q1)`` out-of-line from ``prange``."""
+    for q in range(q0, q1):
+        counts[q] = _count_one(
+            queries,
+            q,
+            points,
+            boxes,
+            split_axes,
+            split_values,
+            n,
+            m,
+            boxed,
+            buckets,
+            bd,
+            ld,
+            radii[q],
+            sn,
+            sl,
+            3,
+        )
+
+
+@njit
+def _njit_count_a_range_d0(
+    q0,
+    q1,
+    queries,
+    points,
+    boxes,
+    split_axes,
+    split_values,
+    n,
+    m,
+    boxed,
+    buckets,
+    bd,
+    ld,
+    radii,
+    sn,
+    sl,
+    counts,
+):
+    """Run generic array-radius counts on ``[q0, q1)`` (shared parallel/serial)."""
+    for q in range(q0, q1):
+        counts[q] = _count_one(
+            queries,
+            q,
+            points,
+            boxes,
+            split_axes,
+            split_values,
+            n,
+            m,
+            boxed,
+            buckets,
+            bd,
+            ld,
+            radii[q],
+            sn,
+            sl,
+            0,
+        )
+
+
+# Lean nopython @njit factories (zero-objmode support for cpuKDTree in @njit) -------
+
+
+@cache
+def njit_knn_kernel(k_mode: int):
+    """Return cached nopython k-NN kernel specialized on ``k_mode``.
+
+    ``k_mode`` is ``1`` for compile-time ``k == 1``, ``2`` for ``k > 1``, or
+    ``0`` for dynamic runtime ``k``. Captures only plain scalar booleans so
+    Numba's dead-branch pruning removes unused paths before type inference and
+    preserves 100% warm disk-cache hit rates.
+    """
+    is_k1 = k_mode == 1
+    is_kgt1 = k_mode == 2
+
+    @njit(parallel=True, cache=True)
+    def _knn(
+        points, ids, boxes, split_axes, split_values, queries, k, bound, sort_rows
+    ):
+        n_q, n, m = queries.shape[0], points.shape[0], points.shape[1]
+        if n_q == 0:
+            return (
+                np.empty((0, k), dtype=np.float32),
+                np.empty((0, k), dtype=np.int32),
+                np.empty(0, dtype=np.int32),
+            )
+        ld, bd = leaf_depth(n), bucket_depth(n)
+        boxed, buckets = np.int32(2 << ld), np.int32(1 << bd)
+        out_dist = np.empty((n_q, k), dtype=np.float32)
+        out_idx = np.empty((n_q, k), dtype=np.int32)
+        out_cnt = np.empty(n_q, dtype=np.int32)
         if n_q >= _SERIAL_MAX_QUERIES:
             nc = n_q if n_q < _NJIT_MAX_CHUNKS else _NJIT_MAX_CHUNKS
-            _njit_fill_s_par(
+            s_nodes = np.empty((nc, _STACK_STRIDE), dtype=np.int32)
+            s_dists = np.empty((nc, _STACK_STRIDE), dtype=np.float32)
+            t_keys = np.empty((nc, 1 if is_k1 else k + _KEY_PAD), dtype=np.int64)
+            if m == 3:
+                for c in prange(nc):
+                    q0 = (c * n_q) // nc
+                    q1 = ((c + 1) * n_q) // nc
+                    if is_k1:
+                        _njit_closest_range_d3(
+                            q0,
+                            q1,
+                            queries,
+                            points,
+                            ids,
+                            boxes,
+                            split_axes,
+                            split_values,
+                            n,
+                            m,
+                            boxed,
+                            buckets,
+                            bd,
+                            bound,
+                            s_nodes[c],
+                            s_dists[c],
+                            out_dist,
+                            out_idx,
+                            out_cnt,
+                        )
+                    elif is_kgt1:
+                        _njit_knn_range_d3(
+                            q0,
+                            q1,
+                            queries,
+                            points,
+                            ids,
+                            boxes,
+                            split_axes,
+                            split_values,
+                            n,
+                            m,
+                            boxed,
+                            buckets,
+                            bd,
+                            k,
+                            bound,
+                            sort_rows,
+                            s_nodes[c],
+                            s_dists[c],
+                            t_keys[c],
+                            out_dist,
+                            out_idx,
+                            out_cnt,
+                        )
+                    elif k == 1:
+                        _njit_closest_range_d3(
+                            q0,
+                            q1,
+                            queries,
+                            points,
+                            ids,
+                            boxes,
+                            split_axes,
+                            split_values,
+                            n,
+                            m,
+                            boxed,
+                            buckets,
+                            bd,
+                            bound,
+                            s_nodes[c],
+                            s_dists[c],
+                            out_dist,
+                            out_idx,
+                            out_cnt,
+                        )
+                    else:
+                        _njit_knn_range_d3(
+                            q0,
+                            q1,
+                            queries,
+                            points,
+                            ids,
+                            boxes,
+                            split_axes,
+                            split_values,
+                            n,
+                            m,
+                            boxed,
+                            buckets,
+                            bd,
+                            k,
+                            bound,
+                            sort_rows,
+                            s_nodes[c],
+                            s_dists[c],
+                            t_keys[c],
+                            out_dist,
+                            out_idx,
+                            out_cnt,
+                        )
+            else:
+                for c in prange(nc):
+                    q0 = (c * n_q) // nc
+                    q1 = ((c + 1) * n_q) // nc
+                    if is_k1:
+                        _njit_closest_range_d0(
+                            q0,
+                            q1,
+                            queries,
+                            points,
+                            ids,
+                            boxes,
+                            split_axes,
+                            split_values,
+                            n,
+                            m,
+                            boxed,
+                            buckets,
+                            bd,
+                            bound,
+                            s_nodes[c],
+                            s_dists[c],
+                            out_dist,
+                            out_idx,
+                            out_cnt,
+                        )
+                    elif is_kgt1:
+                        _njit_knn_range_d0(
+                            q0,
+                            q1,
+                            queries,
+                            points,
+                            ids,
+                            boxes,
+                            split_axes,
+                            split_values,
+                            n,
+                            m,
+                            boxed,
+                            buckets,
+                            bd,
+                            k,
+                            bound,
+                            sort_rows,
+                            s_nodes[c],
+                            s_dists[c],
+                            t_keys[c],
+                            out_dist,
+                            out_idx,
+                            out_cnt,
+                        )
+                    elif k == 1:
+                        _njit_closest_range_d0(
+                            q0,
+                            q1,
+                            queries,
+                            points,
+                            ids,
+                            boxes,
+                            split_axes,
+                            split_values,
+                            n,
+                            m,
+                            boxed,
+                            buckets,
+                            bd,
+                            bound,
+                            s_nodes[c],
+                            s_dists[c],
+                            out_dist,
+                            out_idx,
+                            out_cnt,
+                        )
+                    else:
+                        _njit_knn_range_d0(
+                            q0,
+                            q1,
+                            queries,
+                            points,
+                            ids,
+                            boxes,
+                            split_axes,
+                            split_values,
+                            n,
+                            m,
+                            boxed,
+                            buckets,
+                            bd,
+                            k,
+                            bound,
+                            sort_rows,
+                            s_nodes[c],
+                            s_dists[c],
+                            t_keys[c],
+                            out_dist,
+                            out_idx,
+                            out_cnt,
+                        )
+            return out_dist, out_idx, out_cnt
+
+        sn = np.empty(_STACK_DEPTH, dtype=np.int32)
+        sd = np.empty(_STACK_DEPTH, dtype=np.float32)
+        if is_k1:
+            _njit_closest_range_d0(
+                0,
+                n_q,
                 queries,
                 points,
                 ids,
                 boxes,
                 split_axes,
                 split_values,
-                radius,
-                offsets,
-                out_ids,
-                out_d2,
-                write_d2,
-                order,
-                nc,
-                dim3,
+                n,
+                m,
+                boxed,
+                buckets,
+                bd,
+                bound,
+                sn,
+                sd,
+                out_dist,
+                out_idx,
+                out_cnt,
+            )
+        elif is_kgt1:
+            tk = np.empty(k, dtype=np.int64)
+            _njit_knn_range_d0(
+                0,
+                n_q,
+                queries,
+                points,
+                ids,
+                boxes,
+                split_axes,
+                split_values,
+                n,
+                m,
+                boxed,
+                buckets,
+                bd,
+                k,
+                bound,
+                sort_rows,
+                sn,
+                sd,
+                tk,
+                out_dist,
+                out_idx,
+                out_cnt,
+            )
+        elif k == 1:
+            _njit_closest_range_d0(
+                0,
+                n_q,
+                queries,
+                points,
+                ids,
+                boxes,
+                split_axes,
+                split_values,
+                n,
+                m,
+                boxed,
+                buckets,
+                bd,
+                bound,
+                sn,
+                sd,
+                out_dist,
+                out_idx,
+                out_cnt,
             )
         else:
-            _njit_fill_s_ser(
+            tk = np.empty(k, dtype=np.int64)
+            _njit_knn_range_d0(
+                0,
+                n_q,
                 queries,
                 points,
                 ids,
                 boxes,
                 split_axes,
                 split_values,
-                radius,
-                offsets,
-                out_ids,
-                out_d2,
-                write_d2,
-                order,
-                dim3,
+                n,
+                m,
+                boxed,
+                buckets,
+                bd,
+                k,
+                bound,
+                sort_rows,
+                sn,
+                sd,
+                tk,
+                out_dist,
+                out_idx,
+                out_cnt,
             )
-    return offsets, out_ids, out_d2, counts
+        return out_dist, out_idx, out_cnt
+
+    return _knn
 
 
-@njit(cache=True)
-def radius_rows_array_njit(
-    points, ids, boxes, split_axes, split_values, queries, radii, order, write_d2
-):
-    """Nopython ``@njit`` entry point for array-radius ``cpuKDTree.query_radius``."""
-    n_q = queries.shape[0]
-    if n_q == 0:
-        return (
-            np.zeros(1, dtype=np.int64),
-            np.empty(0, dtype=np.int32),
-            np.empty(0, dtype=np.float32),
-            np.empty(0, dtype=np.int32),
-        )
-    counts = radius_counts_array_njit(
-        points, boxes, split_axes, split_values, queries, radii
-    )
-    offsets, total = _prefix_sum_offsets(counts)
-    if total < 0:
-        raise OverflowError("radius search returned more than 2**63 - 2 matches")
-    out_ids = np.empty(total, dtype=np.int32)
-    out_d2 = np.empty(total if write_d2 else 0, dtype=np.float32)
-    if total > 0:
-        dim3 = points.shape[1] == 3
+@cache
+def njit_radius_counts_kernel(is_scalar: bool):
+    """Return cached nopython radius-count kernel for scalar or array radii."""
+
+    @njit(parallel=True, cache=True)
+    def _counts(points, boxes, split_axes, split_values, queries, radii):
+        n_q, n, m = queries.shape[0], points.shape[0], points.shape[1]
+        if n_q == 0:
+            return np.empty(0, dtype=np.int32)
+        ld, bd = leaf_depth(n), bucket_depth(n)
+        boxed, buckets = np.int32(2 << ld), np.int32(1 << bd)
+        counts = np.empty(n_q, dtype=np.int32)
+        r32 = np.float32(radii) if is_scalar else np.float32(0.0)
         if n_q >= _SERIAL_MAX_QUERIES:
             nc = n_q if n_q < _NJIT_MAX_CHUNKS else _NJIT_MAX_CHUNKS
-            _njit_fill_a_par(
+            s_nodes = np.empty((nc, _STACK_STRIDE), dtype=np.int32)
+            s_lvls = np.empty((nc, _STACK_STRIDE), dtype=np.int32)
+            if m == 3:
+                for c in prange(nc):
+                    q0 = (c * n_q) // nc
+                    q1 = ((c + 1) * n_q) // nc
+                    if is_scalar:
+                        _njit_count_s_range_d3(
+                            q0,
+                            q1,
+                            queries,
+                            points,
+                            boxes,
+                            split_axes,
+                            split_values,
+                            n,
+                            m,
+                            boxed,
+                            buckets,
+                            bd,
+                            ld,
+                            r32,
+                            s_nodes[c],
+                            s_lvls[c],
+                            counts,
+                        )
+                    else:
+                        _njit_count_a_range_d3(
+                            q0,
+                            q1,
+                            queries,
+                            points,
+                            boxes,
+                            split_axes,
+                            split_values,
+                            n,
+                            m,
+                            boxed,
+                            buckets,
+                            bd,
+                            ld,
+                            radii,
+                            s_nodes[c],
+                            s_lvls[c],
+                            counts,
+                        )
+            else:
+                for c in prange(nc):
+                    q0 = (c * n_q) // nc
+                    q1 = ((c + 1) * n_q) // nc
+                    if is_scalar:
+                        _njit_count_s_range_d0(
+                            q0,
+                            q1,
+                            queries,
+                            points,
+                            boxes,
+                            split_axes,
+                            split_values,
+                            n,
+                            m,
+                            boxed,
+                            buckets,
+                            bd,
+                            ld,
+                            r32,
+                            s_nodes[c],
+                            s_lvls[c],
+                            counts,
+                        )
+                    else:
+                        _njit_count_a_range_d0(
+                            q0,
+                            q1,
+                            queries,
+                            points,
+                            boxes,
+                            split_axes,
+                            split_values,
+                            n,
+                            m,
+                            boxed,
+                            buckets,
+                            bd,
+                            ld,
+                            radii,
+                            s_nodes[c],
+                            s_lvls[c],
+                            counts,
+                        )
+            return counts
+
+        sn = np.empty(_STACK_DEPTH, dtype=np.int32)
+        sl = np.empty(_STACK_DEPTH, dtype=np.int32)
+        if is_scalar:
+            _njit_count_s_range_d0(
+                0,
+                n_q,
                 queries,
                 points,
-                ids,
                 boxes,
                 split_axes,
                 split_values,
-                radii,
-                offsets,
-                out_ids,
-                out_d2,
-                write_d2,
-                order,
-                nc,
-                dim3,
+                n,
+                m,
+                boxed,
+                buckets,
+                bd,
+                ld,
+                r32,
+                sn,
+                sl,
+                counts,
             )
         else:
-            _njit_fill_a_ser(
+            _njit_count_a_range_d0(
+                0,
+                n_q,
                 queries,
                 points,
-                ids,
                 boxes,
                 split_axes,
                 split_values,
+                n,
+                m,
+                boxed,
+                buckets,
+                bd,
+                ld,
                 radii,
-                offsets,
-                out_ids,
-                out_d2,
-                write_d2,
-                order,
-                dim3,
+                sn,
+                sl,
+                counts,
             )
-    return offsets, out_ids, out_d2, counts
+        return counts
+
+    return _counts
+
+
+@cache
+def njit_radius_fill_kernel(is_scalar: bool, order_code: int, write_d2: bool):
+    """Return cached nopython radius-fill kernel specialized on sort & distance.
+
+    When ``order_code >= 0``, dead sort routines and unused distance paths are
+    pruned at compile time; ``order_code == -1`` falls back to runtime ``order``.
+    """
+    use_const_order = order_code >= 0
+
+    @njit(parallel=True, cache=True)
+    def _fill(
+        points,
+        ids,
+        boxes,
+        split_axes,
+        split_values,
+        queries,
+        radii,
+        counts,
+        order_dyn,
+    ):
+        n_q, n, m = queries.shape[0], points.shape[0], points.shape[1]
+        if n_q == 0:
+            return (
+                np.zeros(1, dtype=np.int64),
+                np.empty(0, dtype=np.int32),
+                np.empty(0, dtype=np.float32),
+            )
+        offsets, total = _prefix_sum_offsets(counts)
+        if total < 0:
+            raise OverflowError("radius search returned more than 2**63 - 2 matches")
+        out_ids = np.empty(total, dtype=np.int32)
+        out_d2 = np.empty(total if write_d2 else 0, dtype=np.float32)
+        if total == 0:
+            return offsets, out_ids, out_d2
+
+        ld, bd = leaf_depth(n), bucket_depth(n)
+        boxed, buckets = np.int32(2 << ld), np.int32(1 << bd)
+        r32 = np.float32(radii) if is_scalar else np.float32(0.0)
+        need_local = (
+            (not write_d2 and order_code == ORDER_DISTANCE)
+            if use_const_order
+            else (not write_d2 and order_dyn == ORDER_DISTANCE)
+        )
+        max_row = _max_row_len(offsets) if need_local else np.int64(1)
+        if n_q >= _SERIAL_MAX_QUERIES:
+            nc = n_q if n_q < _NJIT_MAX_CHUNKS else _NJIT_MAX_CHUNKS
+            s_nodes = np.empty((nc, _STACK_STRIDE), dtype=np.int32)
+            s_lvls = np.empty((nc, _STACK_STRIDE), dtype=np.int32)
+            t_local = np.empty((nc, max_row + _F32_PAD), dtype=np.float32)
+            if m == 3:
+                for c in prange(nc):
+                    q0 = (c * n_q) // nc
+                    q1 = ((c + 1) * n_q) // nc
+                    sn = s_nodes[c]
+                    sl = s_lvls[c]
+                    ld2 = t_local[c]
+                    for q in range(q0, q1):
+                        s0 = offsets[q]
+                        s1 = offsets[q + 1]
+                        if s0 < s1:
+                            rq = r32 if is_scalar else radii[q]
+                            if use_const_order:
+                                _fill_one(
+                                    queries,
+                                    q,
+                                    points,
+                                    ids,
+                                    boxes,
+                                    split_axes,
+                                    split_values,
+                                    n,
+                                    m,
+                                    boxed,
+                                    buckets,
+                                    bd,
+                                    ld,
+                                    rq,
+                                    s0,
+                                    s1,
+                                    sn,
+                                    sl,
+                                    ld2,
+                                    out_ids,
+                                    out_d2,
+                                    write_d2,
+                                    order_code,
+                                    3,
+                                )
+                            else:
+                                _fill_one(
+                                    queries,
+                                    q,
+                                    points,
+                                    ids,
+                                    boxes,
+                                    split_axes,
+                                    split_values,
+                                    n,
+                                    m,
+                                    boxed,
+                                    buckets,
+                                    bd,
+                                    ld,
+                                    rq,
+                                    s0,
+                                    s1,
+                                    sn,
+                                    sl,
+                                    ld2,
+                                    out_ids,
+                                    out_d2,
+                                    write_d2,
+                                    order_dyn,
+                                    3,
+                                )
+            else:
+                for c in prange(nc):
+                    q0 = (c * n_q) // nc
+                    q1 = ((c + 1) * n_q) // nc
+                    sn = s_nodes[c]
+                    sl = s_lvls[c]
+                    ld2 = t_local[c]
+                    for q in range(q0, q1):
+                        s0 = offsets[q]
+                        s1 = offsets[q + 1]
+                        if s0 < s1:
+                            rq = r32 if is_scalar else radii[q]
+                            if use_const_order:
+                                _fill_one(
+                                    queries,
+                                    q,
+                                    points,
+                                    ids,
+                                    boxes,
+                                    split_axes,
+                                    split_values,
+                                    n,
+                                    m,
+                                    boxed,
+                                    buckets,
+                                    bd,
+                                    ld,
+                                    rq,
+                                    s0,
+                                    s1,
+                                    sn,
+                                    sl,
+                                    ld2,
+                                    out_ids,
+                                    out_d2,
+                                    write_d2,
+                                    order_code,
+                                    0,
+                                )
+                            else:
+                                _fill_one(
+                                    queries,
+                                    q,
+                                    points,
+                                    ids,
+                                    boxes,
+                                    split_axes,
+                                    split_values,
+                                    n,
+                                    m,
+                                    boxed,
+                                    buckets,
+                                    bd,
+                                    ld,
+                                    rq,
+                                    s0,
+                                    s1,
+                                    sn,
+                                    sl,
+                                    ld2,
+                                    out_ids,
+                                    out_d2,
+                                    write_d2,
+                                    order_dyn,
+                                    0,
+                                )
+            return offsets, out_ids, out_d2
+
+        sn = np.empty(_STACK_DEPTH, dtype=np.int32)
+        sl = np.empty(_STACK_DEPTH, dtype=np.int32)
+        ld2 = np.empty(max_row, dtype=np.float32)
+        for q in range(n_q):
+            s0 = offsets[q]
+            s1 = offsets[q + 1]
+            if s0 < s1:
+                rq = r32 if is_scalar else radii[q]
+                if use_const_order:
+                    _fill_one(
+                        queries,
+                        q,
+                        points,
+                        ids,
+                        boxes,
+                        split_axes,
+                        split_values,
+                        n,
+                        m,
+                        boxed,
+                        buckets,
+                        bd,
+                        ld,
+                        rq,
+                        s0,
+                        s1,
+                        sn,
+                        sl,
+                        ld2,
+                        out_ids,
+                        out_d2,
+                        write_d2,
+                        order_code,
+                        0,
+                    )
+                else:
+                    _fill_one(
+                        queries,
+                        q,
+                        points,
+                        ids,
+                        boxes,
+                        split_axes,
+                        split_values,
+                        n,
+                        m,
+                        boxed,
+                        buckets,
+                        bd,
+                        ld,
+                        rq,
+                        s0,
+                        s1,
+                        sn,
+                        sl,
+                        ld2,
+                        out_ids,
+                        out_d2,
+                        write_d2,
+                        order_dyn,
+                        0,
+                    )
+        return offsets, out_ids, out_d2
+
+    return _fill
 
 
 __all__ = [
     "ORDER_DISTANCE",
     "ORDER_INDEX",
     "ORDER_NONE",
+    "njit_knn_kernel",
+    "njit_radius_counts_kernel",
+    "njit_radius_fill_kernel",
     "query_cpu",
-    "query_cpu_njit",
-    "radius_counts_array_njit",
     "radius_counts_cpu",
-    "radius_counts_scalar_njit",
-    "radius_rows_array_njit",
     "radius_rows_cpu",
-    "radius_rows_scalar_njit",
 ]
