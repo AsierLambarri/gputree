@@ -1,5 +1,89 @@
 # Changelog
 
+## 0.11.0 (2026-12-23)
+
+Zero-compromise CPU, GPU, memory, and compile-time optimization release (strict
+Pareto improvements across all 26 CPU/GPU speed, peak RSS, and peak VRAM
+benchmarks, with zero public API changes).
+
+### Performance — CPU (`cpuKDTree`)
+
+- **Zero-ping-pong in-place parallel CPU builder (`_cpu_build.py`):** Replaced
+  the multi-pass ping-pong indirect builder with a read-only root-box scan,
+  1-pass sample-bracketed exact median selection (with compact 32-bit radix
+  fallback), Level-0 direct scatter (`source -> (packed, ids)`), Levels 1–3
+  in-place parallel block-swap partitioning, and L2-balanced branchless
+  BlockQuickSelect subtrees with 3-way Dutch National Flag duplicate fallback
+  and zero `NRT_MemInfo_alloc` inside `prange`. Dropped permanent SoA
+  `_lower`/`_upper` storage in favor of single-copy AoS `boxes` `(2*leaves, 2, m)`.
+  - `1M × 3D` build: **25.4 → 18.3 ms** (**1.39×**, **6.5× faster than
+    numba-kdtree**); peak RSS **376 → 208 MB** (**1.81× smaller**).
+  - `10M × 3D` build: **404 → 279 ms** (**1.45×**, **5.8× faster than
+    numba-kdtree**, **14.0× faster than scipy**).
+- **2-level L2-local cell-batched CPU traversal (`_cpu_search.py`):** Added
+  hierarchical query-cell routing, SoA candidate buffering with hoisted
+  per-cell index sorting (2D/3D), per-leaf box-pruned AVX2 leaf scans (6D),
+  own-leaf SoA warm-start k-NN, hoisted 512B-padded scratch (zero per-iteration
+  allocations), and in-place 1-pass radius compaction + `resize`:
+  - `1M × 3D` `query_length` (~32 hits): **104.5 → 35.9 ms** (**2.91×**), peak
+    RSS **367 → 215 MB** (**1.70× smaller**).
+  - `500k × 3D` dense self-radius (~150 hits): **305 → 105 ms** (**2.92×**),
+    peak RSS **617 → 470 MB** (**1.31× smaller**).
+  - `1M × 3D` `k = 16`: **117.6 → 94.2 ms** (**1.25×**, **3.6× faster than
+    numba-kdtree**); `1M × 6D` `k = 16`: **767 → 503 ms** (**1.52×**, **3.0×
+    faster than numba-kdtree**).
+  - `1M × 3D` radius (`sort=distance, return_distance=True`): **290 → 155 ms**
+    (**1.87×**); unsorted/index-sorted peak RSS cut **1.87×–1.99×** (`654 →
+    349 MB` in 3D, `720 → 361 MB` in 6D).
+
+### Performance — GPU (`gpuKDTree`)
+
+- **3-stream ring pipeline with stream-ordered VRAM release (`_pipeline.py`,
+  `_engine.py`, `_radius_search.py`):** Cycled large host-query chunks across a
+  3-stream non-blocking ring (`RING_STREAMS = 3`) with immediate async
+  `close_on_stream` recycling, cutting host-query peak VRAM by **3.0×–14.7×**
+  while preserving full H2D/compute/D2H overlap:
+  - `1M × 3D` `k = 16` host VRAM: **154 → 36.3 MB** (**4.25× smaller**).
+  - `500k × 3D` dense self-radius (`~150 hits`, sorted) host VRAM: **846 →
+    57.5 MB** (**14.7× smaller**) and **54.8 → 34.7 ms** (**1.58× faster**).
+- **In-place 32-bit CSR index sort & hybrid register warp bitonic sort
+  (`_results.py`):** Index-sorted radius searches without distances now sort
+  `indices` in place via `sort_indices` (zero `int64` key allocation), and both
+  `sort_indices` and `sort_keys` execute initial 32-wide sorts and trailing
+  5-step merges in warp registers (`local_ops = 0`):
+  - `500k × 3D` dense device CSR (`sort=index`): **52.1 → 25.5 ms** (**2.05×
+    faster**), VRAM **840 → 291 MB** (**2.89× smaller**).
+- **Density-aware radius walks & warp traversal upgrades (`_search.py`,
+  `_warp_search.py`, `_radius_search.py`):** Cached root bounding-box
+  log-volume during build (zero extra syncs/VRAM) to dispatch dense light-tree
+  radius counts (`expected_hits >= 40`) and fills (`mean_hits >= 16`) onto the
+  warp walk, enabled coarse (~2×) warp leaves in `<= 4D` above 64 hits, and
+  added float32 `cull` pre-filtering in `_insert_leaf` / `_insert_leaf_64`:
+  - `500k × 3D` dense device CSR (unsorted): **42.8 → 20.0 ms** (**2.14×
+    faster**); `10M × 3D` device total vs C++ `cudaKDTree`: **8.0× faster**
+    (`104 ms` vs `830 ms`).
+- **Leaner GPU tree builds (`_build.py`):** Packed chunk-local scan counts into
+  `uint32` and deferred ping-pong buffer allocation until level 1 while
+  releasing owned uploaded `source` immediately after level 0 (`5M × 3D` build
+  VRAM **281 → 187 MB**, **1.50× smaller**; **30.5 → 29.0 ms**).
+
+### Startup, compile times & code quality
+
+- **True lazy CUDA registration (`_jit.py`):** Deferred `numba_cuda_mlir`
+  loading until GPU code is actually invoked, cutting `import gputree` from
+  **0.395 → 0.107 s** (**3.69× faster**) and base RSS from **244 → 102 MB**
+  (**2.40× smaller**).
+- **Faster cold and warm JIT compilation:** Scalar-only `@cache` factories
+  (100% warm disk-cache hits), compact serial radix fallback, and consolidated
+  parallel subtree builders cut `cpuKDTree` cold start **23.8 → 18.4 s**
+  (**1.29×**), warm start **0.596 → 0.307 s** (**1.94×**), cold `@njit`
+  end-to-end **68.5 → 44.4 s** (**1.54×**), and warm `@njit` **12.8 → 7.5 s**
+  (**1.70×**).
+- **Compiler-verified code hardening:** Eliminated all bare `while True:` loops
+  across `src/gputree/`, removed dead helpers/constants, and verified zero
+  `NRT_MemInfo_alloc` in CPU `prange` gufuncs and zero `malloc` / `.extern
+  .shared` / local-memory spills in PTX across all modified CUDA kernels.
+
 ## 0.10.1 (2026-12-11)
 
 ### Changed

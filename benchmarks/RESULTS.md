@@ -1,5 +1,97 @@
 # Benchmark results
 
+## 0.11.0
+
+NVIDIA GeForce RTX 4060 (driver 580.178.04, CUDA 13.5 runtime, 8 GiB), 24-thread
+CPU, Python 3.15.2, NumPy 2.5.5, Numba 0.68.1, `numba-cuda-mlir` 0.6.1 (`lto=True`),
+`cuda-core` 1.3.1, uniform float32 points, warmed medians in ms.
+
+### Against CPU libraries and cudaKDTree (1,048,576 queries, k = 16, ~32 radius matches)
+
+Reproduced with `NUMBA_NUM_THREADS=24 OMP_NUM_THREADS=24 python benchmarks/compare.py`
+(`cudaKDTree` GPU-resident reference timings are from the same RTX 4060 host):
+
+| Points | Library | Build | k-NN, k = 16 | Radius | Total |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 100,000 × 3D | **gpuKDTree (NumPy)** | **0.89** | **16.6** | **28.9** | **46.3** |
+|  | **gpuKDTree (device)** | **0.79** | **14.6** | **23.0** | **38.4** |
+|  | cudaKDTree (device) | 3.5 | 14.6 | 29.7 | 47.8 (1.2×) |
+|  | **cpuKDTree (24T)** | **3.35** | **95.3** | **93.3** | **192 (4.1×)** |
+|  | numba-kdtree (24T) | 9.81 | 199 | 384 | 593 (13×) |
+|  | scipy cKDTree (24T) | 17.0 | 155 | 1,201 | 1,374 (30×) |
+| 1,048,576 × 3D | **gpuKDTree (NumPy)** | **5.30** | **17.8** | **33.0** | **56.1** |
+|  | **gpuKDTree (device)** | **4.16** | **15.9** | **27.9** | **48.0** |
+|  | cudaKDTree (device) | 52.9 | 15.4 | 32.2 | 101 (2.1×) |
+|  | **cpuKDTree (24T)** | **20.2** | **93.4** | **116** | **230 (4.1×)** |
+|  | numba-kdtree (24T) | 130 | 334 | 578 | 1,042 (19×) |
+|  | scipy cKDTree (24T) | 238 | 261 | 1,441 | 1,940 (35×) |
+| 10,000,000 × 3D | **gpuKDTree (NumPy)** | **60.9** | **21.1** | **41.1** | **123** |
+|  | **gpuKDTree (device)** | **50.1** | **18.2** | **35.6** | **104** |
+|  | cudaKDTree (device) | 671 | 52.4 | 106 | 830 (8.0×) |
+|  | **cpuKDTree (24T)** | **279** | **151** | **275** | **705 (5.7×)** |
+|  | numba-kdtree (24T) | 1,617 | 473 | 827 | 2,917 (24×) |
+|  | scipy cKDTree (24T) | 3,905 | 469 | 1,725 | 6,099 (50×) |
+| 1,048,576 × 6D | **gpuKDTree (NumPy)** | **9.03** | **99.4** | **197** | **306** |
+|  | **gpuKDTree (device)** | **6.53** | **94.9** | **190** | **292** |
+|  | cudaKDTree (device) | 225 | 371 | 665 | 1,261 (4.3×) |
+|  | **cpuKDTree (24T)** | **27.2** | **734** | **986** | **1,746 (5.7×)** |
+|  | numba-kdtree (24T) | 129 | 2,172 | 4,049 | 6,350 (21×) |
+|  | scipy cKDTree (24T) | 288 | 2,605 | 4,442 | 7,335 (24×) |
+
+### `cpuKDTree` speedups vs `numba-kdtree` and `scipy` (24 threads)
+
+| Points | Build vs nk / scipy | k-NN vs nk / scipy | Radius vs nk / scipy | Total vs nk / scipy |
+| --- | --- | --- | --- | --- |
+| 100,000 × 3D | **2.93×** / 5.07× | **2.09×** / 1.63× | **4.11×** / 12.9× | **3.09×** / 7.15× |
+| 1,048,576 × 3D | **6.45×** / 11.8× | **3.58×** / 2.80× | **4.96×** / 12.4× | **4.53×** / 8.43× |
+| 10,000,000 × 3D | **5.79×** / 14.0× | **3.14×** / 3.11× | **3.01×** / 6.27× | **4.14×** / 8.65× |
+| 1,048,576 × 6D | **4.74×** / 10.6× | **2.96×** / 3.55× | **4.11×** / 4.51× | **3.64×** / 4.20× |
+
+### `0.10.1` vs `0.11.0`: speed, peak RSS (`VmHWM`) and peak GPU pool VRAM
+
+Each case measured in a fresh isolated subprocess (`VmHWM` for CPU RSS,
+`CU_MEMPOOL_ATTR_USED_MEM_HIGH` for GPU VRAM pool high-water mark):
+
+| Case | `0.10.1` ms | `0.11.0` ms | Speedup | `0.10.1` Mem | `0.11.0` Mem | Mem Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cpu:build:1M×3D` | 25.41 | 18.32 | **1.39×** | 376.2 MB RSS | 207.9 MB RSS | **1.81×** |
+| `cpu:build:1M×6D` | 33.99 | 24.57 | **1.38×** | 427.5 MB RSS | 243.2 MB RSS | **1.76×** |
+| `cpu:build:5M×3D` | 146.09 | 106.20 | **1.38×** | 635.8 MB RSS | 374.3 MB RSS | **1.70×** |
+| `cpu:knn:1M×3D k=1` | 29.84 | 24.03 | **1.24×** | 374.9 MB RSS | 223.3 MB RSS | **1.68×** |
+| `cpu:knn:1M×3D k=16` | 117.56 | 94.20 | **1.25×** | 489.4 MB RSS | 338.4 MB RSS | **1.45×** |
+| `cpu:knn:1M×6D k=16` | 767.32 | 503.31 | **1.52×** | 531.1 MB RSS | 374.3 MB RSS | **1.42×** |
+| `cpu:count:1M×3D hits=32` | 104.52 | 35.90 | **2.91×** | 367.1 MB RSS | 215.4 MB RSS | **1.70×** |
+| `cpu:radius:1M×3D hits=32 none` | 123.26 | 106.38 | **1.16×** | 654.1 MB RSS | 348.9 MB RSS | **1.87×** |
+| `cpu:radius:1M×3D hits=32 index` | 156.06 | 137.55 | **1.13×** | 653.5 MB RSS | 349.0 MB RSS | **1.87×** |
+| `cpu:radius:1M×3D hits=32 dist+d2` | 289.57 | 155.05 | **1.87×** | 617.1 MB RSS | 468.6 MB RSS | **1.32×** |
+| `cpu:radius:500k×3D hits=150 self` | 305.02 | 104.60 | **2.92×** | 617.4 MB RSS | 470.1 MB RSS | **1.31×** |
+| `cpu:radius:1M×6D hits=32 none` | 998.99 | 897.47 | **1.11×** | 719.5 MB RSS | 361.1 MB RSS | **1.99×** |
+| `gpu:build:1M×3D` | 4.67 | 4.48 | **1.04×** | 55.2 MB VRAM | 36.3 MB VRAM | **1.52×** |
+| `gpu:build:5M×3D` | 30.52 | 28.95 | **1.05×** | 281.0 MB VRAM | 187.2 MB VRAM | **1.50×** |
+| `gpu:knn:1M×3D k=16` | 16.92 | 16.52 | **1.02×** | 154.3 MB VRAM | 36.3 MB VRAM | **4.25×** |
+| `gpu:knn:1M×6D k=16` | 91.15 | 91.19 | 1.00× | 178.0 MB VRAM | 60.0 MB VRAM | **2.97×** |
+| `gpu:radius:1M×3D hits=32 none` | 30.73 | 29.02 | **1.06×** | 159.3 MB VRAM | 51.0 MB VRAM | **3.12×** |
+| `gpu:radius:1M×3D hits=32 index` | 34.77 | 30.84 | **1.13×** | 401.5 MB VRAM | 51.5 MB VRAM | **7.80×** |
+| `gpu:radius:500k×3D hits=150 none` | 46.22 | 33.74 | **1.37×** | 294.6 MB VRAM | 57.3 MB VRAM | **5.14×** |
+| `gpu:radius:500k×3D hits=150 index` | 54.78 | 34.65 | **1.58×** | 845.9 MB VRAM | 57.5 MB VRAM | **14.7×** |
+| `gpu_dev:build:1M×3D` | 3.67 | 3.51 | **1.05×** | 43.7 MB VRAM | 36.3 MB VRAM | **1.20×** |
+| `gpu_dev:knn:1M×3D k=16` | 15.17 | 14.76 | **1.03×** | 142.9 MB VRAM | 142.9 MB VRAM | 1.00× |
+| `gpu_dev:radius:1M×3D hits=32 none` | 28.56 | 24.41 | **1.17×** | 147.9 MB VRAM | 147.9 MB VRAM | 1.00× |
+| `gpu_dev:radius:1M×3D hits=32 index` | 30.90 | 25.98 | **1.19×** | 390.6 MB VRAM | 151.7 MB VRAM | **2.57×** |
+| `gpu_dev:radius:500k×3D hits=150 none` | 42.80 | 20.01 | **2.14×** | 289.1 MB VRAM | 289.1 MB VRAM | 1.00× |
+| `gpu_dev:radius:500k×3D hits=150 index` | 52.12 | 25.45 | **2.05×** | 840.3 MB VRAM | 290.9 MB VRAM | **2.89×** |
+
+### Startup and compile times (`0.10.1` vs `0.11.0`, clean `NUMBA_CACHE_DIR`)
+
+| Metric | `0.10.1` | `0.11.0` | Speedup |
+| --- | ---: | ---: | ---: |
+| `import gputree` (warm) | 0.395 s | 0.107 s | **3.69×** |
+| `cpuKDTree` cold (import + build + k-NN + radius) | 23.81 s | 18.45 s | **1.29×** |
+| `cpuKDTree` warm (import + build + k-NN + radius) | 0.596 s | 0.307 s | **1.94×** |
+| `@njit` end-to-end cold | 68.51 s | 44.44 s | **1.54×** |
+| `@njit` end-to-end warm | 12.80 s | 7.51 s | **1.70×** |
+| `gpuKDTree` cold / warm | 28.60 s / 0.544 s | 28.54 s / 0.542 s | 1.00× |
+
 ## 0.10.0
 
 NVIDIA GeForce RTX 4060 (driver 580.178.04, CUDA 13.5 runtime, 8 GiB), 24-thread

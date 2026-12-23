@@ -22,12 +22,12 @@ traversal logic and float32 FMA arithmetic.
 | Module | Role |
 | --- | --- |
 | `kd_tree.py`, `sklearn.py` | Public tree classes (`gpuKDTree` / `KDTree`, `cpuKDTree`, and their `gputree.sklearn` counterparts). Validate inputs, dispatch to GPU `Engine` or CPU kernels, and provide zero-rebuild `to_gpu()` / `to_cpu()`. |
-| `_cpu_build.py`, `_cpu_search.py` | Parallel `@numba.njit(parallel=True)` CPU engine: top-level radix histogram selection + L2-resident indirect subtree introselect, AoS bounding-box packing, zero-malloc chunked k-NN, and sample-sized 1-pass chunked radius search. |
+| `_cpu_build.py`, `_cpu_search.py` | Parallel `@numba.njit(parallel=True)` CPU engine: zero-ping-pong in-place parallel builder (sample-bracketed median + L2-balanced BlockQuickSelect subtrees + single-copy AoS boxes), 2-level L2-local cell-batched k-NN/count/radius traversals with SoA candidate buffering (2D/3D) and box-pruned AVX2 leaf scans (6D), hoisted padded scratch, and in-place 1-pass radius compaction. |
 | `cuda.py` | Public CUDA API: device-resident batches (`device_query`, `device_query_radius`, `device_query_length`), device functions, `DeviceView`, `build_block`, `build_block_into`, `leaf_count`, `bucket_count`. |
 | `_validation.py` | Input validation, float32 normalization, device-array checks and overlap verification. |
 | `_engine.py` | `Engine`: owns the `BoxTree`, stream readiness, buffer retention, derived device/host caches, k-NN dispatch and pickling. |
-| `_radius_search.py`, `_results.py` | Radius counts, rows and CSR results (`RadiusSearchMixin`), plus segmented GPU row sorting (`sort_keys`). |
-| `_pipeline.py` | Splits large host batches into concurrent non-blocking stream chunks (`Pipeline`). |
+| `_radius_search.py`, `_results.py` | Radius counts, rows and CSR results (`RadiusSearchMixin`), plus segmented GPU row sorting (in-place 32-bit `sort_indices` and 64-bit `sort_keys` with hybrid register + shared-memory warp bitonic networks). |
+| `_pipeline.py` | Splits large host batches into chunks cycled across a 3-stream non-blocking ring (`Pipeline`, `RING_STREAMS = 3`). |
 | `_rows.py` | `Rows`, the `(n,)` sequence of variable-length 1-D NumPy views, and its `@njit` extension type. |
 | `_stack_search.py` | One-thread-per-query traversals (stack, stack-free, CCT) and result objects ported from cudaKDTree (Apache-2.0; see `NOTICE`), reused by device functions. |
 | `_warp_search.py` | One-warp-per-query CCT traversal, warp min-reduction (`k = 1`), register bitonic k-NN (`k <= 64`) and ballot radius visitors. |
@@ -130,14 +130,17 @@ flowchart LR
      median rank, skipping leading bits shared by the node's box. Launching a
      fixed 4 rounds (for float32) avoids host synchronization.
    - *Partition (`_classify` → `inclusive_scan` → `_scatter`):* `_classify`
-     transposes `(less, equal)` flags through shared memory into a single
-     coalesced global write per chunk. After an inclusive prefix sum over chunk
-     totals, `_scatter` moves points and ids stably into the ping-pong buffer,
-     records `split_values`, and fuses per-chunk child bounding-box partials
-     directly into the same pass so points are never re-read. `_finish_level`
-     combines those partials into `lower`, `upper`, `split_axes`, and the next
-     level's selection state. At `level == 0`, original ids are synthesized as
-     `row` directly without an extra `arange` kernel.
+     packs chunk-local `(less, equal)` counts into a single `uint32` and
+     transposes flags through shared memory into a coalesced global write per
+     chunk. After an inclusive prefix sum over chunk totals, `_scatter` moves
+     points and ids stably into the ping-pong buffer, records `split_values`,
+     and fuses per-chunk child bounding-box partials directly into the same
+     pass so points are never re-read. `_finish_level` combines those partials
+     into `lower`, `upper`, `split_axes`, and the next level's selection state.
+     At `level == 0`, original ids are synthesized as `row` directly without an
+     extra `arange` kernel, ping-pong buffer allocation is deferred until level
+     1, and internally uploaded `source` buffers are stream-closed immediately
+     after level 0.
 3. **Block subtrees (`<= 4,096` points) and warp buckets (`<= 64` points).**
    Once nodes shrink to at most 4,096 points, `_build_subtrees` finishes each
    subtree in one thread block using 5-bit digit selection and warp-ballot
@@ -184,10 +187,15 @@ Batched searches are split cleanly across three internal modules:
   `walk="auto"` (default), `"stack"`, or `"warp"` (`"warp"` supports `k <= 64`
   and all radius searches). `_search.select_walk` picks:
   - `"stack"` whenever `k > 64`;
-  - `"warp"` for small k-NN batches (`<= 4,096` queries) so all SMs stay busy;
+  - `"warp"` for small batches (`<= 4,096` queries, both k-NN and radius) so
+    all SMs stay busy;
   - `"warp"` on heavy trees (`m >= 5` or `n >= 2**21`) for `k > 1`, radius
-    searches, and 5D+ `k = 1` when `n >= 2**21` or `n_queries <= 16,384`;
-  - `"warp"` for `16 <= k <= 64` on light trees, and `"stack"` otherwise.
+    searches, all 6D+ `k = 1`, and 5D `k = 1` when `n >= 2**21` or
+    `n_queries <= 16,384`;
+  - `"warp"` on light trees for `8 <= k <= 64` in 3D/4D (`16 <= k <= 64` in
+    1D/2D), for radius counts when root-box volume estimates
+    `expected_hits >= 40`, and for radius fills when `mean_hits >= 16` (with
+    coarse ~2× warp leaves in `<= 4D` when hits `>= 64`); `"stack"` otherwise.
 
 **Arithmetic.** Every squared distance is computed in float32 using fused
 multiply-adds (`_arithmetic.coordinate_squared_distance`) and returned squared
@@ -197,19 +205,24 @@ norm (`p = 2`) is supported because generic Minkowski `pow` code adds 8–17
 registers to every search kernel.
 
 **Radius lists and GPU row sorting (`_radius_search.py`, `_results.py`).**
-Radius queries run a count pass, a warp-shuffle exclusive prefix sum, and a
-fill pass into CSR storage (specializing scalar `r` to avoid per-query global
-loads). When `return_sorted` is `True`/`"index"` or `"distance"`, the fill
-writes packed 64-bit `(index, squared_bits)` or `(squared_bits, index)` keys
-and `_results.sort_keys` sorts and unpacks every CSR row on the GPU without
-host synchronization:
+Radius queries run a count pass, a warp-shuffle exclusive prefix sum (`int64`
+offsets), and a fill pass into CSR storage (specializing scalar `r` to avoid
+per-query global loads). Index-sorted fills without distances write `int32`
+indices directly and sort in place via `_results.sort_indices` (zero `int64`
+key buffer). Distance-sorted fills and sorted fills with distances write packed
+64-bit `(index, squared_bits)` or `(squared_bits, index)` keys and
+`_results.sort_keys` sorts and unpacks every CSR row on the GPU without host
+synchronization. Both paths share a three-tier bitonic network with hybrid
+register + shared-memory warp sorting (initial 32-wide sorts and trailing
+5-step merges run in warp registers):
 
-- `<= 64` keys per row: sorted in warp registers (1–2 keys per lane) and
-  unpacked directly without shared memory;
-- `<= 256` keys: sorted by one warp in 2 KB of shared memory;
-- `> 256` keys: queued via an atomic counter for a fixed-grid block pass (in
-  shared memory up to 4,096 keys, in-place global bitonic sort beyond), skipped
-  entirely when total matches `<= 256`.
+- `<= 64` entries per row: sorted entirely in warp registers (1–2 entries per
+  lane);
+- `<= 512` (`int32`) or `<= 256` (`int64`) entries: sorted by one warp in 8 KB
+  shared memory with register-accelerated 32-element stages;
+- longer rows: queued via an atomic counter for a fixed-grid block pass (in
+  32 KB shared memory up to 8,192 `int32` / 4,096 `int64` entries, in-place
+  global bitonic sort beyond), skipped when total matches fit in the warp tier.
 
 ## Device functions
 
@@ -269,10 +282,11 @@ at the same speed.
   (`(allocated_ptr, aligned_ptr, offset, *shape, *element_strides)`) created at
   build time. Single-chunk host calls (`< 131,072` queries) bypass `Pipeline`
   and finish in one `download_many` stream sync.
-- **Multi-stream host pipelines (`_pipeline.py`).** Large host batches split
-  into up to 8 chunks of at least 65,536 queries on cached per-thread
-  non-blocking streams so uploads, searches, sorts, and pinned downloads
-  overlap across copy engines and SMs:
+- **Multi-stream host ring pipelines (`_pipeline.py`).** Large host batches
+  split into up to 8 chunks of at least 65,536 queries cycled across a 3-stream
+  non-blocking ring (`RING_STREAMS = 3`), releasing chunk buffers via
+  stream-ordered `close_on_stream` so uploads, searches, sorts, and pinned
+  downloads overlap while bounding live VRAM to 3 concurrent chunks:
 
 ```mermaid
 flowchart LR
@@ -297,7 +311,7 @@ flowchart LR
   pinned block's owner is attached as the NumPy array base and returned to the
   pool only after all views and copy events complete.
 - **Radius `Rows` and scikit-learn.** Host radius queries return `_rows.Rows`
-  (a flat C-contiguous array + int32 offsets; views created lazily on indexing,
+  (a flat C-contiguous array + `int64` offsets; views created lazily on indexing,
   unboxed natively in `@njit`). `gputree.sklearn.KDTree` requests sorted `Rows`
   and wraps them into an object array of views.
 - **Pickling.** Version-2 pickle state stores `(2, (points, indices, lower,
