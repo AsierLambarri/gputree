@@ -1,5 +1,75 @@
 # Changelog
 
+## 0.12.0 (2026-12-23)
+
+Compile-time, compile-RSS, warm GPU RSS, and multi-call pinned-memory hygiene
+release (strict Pareto parity or improvements across all 26 CPU/GPU speed, peak
+RSS, and peak VRAM benchmarks, with zero public API changes).
+
+### GPU compile time, compile RSS & warm GPU RSS
+
+- **Compact loop-based `_finish_buckets` networks (`_build.py`):** Replaced the
+  6-diamond unrolled 21-stage `_sort_slots` and `_block_extremes` chains with
+  compact register bitonic/shuffle loops (`local_ops = 0`, `malloc = 0`,
+  bit-identical output and identical build throughput):
+  - `_finish_buckets` cold compile: **17.59 → 1.40 s** (**12.6× faster**).
+  - `gpuKDTree` cold build: **22.34 → 7.17 s** (**3.12× faster**); cold total
+    **28.54 → 12.23 s** (**2.33× faster**).
+  - GPU cold compile peak RSS (`VmHWM`): **1,702 → 630 MB** (**2.70× smaller**,
+    **-1.07 GB**).
+- **Direct warm CUBIN loading & deferred MLIR overloads (`_launch.py`, `_jit.py`,
+  `_arithmetic.py`, `_build.py`, `_stack_search.py`, `_warp_search.py`,
+  `_engine.py`, `cuda.py`):** Deferred `numba_cuda_mlir.extending` overload
+  registration behind `register_cuda_hook` + lazy `cuda.py` PEP 562 exports and
+  loaded cached CUBINs directly via `cuModuleLoadData` + `cuModuleGetFunction`
+  on warm cache hits, bypassing `MLIRDispatcher.compile()` and
+  `_mlirDialectsLinalg.so` completely when warm:
+  - Warm GPU build: **0.276 → 0.152 s** (**1.82× faster**); warm GPU total
+    **0.542 → 0.414 s** (**1.31× faster**).
+  - Warm process host RSS (`VmHWM`) dropped by **-42 to -51 MB** across all 14
+    `gpu` and `gpu_dev` benchmarks (`413 → 371 MB`, `397 → 354 MB`,
+    `692 → 642 MB`).
+
+### CPU & `@njit` compile times
+
+- **Deduplicated CPU subtree runner (`_cpu_build.py`):** Unified the two
+  `prange` loops inside `_make_subtree_runner` into one bounded multi-pass
+  `prange` (preserving full `Literal[dim_tag]` specialization and runtime
+  throughput), replaced the nested binary searches in `_select_top_pivots` with
+  flat `n_nodes <= 8` scans, and removed the dead `_build_top_levels_inplace`
+  duplication:
+  - `cpuKDTree` cold build: **14.12 → 11.17 s** (**1.26× faster**); cold total
+    **18.45 → 15.47 s**.
+- **Lean native `@njit` kernels & compile-time parameter folding
+  (`_cpu_build.py`, `_cpu_search.py`, `_numba_support.py`):** Consolidated
+  `build_tree_cpu_njit` onto one shared parallel/serial builder, replaced 10
+  monolithic `@njit` search functions with 3 scalar-only `@cache` factories
+  (`njit_knn_kernel`, `njit_radius_counts_kernel`, `njit_radius_fill_kernel`)
+  using out-of-line range workers, and added `prefer_literal=True` +
+  `inline="always"` compile-time validation of `p`, `eps`, `walk`, `k`, and
+  `return_sorted` (eliminating UTF-8 runtime string compilation and double
+  method compilation):
+  - `@njit` end-to-end cold compile: **44.44 → 15.68 s** (**2.83× faster**,
+    **4.37× vs `0.10.1`**); cold compile RSS **611 → 379 MB** (**1.61×
+    smaller**).
+  - `@njit` end-to-end warm compile: **7.51 → 3.30 s** (**2.28× faster**,
+    **3.88× vs `0.10.1`**).
+
+### Pinned host memory hygiene
+
+- **Direct `cuMemHostAlloc` / `cuMemFreeHost` LRU `PinnedPool` (`_pinned.py`):**
+  Replaced `numba_cuda_mlir.cuda.pinned_array` (which retained evicted host
+  pages in Linux RSS after GC) with portable CUDA driver `cuMemHostAlloc` /
+  `cuMemFreeHost` allocations, tightened size-class rounding from 1/16th to
+  1/64th (4 KiB page-aligned) with up to 12.5% slack reuse, lowered the idle
+  cache ceiling from 512 MiB to 320 MiB, and proactively evicted stale LRU
+  blocks before allocating new pinned blocks:
+  - Multi-call GPU workflow (`k-NN 1M` → `radius 500k×150` → `radius 1M×32`):
+    live RSS **910 → 502 MB** (**-408 MB**) and peak HWM **917 → 669 MB**
+    (**-248 MB**) with **0.0% repeated-call speed loss**.
+  - Single-call dense radius (`500k × 3D`, ~150 hits) peak HWM cut an extra
+    **-8 MB** (`650 → 642 MB`, **-51 MB vs `0.11.0`**).
+
 ## 0.11.0 (2026-12-23)
 
 Zero-compromise CPU, GPU, memory, and compile-time optimization release (strict

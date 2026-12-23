@@ -37,19 +37,23 @@ traversal logic and float32 FMA arithmetic.
 | `_build.py` | GPU construction: fused bounding-box/finiteness check, top-level digit selection, block subtrees, warp bucket splits, `build_block` and `build_block_into`. |
 | `_arithmetic.py` | Squared Euclidean distance with matching FMA semantics on CPU and GPU. |
 | `_device.py` | `cuda.core` device/context/stream helpers, stream-ordered allocations, events and host/device copies. |
-| `_pinned.py` | `PinnedPool` allocator and batched pinned downloads (`download`, `download_many`). |
-| `_launch.py` | Direct `cuda.core` kernel launcher (`launch`, `launch_kernel`) and pre-packed `LaunchArrays`. |
+| `_pinned.py` | `PinnedPool` allocator backed directly by portable `cuMemHostAlloc` / `cuMemFreeHost` (1/64th size classes, 12.5% slack reuse, LRU proactive eviction, 320 MiB idle cache ceiling) and batched pinned downloads (`download`, `download_many`). |
+| `_launch.py` | Direct `cuda.core` kernel launcher (`launch`, `launch_kernel`), warm direct CUBIN loader (`cuModuleLoadData` + `cuModuleGetFunction`, bypassing MLIR/Linalg compiler imports on cache hits), and pre-packed `LaunchArrays`. |
 | `_primitives.py` | Small GPU array utilities: zeros, fills, contiguous float32 conversion, row scatter and warp-shuffle prefix scans. |
 | `_numba_support.py`, `_cuda_support.py` | `@njit` boxing/overloads for `KDTree` and the `@cuda.jit(extensions=[tree_argument])` launch hook. |
 | `_jit.py`, `_adapter.py`, `_tree.py` | Dual CPU/GPU `@jitable` helper, shared `TreeAdapter` base class, and version-1 pickle compatibility shim. |
 
 Code shared between CPU and GPU (such as the box-tree index helpers in
 `_box_tree.py` and the squared distance in `_arithmetic.py`) is written once as
-plain Python and decorated with `_jit.jitable`, which installs both a CPU Numba
-overload and a `numba-cuda-mlir` GPU overload. Where CPU and GPU primitives
-must differ (such as fused multiply-add), target-specific overloads are
-registered. `_jit.register_namedtuple` also registers MLIR lowering for
-constructing `DeviceView` subclasses inside kernels.
+plain Python and decorated with `_jit.jitable`, which installs a CPU Numba
+overload immediately and defers `numba-cuda-mlir` overload registration behind
+`_jit.register_cuda_hook` / `_jit.ensure_cuda_registered()`. Combined with
+direct warm CUBIN loading in `_launch.py` (`cuModuleLoadData` +
+`cuModuleGetFunction`), warm GPU processes skip importing
+`numba_cuda_mlir.extending`, `numba_cuda_mlir.lowering`, and
+`_mlirDialectsLinalg.so` entirely until a cold compile or custom `@cuda.jit`
+device function is needed. `_jit.register_namedtuple` registers MLIR lowering
+for constructing `DeviceView` subclasses inside kernels.
 
 ## The box tree
 
@@ -147,8 +151,10 @@ flowchart LR
    stable partitions over 16-bit row indices (gathering coordinates into the
    final row-major layout once at the end). Finally, `_finish_buckets` assigns
    one warp per leaf (two points per lane) to compute the last three split
-   levels via register bitonic networks and permute each bucket back into
-   ascending original-index order.
+   levels via compact loop-based register bitonic/shuffle networks (`local_ops
+   = 0`, keeping MLIR IR compact for 12.6× faster cold compilation and 2.7×
+   lower compile RSS) and permute each bucket back into ascending
+   original-index order.
 
 `build_tree_host` in `_box_tree.py` implements the identical split rule on the
 CPU and produces bit-identical arrays (verified by tests and used to upgrade
@@ -307,9 +313,12 @@ flowchart LR
 ```
 
   Every chunk holds its device buffers until its stream synchronizes (including
-  on exceptions). Large host outputs come from `_pinned.PinnedPool`; each
-  pinned block's owner is attached as the NumPy array base and returned to the
-  pool only after all views and copy events complete.
+  on exceptions). Large host outputs come from `_pinned.PinnedPool`, backed
+  directly by portable `cuMemHostAlloc` / `cuMemFreeHost` (avoiding
+  `numba-cuda-mlir` deferred pinned-page retention) with 1/64th page-aligned
+  size classes, up to 12.5% slack reuse, and proactive LRU eviction capped at
+  320 MiB idle; each pinned block's owner is attached as the NumPy array base
+  and returned to the pool only after all views and copy events complete.
 - **Radius `Rows` and scikit-learn.** Host radius queries return `_rows.Rows`
   (a flat C-contiguous array + `int64` offsets; views created lazily on indexing,
   unboxed natively in `@njit`). `gputree.sklearn.KDTree` requests sorted `Rows`
@@ -323,13 +332,24 @@ flowchart LR
 
 ## `@njit` callers
 
-`_numba_support.py` boxes a `KDTree` as an NRT-managed struct holding a
-reference to the Python tree and its integer `size`. `size` is read natively;
-construction, `data`, `idx`, `query`, `query_radius`, and `query_length` run
-through Numba object mode onto the GPU at full speed, with compile-time dtype
-and constant-argument checks. `Rows` unboxes natively to `(values, offsets)` so
-`len(rows)`, `rows[i]`, and `rows.counts` compile to direct slices and
-subtractions without entering Python.
+`_numba_support.py` supports both tree classes inside `@numba.njit`:
+
+- **`cpuKDTree`** unboxes its five host NumPy arrays and `size` directly into a
+  native `StructModel` and runs construction, `data`, `idx`, `size`, `query`,
+  `query_radius`, and `query_length` **100% natively in nopython mode** (zero
+  `objmode`). Overloads use `prefer_literal=True` and `inline="always"` to
+  validate constant `p`, `eps`, `walk`, and `return_sorted` at compile time
+  (avoiding UTF-8 runtime string compilation) and route to scalar-only `@cache`
+  specialized factories (`njit_knn_kernel`, `njit_radius_counts_kernel`,
+  `njit_radius_fill_kernel`) with shared out-of-line range workers.
+- **`gpuKDTree` (`KDTree`)** boxes an NRT-managed struct holding a reference to
+  the Python tree and its integer `size`. `size` is read natively; construction,
+  `data`, `idx`, `query`, `query_radius`, and `query_length` run through Numba
+  object mode onto the GPU at full speed, with compile-time dtype and
+  constant-argument checks.
+- **`Rows`** unboxes natively to `(values, offsets)` so `len(rows)`, `rows[i]`,
+  and `rows.counts` compile to direct slices and subtractions without entering
+  Python.
 
 ## Extending gputree
 
