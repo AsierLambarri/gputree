@@ -37,14 +37,11 @@ from ._device import (
     to_host,
     wait_for,
 )
-from ._jit import ensure_cuda_registered
 from ._pinned import download_many, host_empty
 from ._pipeline import Pipeline, chunk_count
 from ._primitives import scatter_rows
 from ._radius_search import RadiusSearchMixin
 from ._validation import FLOAT, INDEX, as_points, check_disjoint, check_output
-
-ensure_cuda_registered()
 
 PICKLE_VERSION = 2
 

@@ -17,12 +17,13 @@ registers. Leaves are scanned 32 points at a time:
 import math
 from functools import cache
 
-from numba_cuda_mlir import cuda, extending
+from numba_cuda_mlir import cuda
 from numba_cuda_mlir.cuda import libdevice
 from numba_cuda_mlir.numba_cuda.np.numpy_support import from_dtype
 from numba_cuda_mlir.types import float32, int32, int64, uint32
 
 from ._arithmetic import fused_multiply_add_in_type, narrow
+from ._jit import register_cuda_hook
 from ._stack_search import (
     LARGEST_KEY,
     MAX_OFFSETS,
@@ -582,73 +583,6 @@ def _run_warp_walk(
     raise NotImplementedError
 
 
-@extending.overload(
-    _run_warp_walk,
-    prefer_literal=True,
-    typing_registry=extending.typing_registry,
-)
-def _overload_warp_walk(
-    point,
-    lane,
-    points,
-    ids,
-    lower,
-    upper,
-    split_axes,
-    split_values,
-    leaves,
-    leaf_depth,
-    cull,
-    state,
-    parameter,
-    output,
-    dimensions,
-    visitor_id,
-):
-    walk = _make_warp_walk(
-        dimensions.literal_value,
-        point.dtype,
-        _WARP_VISITORS[visitor_id.literal_value],
-    )
-
-    def implementation(
-        point,
-        lane,
-        points,
-        ids,
-        lower,
-        upper,
-        split_axes,
-        split_values,
-        leaves,
-        leaf_depth,
-        cull,
-        state,
-        parameter,
-        output,
-        dimensions,
-        visitor_id,
-    ):
-        return walk(
-            point,
-            lane,
-            points,
-            ids,
-            lower,
-            upper,
-            split_axes,
-            split_values,
-            leaves,
-            leaf_depth,
-            cull,
-            state,
-            parameter,
-            output,
-        )
-
-    return implementation
-
-
 def _run_warp_fill_walk(
     point,
     lane,
@@ -672,35 +606,81 @@ def _run_warp_fill_walk(
     raise NotImplementedError
 
 
-@extending.overload(
-    _run_warp_fill_walk,
-    prefer_literal=True,
-    typing_registry=extending.typing_registry,
-)
-def _overload_warp_fill_walk(
-    point,
-    lane,
-    points,
-    ids,
-    lower,
-    upper,
-    split_axes,
-    split_values,
-    leaves,
-    leaf_depth,
-    cull,
-    slot,
-    squared_radius,
-    output,
-    distances,
-    dimensions,
-    layout_id,
-):
-    lid = layout_id.literal_value
-    walk = _make_warp_walk(dimensions.literal_value, point.dtype, _WARP_VISITORS[lid])
-    pack = _FILL_PACKS[lid]
+def _register_cuda_overloads(extending, _mlir_types):
+    """Lazily register warp-walk compile-time overloads on cold compilation."""
 
-    def implementation(
+    @extending.overload(
+        _run_warp_walk,
+        prefer_literal=True,
+        typing_registry=extending.typing_registry,
+    )
+    def _overload_warp_walk(
+        point,
+        lane,
+        points,
+        ids,
+        lower,
+        upper,
+        split_axes,
+        split_values,
+        leaves,
+        leaf_depth,
+        cull,
+        state,
+        parameter,
+        output,
+        dimensions,
+        visitor_id,
+    ):
+        walk = _make_warp_walk(
+            dimensions.literal_value,
+            point.dtype,
+            _WARP_VISITORS[visitor_id.literal_value],
+        )
+
+        def implementation(
+            point,
+            lane,
+            points,
+            ids,
+            lower,
+            upper,
+            split_axes,
+            split_values,
+            leaves,
+            leaf_depth,
+            cull,
+            state,
+            parameter,
+            output,
+            dimensions,
+            visitor_id,
+        ):
+            return walk(
+                point,
+                lane,
+                points,
+                ids,
+                lower,
+                upper,
+                split_axes,
+                split_values,
+                leaves,
+                leaf_depth,
+                cull,
+                state,
+                parameter,
+                output,
+            )
+
+        return implementation
+
+    @extending.overload(
+        _run_warp_fill_walk,
+        prefer_literal=True,
+        typing_registry=extending.typing_registry,
+    )
+    def _overload_warp_fill_walk(
         point,
         lane,
         points,
@@ -719,7 +699,13 @@ def _overload_warp_fill_walk(
         dimensions,
         layout_id,
     ):
-        return walk(
+        lid = layout_id.literal_value
+        walk = _make_warp_walk(
+            dimensions.literal_value, point.dtype, _WARP_VISITORS[lid]
+        )
+        pack = _FILL_PACKS[lid]
+
+        def implementation(
             point,
             lane,
             points,
@@ -733,10 +719,32 @@ def _overload_warp_fill_walk(
             cull,
             slot,
             squared_radius,
-            pack(output, distances),
-        )
+            output,
+            distances,
+            dimensions,
+            layout_id,
+        ):
+            return walk(
+                point,
+                lane,
+                points,
+                ids,
+                lower,
+                upper,
+                split_axes,
+                split_values,
+                leaves,
+                leaf_depth,
+                cull,
+                slot,
+                squared_radius,
+                pack(output, distances),
+            )
 
-    return implementation
+        return implementation
+
+
+register_cuda_hook(_register_cuda_overloads)
 
 
 @cache

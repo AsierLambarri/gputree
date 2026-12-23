@@ -18,9 +18,18 @@ from numba.core.extending import overload as cpu_overload
 _LOCK = threading.Lock()
 _JITABLE_FUNCTIONS: list[Any] = []
 _NAMEDTUPLES: list[type[Any]] = []
+_CUDA_HOOKS: list[Any] = []
 _CUDA_REGISTERED = False
 _MLIR_EXTENDING: Any = None
 _MLIR_TYPES: Any = None
+
+
+def register_cuda_hook(hook: Any) -> None:
+    """Register a ``hook(extending, types)`` callback to run on CUDA compilation."""
+    with _LOCK:
+        _CUDA_HOOKS.append(hook)
+        if _CUDA_REGISTERED:
+            hook(_MLIR_EXTENDING, _MLIR_TYPES)
 
 
 def _register_jitable_cuda(function: Any) -> None:
@@ -70,6 +79,8 @@ def ensure_cuda_registered() -> None:
             _register_jitable_cuda(fn)
         for cls in _NAMEDTUPLES:
             _register_namedtuple_cuda(cls)
+        for hook in _CUDA_HOOKS:
+            hook(_MLIR_EXTENDING, _MLIR_TYPES)
         if _NAMEDTUPLES:
             _MLIR_EXTENDING.refresh_registries(
                 typing=False, target=True, include_uninitialized_cuda=False

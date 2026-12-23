@@ -9,10 +9,12 @@ Numba-compiled CUDA kernels.
 import ctypes
 
 import cuda.core as core
+from cuda.bindings import driver
 from numba_cuda_mlir import types
 from numba_cuda_mlir.cuda import DeviceNDArray
 
-from ._device import context_key, numba_stream
+from ._device import _check, context_key, numba_stream
+from ._jit import ensure_cuda_registered
 
 BLOCK = 128
 """Default threads per block of the helper kernels."""
@@ -116,17 +118,9 @@ def _has_element_strides(array):
     return all(s % itemsize == 0 for s in array.strides)
 
 
-def _launch_layout(kernel, args):
-    """Compile ``kernel`` for ``args`` and return ``(handle, layout, compiled)``.
-
-    ``layout`` says how :func:`_flatten` passes every argument, or is None when
-    some argument must go through the dispatcher's own launch.
-    """
-    expanded = _expand(args)
-    compiled = kernel.compile(tuple(kernel.typeof_pyval(arg) for arg in expanded))
-    cufunc = compiled._codelibrary.get_cufunc()
-    handle = core.Kernel.from_handle(int(cufunc._handle))
-    kinds = iter(compiled.cres.signature.args)
+def _build_layout(args, arg_types):
+    """Return the flattening layout for ``args`` and ``arg_types``, or None."""
+    kinds = iter(arg_types)
     layout = []
     for arg in args:
         if isinstance(arg, LaunchArrays):
@@ -135,18 +129,75 @@ def _launch_layout(kernel, args):
                 isinstance(kind, types.Array) and _has_element_strides(arr)
                 for kind, arr in zip(group, arg.arrays, strict=True)
             ):
-                return handle, None, compiled
+                return None
             layout.append(_ARRAYS)
             continue
         kind = next(kinds)
         if isinstance(kind, types.Array):
             if not _has_element_strides(arg):
-                return handle, None, compiled
+                return None
             layout.append(_ARRAY)
         elif kind in _SCALARS:
             layout.append(_SCALARS[kind])
         else:
-            return handle, None, compiled
+            return None
+    return layout
+
+
+def _load_cached_kernel(kernel, sig, args):
+    """Load a cached CUBIN directly via ``cuModuleLoadData`` without MLIR lowering.
+
+    Returns ``(handle, layout, module)`` on a clean warm disk-cache hit, or
+    ``None`` when compilation is needed or the entry uses NRT/dynamic shared mem.
+    """
+    cache = getattr(kernel, "_cache", None)
+    tc = getattr(getattr(kernel, "targetdescr", None), "target_context", None)
+    if cache is None or tc is None:
+        return None
+    cached = cache.load_overload(sig, tc)
+    if cached is None:
+        return None
+    meta = getattr(cached, "metadata", None)
+    if not isinstance(meta, dict):
+        return None
+    cubin = meta.get("cubin")
+    func_name = meta.get("func_name")
+    if (
+        not cubin
+        or not func_name
+        or meta.get("needs_nrt")
+        or meta.get("has_runtime_sized_shared_memory")
+    ):
+        return None
+    layout = _build_layout(args, cached.signature.args)
+    if layout is None:
+        return None
+    module = _check(driver.cuModuleLoadData(cubin))
+    cufunc = _check(driver.cuModuleGetFunction(module, func_name.encode()))
+    cache_hits = getattr(kernel, "_cache_hits", None)
+    if cache_hits is not None:
+        cache_hits[sig] += 1
+    return core.Kernel.from_handle(int(cufunc)), layout, module
+
+
+def _launch_layout(kernel, args):
+    """Compile or warm-load ``kernel`` and return ``(handle, layout, owner)``.
+
+    ``layout`` says how :func:`_flatten` passes every argument, or is None when
+    some argument must go through the dispatcher's own launch.
+    """
+    expanded = _expand(args)
+    sig = tuple(kernel.typeof_pyval(arg) for arg in expanded)
+    compiled = kernel.overloads.get(sig)
+    if compiled is None:
+        loaded = _load_cached_kernel(kernel, sig, args)
+        if loaded is not None:
+            return loaded
+        ensure_cuda_registered()
+        compiled = kernel.compile(sig)
+    cufunc = compiled._codelibrary.get_cufunc()
+    handle = core.Kernel.from_handle(int(cufunc._handle))
+    layout = _build_layout(args, compiled.cres.signature.args)
     return handle, layout, compiled
 
 

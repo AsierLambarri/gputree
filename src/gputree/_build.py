@@ -28,14 +28,13 @@ from functools import cache
 from math import inf
 
 import numpy as np
-from numba_cuda_mlir import cuda, extending, types
+from numba_cuda_mlir import cuda, types
 from numba_cuda_mlir.cuda.libdevice import (
     double_as_longlong,
     float_as_int,
     int_as_float,
     longlong_as_double,
 )
-from numba_cuda_mlir.extending import overload
 from numba_cuda_mlir.numba_cuda.np.numpy_support import from_dtype
 from numba_cuda_mlir.types import (
     float32,
@@ -65,11 +64,9 @@ from ._device import (
     release_after,
     to_host,
 )
-from ._jit import ensure_cuda_registered
+from ._jit import register_cuda_hook
 from ._launch import LaunchArrays, launch_kernel
 from ._primitives import full, inclusive_scan, zeros
-
-ensure_cuda_registered()
 
 POINT_ORDER = "C"
 """Memory order of the stored points: one row per point."""
@@ -127,55 +124,9 @@ def ordered_key(value):
     return value
 
 
-@overload(ordered_key, typing_registry=extending.typing_registry)
-def _ordered_key(value):
-    """Pick a 32-bit key for float32 or a 64-bit key for float64 on the GPU."""
-    if value == types.float32:
-
-        def single(value):
-            """float32 keys use unsigned 32-bit integers."""
-            value = float32(0.0) if value == 0 else value
-            bits = uint32(float_as_int(value))
-            flip = uint32(ALL_ONES_32) if bits >> uint32(31) else uint32(0x80000000)
-            return bits ^ flip
-
-        return single
-
-    def double(value):
-        """float64 keys use unsigned 64-bit integers."""
-        value = float64(0.0) if value == 0 else value
-        bits = uint64(double_as_longlong(value))
-        flip = uint64(ALL_ONES) if bits >> uint64(63) else uint64(1 << 63)
-        return bits ^ flip
-
-    return double
-
-
 def key_value(key, like):
     """Return the coordinate of ``key`` with the dtype of array or scalar ``like``."""
     return key
-
-
-@overload(key_value, typing_registry=extending.typing_registry)
-def _key_value(key, like):
-    """Invert :func:`ordered_key` for float32 or float64 without reading memory."""
-    if _coord_dtype(like) == types.float32:
-
-        def single(key, like):
-            """Undo the float32 key."""
-            k = uint32(key)
-            flip = uint32(0x80000000) if k >> uint32(31) else uint32(ALL_ONES_32)
-            return int_as_float(int32(k ^ flip))
-
-        return single
-
-    def double(key, like):
-        """Undo the float64 key."""
-        k = uint64(key)
-        flip = uint64(1 << 63) if k >> uint64(63) else uint64(ALL_ONES)
-        return longlong_as_double(int64(k ^ flip))
-
-    return double
 
 
 def _key_bits(like):
@@ -183,41 +134,9 @@ def _key_bits(like):
     return 64
 
 
-@overload(_key_bits, typing_registry=extending.typing_registry)
-def _key_bits_overload(like):
-    """Compile-time key bit width without reading memory."""
-    if _coord_dtype(like) == types.float32:
-
-        def single(like):
-            return int32(32)
-
-        return single
-
-    def double(like):
-        return int32(64)
-
-    return double
-
-
 def _key_max(like):
     """Return the maximum unsigned key for coordinate array or scalar ``like``."""
     return ALL_ONES
-
-
-@overload(_key_max, typing_registry=extending.typing_registry)
-def _key_max_overload(like):
-    """Compile-time maximum key without reading memory."""
-    if _coord_dtype(like) == types.float32:
-
-        def single(like):
-            return uint32(ALL_ONES_32)
-
-        return single
-
-    def double(like):
-        return uint64(ALL_ONES)
-
-    return double
 
 
 def _key_zero(like):
@@ -225,41 +144,9 @@ def _key_zero(like):
     return 0
 
 
-@overload(_key_zero, typing_registry=extending.typing_registry)
-def _key_zero_overload(like):
-    """Compile-time zero key without reading memory."""
-    if _coord_dtype(like) == types.float32:
-
-        def single(like):
-            return uint32(0)
-
-        return single
-
-    def double(like):
-        return uint64(0)
-
-    return double
-
-
 def _as_key(value, like):
     """Cast ``value`` to the unsigned key type of ``like``."""
     return value
-
-
-@overload(_as_key, typing_registry=extending.typing_registry)
-def _as_key_overload(value, like):
-    """Compile-time cast to uint32 (float32) or uint64 (float64)."""
-    if _coord_dtype(like) == types.float32:
-
-        def single(value, like):
-            return uint32(value)
-
-        return single
-
-    def double(value, like):
-        return uint64(value)
-
-    return double
 
 
 def _key_diff_bits(xor_keys):
@@ -267,41 +154,152 @@ def _key_diff_bits(xor_keys):
     return 0
 
 
-@overload(_key_diff_bits, typing_registry=extending.typing_registry)
-def _key_diff_bits_overload(xor_keys):
-    """Count significant differing bits using 32-bit or 64-bit CLZ."""
-    if xor_keys == types.uint32:
-
-        def single(xor_keys):
-            return int32(int32(32) - cuda.clz(int32(xor_keys)))
-
-        return single
-
-    def double(xor_keys):
-        return int32(int32(64) - cuda.clz(int64(xor_keys)))
-
-    return double
-
-
 def _shfl_xor_key(value, offset):
     """Warp butterfly shuffle for a uint32 or uint64 key."""
     return value
 
 
-@overload(_shfl_xor_key, typing_registry=extending.typing_registry)
-def _shfl_xor_key_overload(value, offset):
-    """Single-instruction shuffle for uint32 keys, two-register shuffle for uint64."""
-    if value == types.uint32:
+def _register_cuda_overloads(extending, mlir_types):
+    """Lazily register GPU overloads for build key helpers on cold compilation."""
+    overload = extending.overload
+    registry = extending.typing_registry
 
-        def single(value, offset):
-            return uint32(cuda.shfl_xor_sync(0xFFFFFFFF, int32(value), offset))
+    @overload(ordered_key, typing_registry=registry)
+    def _ordered_key(value):
+        """Pick a 32-bit key for float32 or a 64-bit key for float64 on the GPU."""
+        if value == mlir_types.float32:
 
-        return single
+            def single(value):
+                """float32 keys use unsigned 32-bit integers."""
+                value = float32(0.0) if value == 0 else value
+                bits = uint32(float_as_int(value))
+                flip = uint32(ALL_ONES_32) if bits >> uint32(31) else uint32(0x80000000)
+                return bits ^ flip
 
-    def double(value, offset):
-        return uint64(cuda.shfl_xor_sync(0xFFFFFFFF, int64(value), offset))
+            return single
 
-    return double
+        def double(value):
+            """float64 keys use unsigned 64-bit integers."""
+            value = float64(0.0) if value == 0 else value
+            bits = uint64(double_as_longlong(value))
+            flip = uint64(ALL_ONES) if bits >> uint64(63) else uint64(1 << 63)
+            return bits ^ flip
+
+        return double
+
+    @overload(key_value, typing_registry=registry)
+    def _key_value(key, like):
+        """Invert :func:`ordered_key` for float32 or float64 without reading memory."""
+        if _coord_dtype(like) == mlir_types.float32:
+
+            def single(key, like):
+                """Undo the float32 key."""
+                k = uint32(key)
+                flip = uint32(0x80000000) if k >> uint32(31) else uint32(ALL_ONES_32)
+                return int_as_float(int32(k ^ flip))
+
+            return single
+
+        def double(key, like):
+            """Undo the float64 key."""
+            k = uint64(key)
+            flip = uint64(1 << 63) if k >> uint64(63) else uint64(ALL_ONES)
+            return longlong_as_double(int64(k ^ flip))
+
+        return double
+
+    @overload(_key_bits, typing_registry=registry)
+    def _key_bits_overload(like):
+        """Compile-time key bit width without reading memory."""
+        if _coord_dtype(like) == mlir_types.float32:
+
+            def single(like):
+                return int32(32)
+
+            return single
+
+        def double(like):
+            return int32(64)
+
+        return double
+
+    @overload(_key_max, typing_registry=registry)
+    def _key_max_overload(like):
+        """Compile-time maximum key without reading memory."""
+        if _coord_dtype(like) == mlir_types.float32:
+
+            def single(like):
+                return uint32(ALL_ONES_32)
+
+            return single
+
+        def double(like):
+            return uint64(ALL_ONES)
+
+        return double
+
+    @overload(_key_zero, typing_registry=registry)
+    def _key_zero_overload(like):
+        """Compile-time zero key without reading memory."""
+        if _coord_dtype(like) == mlir_types.float32:
+
+            def single(like):
+                return uint32(0)
+
+            return single
+
+        def double(like):
+            return uint64(0)
+
+        return double
+
+    @overload(_as_key, typing_registry=registry)
+    def _as_key_overload(value, like):
+        """Compile-time cast to uint32 (float32) or uint64 (float64)."""
+        if _coord_dtype(like) == mlir_types.float32:
+
+            def single(value, like):
+                return uint32(value)
+
+            return single
+
+        def double(value, like):
+            return uint64(value)
+
+        return double
+
+    @overload(_key_diff_bits, typing_registry=registry)
+    def _key_diff_bits_overload(xor_keys):
+        """Count significant differing bits using 32-bit or 64-bit CLZ."""
+        if xor_keys == mlir_types.uint32:
+
+            def single(xor_keys):
+                return int32(int32(32) - cuda.clz(int32(xor_keys)))
+
+            return single
+
+        def double(xor_keys):
+            return int32(int32(64) - cuda.clz(int64(xor_keys)))
+
+        return double
+
+    @overload(_shfl_xor_key, typing_registry=registry)
+    def _shfl_xor_key_overload(value, offset):
+        """Single-instruction shuffle for uint32 keys, two registers for uint64."""
+        if value == mlir_types.uint32:
+
+            def single(value, offset):
+                return uint32(cuda.shfl_xor_sync(0xFFFFFFFF, int32(value), offset))
+
+            return single
+
+        def double(value, offset):
+            return uint64(cuda.shfl_xor_sync(0xFFFFFFFF, int64(value), offset))
+
+        return double
+
+
+register_cuda_hook(_register_cuda_overloads)
 
 
 @cuda.jit(device=True, inline=True)
@@ -1305,114 +1303,44 @@ def _sort_slots(keys0, positions0, keys1, positions1, lane, width):
     Slot ``lane`` lives in the first pair of registers and slot ``32 + lane``
     in the second. ``width`` is warp-uniform, so stages beyond it are skipped.
     """
-    if width >= 2:
-        keys0, positions0, keys1, positions1 = _slot_stage(
-            keys0, positions0, keys1, positions1, lane, width, 2, 1
-        )
-    if width >= 4:
-        keys0, positions0, keys1, positions1 = _slot_stage(
-            keys0, positions0, keys1, positions1, lane, width, 4, 2
-        )
-        keys0, positions0, keys1, positions1 = _slot_stage(
-            keys0, positions0, keys1, positions1, lane, width, 4, 1
-        )
-    if width >= 8:
-        keys0, positions0, keys1, positions1 = _slot_stage(
-            keys0, positions0, keys1, positions1, lane, width, 8, 4
-        )
-        keys0, positions0, keys1, positions1 = _slot_stage(
-            keys0, positions0, keys1, positions1, lane, width, 8, 2
-        )
-        keys0, positions0, keys1, positions1 = _slot_stage(
-            keys0, positions0, keys1, positions1, lane, width, 8, 1
-        )
-    if width >= 16:
-        keys0, positions0, keys1, positions1 = _slot_stage(
-            keys0, positions0, keys1, positions1, lane, width, 16, 8
-        )
-        keys0, positions0, keys1, positions1 = _slot_stage(
-            keys0, positions0, keys1, positions1, lane, width, 16, 4
-        )
-        keys0, positions0, keys1, positions1 = _slot_stage(
-            keys0, positions0, keys1, positions1, lane, width, 16, 2
-        )
-        keys0, positions0, keys1, positions1 = _slot_stage(
-            keys0, positions0, keys1, positions1, lane, width, 16, 1
-        )
-    if width >= 32:
-        keys0, positions0, keys1, positions1 = _slot_stage(
-            keys0, positions0, keys1, positions1, lane, width, 32, 16
-        )
-        keys0, positions0, keys1, positions1 = _slot_stage(
-            keys0, positions0, keys1, positions1, lane, width, 32, 8
-        )
-        keys0, positions0, keys1, positions1 = _slot_stage(
-            keys0, positions0, keys1, positions1, lane, width, 32, 4
-        )
-        keys0, positions0, keys1, positions1 = _slot_stage(
-            keys0, positions0, keys1, positions1, lane, width, 32, 2
-        )
-        keys0, positions0, keys1, positions1 = _slot_stage(
-            keys0, positions0, keys1, positions1, lane, width, 32, 1
-        )
-    if width >= 64:
-        swap = keys1 < keys0 or (keys1 == keys0 and positions1 < positions0)
-        new_k0 = cuda.selp(swap, keys1, keys0)
-        new_k1 = cuda.selp(swap, keys0, keys1)
-        new_p0 = cuda.selp(swap, positions1, positions0)
-        new_p1 = cuda.selp(swap, positions0, positions1)
-        keys0, keys1, positions0, positions1 = new_k0, new_k1, new_p0, new_p1
-        keys0, positions0, keys1, positions1 = _slot_stage(
-            keys0, positions0, keys1, positions1, lane, width, 64, 16
-        )
-        keys0, positions0, keys1, positions1 = _slot_stage(
-            keys0, positions0, keys1, positions1, lane, width, 64, 8
-        )
-        keys0, positions0, keys1, positions1 = _slot_stage(
-            keys0, positions0, keys1, positions1, lane, width, 64, 4
-        )
-        keys0, positions0, keys1, positions1 = _slot_stage(
-            keys0, positions0, keys1, positions1, lane, width, 64, 2
-        )
-        keys0, positions0, keys1, positions1 = _slot_stage(
-            keys0, positions0, keys1, positions1, lane, width, 64, 1
-        )
+    size = int32(2)
+    while size <= width:
+        if size == int32(64):
+            swap = keys1 < keys0 or (keys1 == keys0 and positions1 < positions0)
+            new_k0 = cuda.selp(swap, keys1, keys0)
+            new_k1 = cuda.selp(swap, keys0, keys1)
+            new_p0 = cuda.selp(swap, positions1, positions0)
+            new_p1 = cuda.selp(swap, positions0, positions1)
+            keys0, keys1, positions0, positions1 = new_k0, new_k1, new_p0, new_p1
+            stride = int32(16)
+        else:
+            stride = int32(size >> int32(1))
+        while stride >= int32(1):
+            keys0, positions0, keys1, positions1 = _slot_stage(
+                keys0, positions0, keys1, positions1, lane, width, size, stride
+            )
+            stride = int32(stride >> int32(1))
+        size = int32(size << int32(1))
     return keys0, positions0, keys1, positions1
 
 
 @cuda.jit(device=True, inline=True)
 def _block_extremes(low0, high0, low1, high1, width):
     """Reduce slot keys over every aligned warp-uniform block of ``width`` slots."""
-    if width == 64:
+    if width == int32(64):
         low0 = min(low0, low1)
         low1 = low0
         high0 = max(high0, high1)
         high1 = high0
-    if width >= 32:
-        low0 = min(low0, _shfl_xor_key(low0, 16))
-        high0 = max(high0, _shfl_xor_key(high0, 16))
-        low1 = min(low1, _shfl_xor_key(low1, 16))
-        high1 = max(high1, _shfl_xor_key(high1, 16))
-    if width >= 16:
-        low0 = min(low0, _shfl_xor_key(low0, 8))
-        high0 = max(high0, _shfl_xor_key(high0, 8))
-        low1 = min(low1, _shfl_xor_key(low1, 8))
-        high1 = max(high1, _shfl_xor_key(high1, 8))
-    if width >= 8:
-        low0 = min(low0, _shfl_xor_key(low0, 4))
-        high0 = max(high0, _shfl_xor_key(high0, 4))
-        low1 = min(low1, _shfl_xor_key(low1, 4))
-        high1 = max(high1, _shfl_xor_key(high1, 4))
-    if width >= 4:
-        low0 = min(low0, _shfl_xor_key(low0, 2))
-        high0 = max(high0, _shfl_xor_key(high0, 2))
-        low1 = min(low1, _shfl_xor_key(low1, 2))
-        high1 = max(high1, _shfl_xor_key(high1, 2))
-    if width >= 2:
-        low0 = min(low0, _shfl_xor_key(low0, 1))
-        high0 = max(high0, _shfl_xor_key(high0, 1))
-        low1 = min(low1, _shfl_xor_key(low1, 1))
-        high1 = max(high1, _shfl_xor_key(high1, 1))
+    offset = int32(width >> int32(1))
+    if offset > int32(16):
+        offset = int32(16)
+    while offset >= int32(1):
+        low0 = min(low0, _shfl_xor_key(low0, offset))
+        high0 = max(high0, _shfl_xor_key(high0, offset))
+        low1 = min(low1, _shfl_xor_key(low1, offset))
+        high1 = max(high1, _shfl_xor_key(high1, offset))
+        offset = int32(offset >> int32(1))
     return low0, high0, low1, high1
 
 

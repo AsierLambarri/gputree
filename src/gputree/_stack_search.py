@@ -42,7 +42,7 @@ distance and index arrays there (:func:`_make_heap_process`).
 import math
 from functools import cache
 
-from numba_cuda_mlir import cuda, extending
+from numba_cuda_mlir import cuda
 from numba_cuda_mlir.cuda import libdevice
 from numba_cuda_mlir.numba_cuda.np.numpy_support import from_dtype
 from numba_cuda_mlir.types import float32, int32, int64, uint32
@@ -52,6 +52,7 @@ from ._arithmetic import (
     fused_multiply_add_in_type,
     narrow,
 )
+from ._jit import register_cuda_hook
 
 STACK_DEPTH = 30
 """Pending children per thread, as in cudaKDTree: enough for 2**30 buckets."""
@@ -753,78 +754,6 @@ def _run_traverse(
     raise NotImplementedError
 
 
-@extending.overload(
-    _run_traverse,
-    prefer_literal=True,
-    typing_registry=extending.typing_registry,
-)
-def _overload_traverse(
-    point,
-    points,
-    ids,
-    lower,
-    upper,
-    split_axes,
-    split_values,
-    boxed,
-    buckets,
-    depth,
-    cull,
-    values,
-    rows,
-    keys,
-    output,
-    dimensions,
-    walk_id,
-    process_id,
-):
-    traverse = _WALK_FACTORIES[walk_id.literal_value](
-        dimensions.literal_value,
-        point.dtype,
-        _PROCESS_LIST[process_id.literal_value],
-    )
-
-    def implementation(
-        point,
-        points,
-        ids,
-        lower,
-        upper,
-        split_axes,
-        split_values,
-        boxed,
-        buckets,
-        depth,
-        cull,
-        values,
-        rows,
-        keys,
-        output,
-        dimensions,
-        walk_id,
-        process_id,
-    ):
-        traverse(
-            point,
-            points,
-            ids,
-            lower,
-            upper,
-            split_axes,
-            split_values,
-            boxed,
-            buckets,
-            depth,
-            cull,
-            values,
-            rows,
-            keys,
-            output,
-        )
-
-    return implementation
-
-
 def _run_fill_traverse(
     point,
     points,
@@ -850,41 +779,86 @@ def _run_fill_traverse(
     raise NotImplementedError
 
 
-@extending.overload(
-    _run_fill_traverse,
-    prefer_literal=True,
-    typing_registry=extending.typing_registry,
-)
-def _overload_fill_traverse(
-    point,
-    points,
-    ids,
-    lower,
-    upper,
-    split_axes,
-    split_values,
-    boxed,
-    buckets,
-    depth,
-    cull,
-    values,
-    rows,
-    keys,
-    output,
-    distances,
-    dimensions,
-    walk_id,
-    layout_id,
-):
-    lid = layout_id.literal_value
-    traverse = _WALK_FACTORIES[walk_id.literal_value](
-        dimensions.literal_value,
-        point.dtype,
-        _PROCESS_LIST[lid],
-    )
-    pack = _FILL_PACKS[lid]
+def _register_cuda_overloads(extending, _mlir_types):
+    """Lazily register stack-walk compile-time overloads on cold compilation."""
 
-    def implementation(
+    @extending.overload(
+        _run_traverse,
+        prefer_literal=True,
+        typing_registry=extending.typing_registry,
+    )
+    def _overload_traverse(
+        point,
+        points,
+        ids,
+        lower,
+        upper,
+        split_axes,
+        split_values,
+        boxed,
+        buckets,
+        depth,
+        cull,
+        values,
+        rows,
+        keys,
+        output,
+        dimensions,
+        walk_id,
+        process_id,
+    ):
+        traverse = _WALK_FACTORIES[walk_id.literal_value](
+            dimensions.literal_value,
+            point.dtype,
+            _PROCESS_LIST[process_id.literal_value],
+        )
+
+        def implementation(
+            point,
+            points,
+            ids,
+            lower,
+            upper,
+            split_axes,
+            split_values,
+            boxed,
+            buckets,
+            depth,
+            cull,
+            values,
+            rows,
+            keys,
+            output,
+            dimensions,
+            walk_id,
+            process_id,
+        ):
+            traverse(
+                point,
+                points,
+                ids,
+                lower,
+                upper,
+                split_axes,
+                split_values,
+                boxed,
+                buckets,
+                depth,
+                cull,
+                values,
+                rows,
+                keys,
+                output,
+            )
+
+        return implementation
+
+    @extending.overload(
+        _run_fill_traverse,
+        prefer_literal=True,
+        typing_registry=extending.typing_registry,
+    )
+    def _overload_fill_traverse(
         point,
         points,
         ids,
@@ -905,7 +879,15 @@ def _overload_fill_traverse(
         walk_id,
         layout_id,
     ):
-        traverse(
+        lid = layout_id.literal_value
+        traverse = _WALK_FACTORIES[walk_id.literal_value](
+            dimensions.literal_value,
+            point.dtype,
+            _PROCESS_LIST[lid],
+        )
+        pack = _FILL_PACKS[lid]
+
+        def implementation(
             point,
             points,
             ids,
@@ -920,10 +902,34 @@ def _overload_fill_traverse(
             values,
             rows,
             keys,
-            pack(output, distances),
-        )
+            output,
+            distances,
+            dimensions,
+            walk_id,
+            layout_id,
+        ):
+            traverse(
+                point,
+                points,
+                ids,
+                lower,
+                upper,
+                split_axes,
+                split_values,
+                boxed,
+                buckets,
+                depth,
+                cull,
+                values,
+                rows,
+                keys,
+                pack(output, distances),
+            )
 
-    return implementation
+        return implementation
+
+
+register_cuda_hook(_register_cuda_overloads)
 
 
 @cache

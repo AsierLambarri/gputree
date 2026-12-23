@@ -13,13 +13,8 @@ from numba import float64 as cpu_float64
 from numba import types as cpu_types
 from numba.core.extending import intrinsic
 from numba.core.extending import overload as cpu_overload
-from numba_cuda_mlir import extending as mlir_extending
-from numba_cuda_mlir import types as mlir_types
-from numba_cuda_mlir.cuda import libdevice
-from numba_cuda_mlir.types import float32 as gpu_float32
-from numba_cuda_mlir.types import float64 as gpu_float64
 
-from ._jit import jitable
+from ._jit import jitable, register_cuda_hook
 
 
 def fused_multiply_add_in_type(a, b, c):
@@ -48,19 +43,6 @@ def _fused_multiply_add_in_type_cpu(a, b, c):
     return lambda a, b, c: _llvm_fma_in_type(kind(a), kind(b), kind(c))
 
 
-@mlir_extending.overload(
-    fused_multiply_add_in_type,
-    typing_registry=mlir_extending.typing_registry,
-)
-def _fused_multiply_add_in_type_cuda(a, b, c):
-    """Fused multiply-add in float32 or float64 on the GPU."""
-    if c == mlir_types.float32:
-        return lambda a, b, c: libdevice.fmaf(
-            gpu_float32(a), gpu_float32(b), gpu_float32(c)
-        )
-    return lambda a, b, c: libdevice.fma(gpu_float64(a), gpu_float64(b), gpu_float64(c))
-
-
 def narrow(points, point, value):
     """Convert ``value`` to the precision of ``point`` against ``points``.
 
@@ -78,15 +60,38 @@ def _narrow_cpu(points, point, value):
     return lambda points, point, value: cpu_float64(value)
 
 
-@mlir_extending.overload(
-    narrow,
-    typing_registry=mlir_extending.typing_registry,
-)
-def _narrow_cuda(points, point, value):
-    """Pick the conversion to the distance precision on the GPU."""
-    if points.dtype == mlir_types.float32 and point.dtype == mlir_types.float32:
-        return lambda points, point, value: gpu_float32(value)
-    return lambda points, point, value: gpu_float64(value)
+def _register_cuda_overloads(mlir_extending, mlir_types):
+    """Lazily register CUDA overloads for FMA and precision narrowing."""
+    from numba_cuda_mlir.cuda import libdevice
+    from numba_cuda_mlir.types import float32 as gpu_float32
+    from numba_cuda_mlir.types import float64 as gpu_float64
+
+    @mlir_extending.overload(
+        fused_multiply_add_in_type,
+        typing_registry=mlir_extending.typing_registry,
+    )
+    def _fused_multiply_add_in_type_cuda(a, b, c):
+        """Fused multiply-add in float32 or float64 on the GPU."""
+        if c == mlir_types.float32:
+            return lambda a, b, c: libdevice.fmaf(
+                gpu_float32(a), gpu_float32(b), gpu_float32(c)
+            )
+        return lambda a, b, c: libdevice.fma(
+            gpu_float64(a), gpu_float64(b), gpu_float64(c)
+        )
+
+    @mlir_extending.overload(
+        narrow,
+        typing_registry=mlir_extending.typing_registry,
+    )
+    def _narrow_cuda(points, point, value):
+        """Pick the conversion to the distance precision on the GPU."""
+        if points.dtype == mlir_types.float32 and point.dtype == mlir_types.float32:
+            return lambda points, point, value: gpu_float32(value)
+        return lambda points, point, value: gpu_float64(value)
+
+
+register_cuda_hook(_register_cuda_overloads)
 
 
 @jitable

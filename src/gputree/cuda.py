@@ -25,16 +25,18 @@ Inside ``@numba_cuda_mlir.cuda.jit`` kernels
 """
 
 from math import inf
-from typing import Any, Literal, overload
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 from numpy.typing import ArrayLike
 
+if TYPE_CHECKING:
+    from ._build import build_block, build_block_into
+    from ._cuda_support import tree_argument
+    from ._device_functions import nearest, nearest_k, radius_count, radius_next
+
 from ._adapter import TreeAdapter
 from ._box_tree import DeviceView, bucket_count, leaf_count
-from ._build import build_block, build_block_into
-from ._cuda_support import tree_argument
 from ._device import ensure_device
-from ._device_functions import nearest, nearest_k, radius_count, radius_next
 from ._engine import Engine
 from ._jit import ensure_cuda_registered
 from ._validation import (
@@ -47,10 +49,20 @@ from ._validation import (
     check_upper_bound,
 )
 
-ensure_cuda_registered()
-
 Walk = Literal["auto", "stack", "warp"]
 RadiusSort = bool | Literal["index", "distance"]
+
+_KERNEL_EXPORTS = frozenset(
+    {
+        "build_block",
+        "build_block_into",
+        "nearest",
+        "nearest_k",
+        "radius_count",
+        "radius_next",
+        "tree_argument",
+    }
+)
 
 __all__ = [
     "DeviceView",
@@ -68,6 +80,33 @@ __all__ = [
     "radius_next",
     "tree_argument",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily load custom ``@cuda.jit`` kernel helpers and register overloads."""
+    if name not in _KERNEL_EXPORTS:
+        msg = f"module {__name__!r} has no attribute {name!r}"
+        raise AttributeError(msg)
+    ensure_cuda_registered()
+    if name in ("build_block", "build_block_into"):
+        from . import _build
+
+        value = getattr(_build, name)
+    elif name == "tree_argument":
+        from ._cuda_support import tree_argument
+
+        value = tree_argument
+    else:
+        from . import _device_functions
+
+        value = getattr(_device_functions, name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    """Include lazily exported kernel symbols in ``dir(gputree.cuda)``."""
+    return sorted(set(globals()) | set(__all__))
 
 
 def _engine_of(tree: TreeAdapter) -> Engine:
@@ -105,6 +144,7 @@ def device_view(tree: TreeAdapter, stream: Any = None) -> DeviceView:
         :class:`gputree.sklearn.KDTree`.
     """
     engine = _engine_of(tree)
+    ensure_cuda_registered()
     engine.use_stream(stream)
     return engine.view
 
