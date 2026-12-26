@@ -307,6 +307,20 @@ class InvalidArguments(unittest.TestCase):
         for got, want in zip(tree.query(queries, 4), expected, strict=True):
             np.testing.assert_array_equal(got, want)
 
+    def test_large_query_chunked_finite_validation(self):
+        """Chunked host finite validation rejects non-finite entries across chunks."""
+        from gputree._validation import _FINITE_CHUNK, _check_finite_host
+
+        n_rows = (_FINITE_CHUNK // 3) + 1024
+        queries = np.zeros((n_rows, 3), dtype=np.float32)
+        _check_finite_host(queries)
+        for row, col in ((0, 0), (_FINITE_CHUNK // 3, 2), (n_rows - 1, 2)):
+            for bad in (np.nan, np.inf, -np.inf):
+                queries[row, col] = bad
+                with self.assertRaisesRegex(ValueError, "finite"):
+                    _check_finite_host(queries)
+                queries[row, col] = 0.0
+
 
 if __name__ == "__main__":
     unittest.main()

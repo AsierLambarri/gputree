@@ -14,13 +14,14 @@ validate arguments and format results. They delegate everything else to one
 import threading
 from collections import deque
 
+import cuda.core as core
 import numpy as np
+from numba_cuda_mlir.cuda import DeviceNDArray
 
 from . import _search
 from ._box_tree import build_tree_host
 from ._build import bounding_box, build_tree, device_view, make_box_tree
 from ._device import (
-    LEGACY_HANDLES,
     _PooledBlock,
     as_host,
     as_stream,
@@ -30,6 +31,7 @@ from ._device import (
     default_stream,
     empty,
     empty_like,
+    empty_many,
     ensure_device,
     record,
     to_device,
@@ -186,9 +188,13 @@ class Engine(RadiusSearchMixin):
         the engine's searches take the stream it returns and do not prepare it
         again.
         """
-        self.box_tree()
+        if self._tree is None:
+            self.box_tree()
         check_device(self.device_id)
-        stream = as_stream(stream)
+        if stream is None:
+            stream = default_stream()
+        elif type(stream) is not core.Stream:
+            stream = as_stream(stream)
         if not self._ready_done:
             # Once the readiness event has completed it stays so: no stream
             # needs to wait for it, nor does anyone need to ask the driver again.
@@ -206,18 +212,23 @@ class Engine(RadiusSearchMixin):
     def retain(self, stream, *owners):
         """Keep ``owners`` alive until the work queued on ``stream`` completes."""
         handle = int(stream.handle)
-        if handle in LEGACY_HANDLES:
-            kept = tuple(
-                o
-                for o in owners
-                if o is not None
-                and not isinstance(
+        if handle == 0 or handle == 1:
+            kept = []
+            for o in owners:
+                if o is None:
+                    continue
+                if type(o) is DeviceNDArray:
+                    gd = o.gpu_data
+                    if gd is not None and type(gd.owner) is _PooledBlock:
+                        continue
+                elif isinstance(
                     getattr(getattr(o, "gpu_data", None), "owner", None), _PooledBlock
-                )
-            )
+                ):
+                    continue
+                kept.append(o)
             if not kept:
                 return
-            owners = kept
+            owners = tuple(kept)
         event = record(stream)
         with self._lock:
             queue = self._pending.get(handle)
@@ -460,13 +471,17 @@ class Engine(RadiusSearchMixin):
 
     def _nearest_outputs(self, n_queries, k, out, queries, stream):
         """Allocate or validate the ``(distances, indices, counts)`` k-NN outputs."""
+        if out is None:
+            return empty_many(
+                (
+                    ((n_queries, k), FLOAT),
+                    ((n_queries, k), INDEX),
+                    ((n_queries,), INDEX),
+                ),
+                stream=stream,
+            )
         shapes = ((n_queries, k), (n_queries, k), (n_queries,))
         dtypes = (FLOAT, INDEX, INDEX)
-        if out is None:
-            return tuple(
-                empty(shape, dtype, stream=stream)
-                for shape, dtype in zip(shapes, dtypes, strict=True)
-            )
         if not isinstance(out, tuple | list) or len(out) != 3:
             raise ValueError("out must be a tuple (distances, indices, counts)")
         outputs = tuple(

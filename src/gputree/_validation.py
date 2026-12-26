@@ -8,8 +8,16 @@ import numpy as np
 PUBLIC_WALKS = ("auto", "stack", "warp")
 
 
+_DEVICE_ARRAY_TYPE = ()
+
+
 def is_device_array(obj):
     """Return True if ``obj`` exposes the CUDA Array Interface (zero CUDA import)."""
+    obj_type = type(obj)
+    if obj_type is _DEVICE_ARRAY_TYPE:
+        return True
+    if obj_type is np.ndarray:
+        return False
     return hasattr(obj, "__cuda_array_interface__")
 
 
@@ -241,10 +249,32 @@ def as_queries(X, dimensions, dtype=FLOAT, *, flatten, stream=None):
         with np.errstate(over="ignore"):
             queries = np.ascontiguousarray(array, dtype=dtype)
     queries = _as_rows(queries, dimensions)
-    # Counting is faster than ``.all()`` on the small arrays of small calls.
-    if np.count_nonzero(np.isfinite(queries)) != queries.size:
-        raise ValueError("queries must contain only finite coordinates")
+    _check_finite_host(queries)
     return queries, batch_shape
+
+
+_FINITE_CHUNK = 65536
+
+
+def _check_finite_host(queries):
+    """Raise ValueError unless every element of host array ``queries`` is finite.
+
+    Uses a bounded 64 KiB L1-resident boolean scratch on large inputs to avoid
+    multi-megabyte temporary allocations while staying SIMD-vectorized.
+    """
+    n = queries.size
+    if n <= _FINITE_CHUNK:
+        if np.count_nonzero(np.isfinite(queries)) != n:
+            raise ValueError("queries must contain only finite coordinates")
+        return
+    flat = queries.ravel()
+    buf = np.empty(_FINITE_CHUNK, dtype=np.bool_)
+    for start in range(0, n, _FINITE_CHUNK):
+        chunk = flat[start : start + _FINITE_CHUNK]
+        view = buf[: chunk.size]
+        np.isfinite(chunk, out=view)
+        if not view.all():
+            raise ValueError("queries must contain only finite coordinates")
 
 
 def as_host_queries(X, dimensions, dtype=FLOAT, *, flatten):

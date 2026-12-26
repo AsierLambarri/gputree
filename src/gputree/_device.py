@@ -24,6 +24,10 @@ from numba_cuda_mlir import cuda
 from numba_cuda_mlir.cuda import DeviceNDArray
 from numba_cuda_mlir.numba_cuda.cudadrv.driver import MemoryPointer
 
+from . import _validation
+
+_validation._DEVICE_ARRAY_TYPE = DeviceNDArray
+
 LEGACY_HANDLES = (0, 1)
 """Handles that both denote the legacy default stream."""
 
@@ -367,17 +371,71 @@ def empty(shape, dtype, order="C", *, stream=None):
     counts on calls of a single query: keep the work in this function to what
     that needs.
     """
-    shape = (int(shape),) if isinstance(shape, _INTEGERS) else tuple(map(int, shape))
-    dtype = np.dtype(dtype)
-    nbytes = math.prod(shape) * dtype.itemsize
+    if type(dtype) is not np.dtype:
+        dtype = np.dtype(dtype)
+    itemsize = dtype.itemsize
+    t_shape = type(shape)
+    if t_shape is int:
+        shape = (shape,)
+        nbytes = shape[0] * itemsize
+        strides = (itemsize,)
+    elif t_shape is tuple and len(shape) == 2 and order == "C":
+        d0 = int(shape[0])
+        d1 = int(shape[1])
+        shape = (d0, d1)
+        nbytes = d0 * d1 * itemsize
+        strides = (max(d1, 1) * itemsize, itemsize)
+    else:
+        shape = (
+            (int(shape),) if isinstance(shape, _INTEGERS) else tuple(map(int, shape))
+        )
+        nbytes = math.prod(shape) * itemsize
+        strides = _strides(shape, dtype, order)
+    if stream is None:
+        stream = core.LEGACY_DEFAULT_STREAM
+    elif type(stream) is not core.Stream:
+        stream = as_stream(stream)
     context = numba_context()
-    buffer = _memory_resource().allocate(max(nbytes, 8), stream=as_stream(stream))
+    buffer = core.Device().memory_resource.allocate(max(nbytes, 8), stream=stream)
     mem_pointer = MemoryPointer(
         context, int(buffer.handle), nbytes, owner=_PooledBlock(buffer)
     )
-    return DeviceNDArray(
-        shape, _strides(shape, dtype, order), dtype, gpu_data=mem_pointer
-    )
+    return DeviceNDArray(shape, strides, dtype, gpu_data=mem_pointer)
+
+
+def empty_many(specs, *, stream=None):
+    """Allocate multiple C-contiguous pooled device arrays with one context lookup."""
+    if stream is None:
+        stream = core.LEGACY_DEFAULT_STREAM
+    elif type(stream) is not core.Stream:
+        stream = as_stream(stream)
+    context = numba_context()
+    alloc = core.Device().memory_resource.allocate
+    out = []
+    for shape, dtype in specs:
+        if type(dtype) is not np.dtype:
+            dtype = np.dtype(dtype)
+        itemsize = dtype.itemsize
+        if len(shape) == 1:
+            n0 = int(shape[0])
+            shape_t = (n0,)
+            nbytes = n0 * itemsize
+            strides = (itemsize,)
+        elif len(shape) == 2:
+            d0, d1 = int(shape[0]), int(shape[1])
+            shape_t = (d0, d1)
+            nbytes = d0 * d1 * itemsize
+            strides = (max(d1, 1) * itemsize, itemsize)
+        else:
+            shape_t = tuple(map(int, shape))
+            nbytes = math.prod(shape_t) * itemsize
+            strides = _strides(shape_t, dtype, "C")
+        buffer = alloc(max(nbytes, 8), stream=stream)
+        mem_pointer = MemoryPointer(
+            context, int(buffer.handle), nbytes, owner=_PooledBlock(buffer)
+        )
+        out.append(DeviceNDArray(shape_t, strides, dtype, gpu_data=mem_pointer))
+    return tuple(out)
 
 
 def _strides(shape, dtype, order):
@@ -403,14 +461,17 @@ def as_device_array(obj):
     ``obj`` is any object that implements the CUDA Array Interface (Numba,
     CuPy, PyTorch, ...). Numba device arrays are returned unchanged.
     """
-    if isinstance(obj, DeviceNDArray):
+    if type(obj) is DeviceNDArray or isinstance(obj, DeviceNDArray):
         return obj
     return cuda.as_cuda_array(obj, sync=False)
 
 
 def as_numba(*arrays):
     """Return Numba device views of CUDA arrays without copying."""
-    return tuple(as_device_array(array) for array in arrays)
+    for array in arrays:
+        if type(array) is not DeviceNDArray:
+            return tuple(map(as_device_array, arrays))
+    return arrays
 
 
 def is_device_array(value):

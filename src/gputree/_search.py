@@ -12,7 +12,7 @@ import numpy as np
 from numba_cuda_mlir import cuda
 
 from ._box_tree import bucket_depth, leaf_count, leaf_depth
-from ._device import as_numba, context_key, empty
+from ._device import as_device_array, context_key, empty
 from ._launch import launch_kernel
 from ._stack_search import (
     MAX_POINTS,
@@ -253,6 +253,10 @@ def nearest(
     if not len(queries):
         return None
     dimensions, dtype = queries.shape[1], queries.dtype
+    q_arr = as_device_array(queries)
+    d_arr = as_device_array(distances)
+    i_arr = as_device_array(indices)
+    c_arr = as_device_array(counts)
     if walk == "warp":
         if k > WARP_MAX_K:
             raise ValueError(f"the warp walk supports k <= {WARP_MAX_K}, got {k}")
@@ -262,10 +266,12 @@ def nearest(
                 _warp_blocks(len(queries)),
                 THREADS,
                 stream,
-                *as_numba(queries),
+                q_arr,
                 *_warp_tree_arguments(index),
                 float(bound),
-                *as_numba(distances, indices, counts),
+                d_arr,
+                i_arr,
+                c_arr,
             )
             return None
         kernel = (
@@ -278,11 +284,13 @@ def nearest(
             _warp_blocks(len(queries)),
             THREADS,
             stream,
-            *as_numba(queries),
+            q_arr,
             *_warp_tree_arguments(index),
             int(k),
             float(bound),
-            *as_numba(distances, indices, counts),
+            d_arr,
+            i_arr,
+            c_arr,
         )
         return None
     scratch = None
@@ -302,10 +310,12 @@ def nearest(
         _blocks(len(queries)),
         THREADS,
         stream,
-        *as_numba(queries),
+        q_arr,
         *_tree_arguments(index),
         *options,
-        *as_numba(distances, indices, counts),
+        d_arr,
+        i_arr,
+        c_arr,
     )
     return scratch
 
@@ -315,17 +325,19 @@ def count(index, queries, radii, counts, stream, walk="stack", *, coarse_leaf=Fa
     if not len(queries):
         return
     scalar = isinstance(radii, float)
-    radii_arg = radii if scalar else as_numba(radii)[0]
+    radii_arg = radii if scalar else as_device_array(radii)
+    q_arr = as_device_array(queries)
+    c_arr = as_device_array(counts)
     if walk == "warp":
         launch_kernel(
             _warp_count_kernel(queries.shape[1], queries.dtype, scalar),
             _warp_blocks(len(queries)),
             THREADS,
             stream,
-            *as_numba(queries),
+            q_arr,
             *_warp_tree_arguments(index, coarse_leaf=coarse_leaf),
             radii_arg,
-            *as_numba(counts),
+            c_arr,
         )
         return
     launch_kernel(
@@ -333,10 +345,10 @@ def count(index, queries, radii, counts, stream, walk="stack", *, coarse_leaf=Fa
         _blocks(len(queries)),
         THREADS,
         stream,
-        *as_numba(queries),
+        q_arr,
         *_tree_arguments(index),
         radii_arg,
-        *as_numba(counts),
+        c_arr,
     )
 
 
@@ -376,17 +388,23 @@ def fill(
     if distances is None:
         distances = no_distances()
     scalar = isinstance(radii, float)
-    radii_arg = radii if scalar else as_numba(radii)[0]
+    radii_arg = radii if scalar else as_device_array(radii)
+    q_arr = as_device_array(queries)
+    off_arr = as_device_array(offsets)
+    out_arr = as_device_array(output)
+    dst_arr = as_device_array(distances)
     if walk == "warp":
         launch_kernel(
             _warp_fill_kernel(queries.shape[1], queries.dtype, layout, scalar),
             _warp_blocks(len(queries)),
             THREADS,
             stream,
-            *as_numba(queries),
+            q_arr,
             *_warp_tree_arguments(index, coarse_leaf=coarse_leaf),
             radii_arg,
-            *as_numba(offsets, output, distances),
+            off_arr,
+            out_arr,
+            dst_arr,
         )
         return
     launch_kernel(
@@ -394,8 +412,10 @@ def fill(
         _blocks(len(queries)),
         THREADS,
         stream,
-        *as_numba(queries),
+        q_arr,
         *_tree_arguments(index),
         radii_arg,
-        *as_numba(offsets, output, distances),
+        off_arr,
+        out_arr,
+        dst_arr,
     )

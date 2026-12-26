@@ -1,14 +1,14 @@
-"""Fast CUDA kernel launches via ``cuda.core``, bypassing Numba's per-call dispatch.
+"""Fast CUDA kernel launches via CUDA driver API, bypassing Numba dispatch.
 
-:func:`launch_kernel` caches compiled Numba ``CUfunction`` handles keyed by the
-active CUDA context and argument layout, flattening device arrays and
-:class:`LaunchArrays` groups directly into the scalar ABI arguments expected by
-Numba-compiled CUDA kernels.
+:func:`launch_kernel` caches compiled Numba ``CUfunction`` handles and their
+``ctypes`` ABI parameter signatures keyed by the active CUDA context and
+argument layout, flattening device arrays and :class:`LaunchArrays` groups
+directly into the raw scalar ABI arguments expected by Numba-compiled CUDA
+kernels and invoking ``cuLaunchKernel`` with minimal GIL overhead.
 """
 
 import ctypes
 
-import cuda.core as core
 from cuda.bindings import driver
 from numba_cuda_mlir import types
 from numba_cuda_mlir.cuda import DeviceNDArray
@@ -26,6 +26,21 @@ _ARRAY = object()
 
 _ARRAYS = object()
 """Marks a :class:`LaunchArrays` group in the layout of a launch."""
+
+_SCALAR = object()
+"""Marks a plain scalar argument in the layout of a launch."""
+
+_SCALARS = {
+    types.int32: ctypes.c_int32,
+    types.int64: ctypes.c_int64,
+    types.uint32: ctypes.c_uint32,
+    types.uint64: ctypes.c_uint64,
+    types.float32: ctypes.c_float,
+    types.float64: ctypes.c_double,
+}
+
+_cu_launch = driver.cuLaunchKernel
+_SUCCESS = driver.CUresult.CUDA_SUCCESS
 
 
 class LaunchArrays:
@@ -47,58 +62,97 @@ class LaunchArrays:
     def __init__(self, *arrays):
         """Prepare the Numba device ``arrays``."""
         self.arrays = arrays
-        self.key = tuple(map(_arg_key, arrays))
+        self.key = tuple(_arg_key(arr) for arr in arrays)
         self.flat = tuple(_flatten((_ARRAY,) * len(arrays), arrays))
 
 
 def _arg_key(value):
     """Return a hashable key that determines the Numba type of ``value``."""
+    vtype = type(value)
+    if vtype is DeviceNDArray:
+        flags = value._dummy.flags
+        itemsize = value.dtype.itemsize
+        mask = itemsize - 1
+        ptr = int(value.gpu_data.device_pointer)
+        strides = value.strides
+        ndim = len(strides)
+        if itemsize & mask:
+            aligned = ptr % itemsize == 0 and all(s % itemsize == 0 for s in strides)
+        elif ndim == 1:
+            aligned = (ptr & mask) == 0 and (strides[0] & mask) == 0
+        elif ndim == 2:
+            aligned = (
+                (ptr & mask) == 0
+                and (strides[0] & mask) == 0
+                and (strides[1] & mask) == 0
+            )
+        else:
+            aligned = (ptr & mask) == 0 and all((s & mask) == 0 for s in strides)
+        return (
+            value.dtype,
+            ndim,
+            flags["C_CONTIGUOUS"],
+            flags["F_CONTIGUOUS"],
+            aligned,
+        )
+    if vtype is LaunchArrays:
+        return value.key
     if isinstance(value, DeviceNDArray):
-        layout = value._dummy.flags
+        flags = value._dummy.flags
         itemsize = value.dtype.itemsize
         ptr = int(value.gpu_data.device_pointer)
         aligned = ptr % itemsize == 0 and all(s % itemsize == 0 for s in value.strides)
         return (
             value.dtype,
             value.ndim,
-            layout["C_CONTIGUOUS"],
-            layout["F_CONTIGUOUS"],
+            flags["C_CONTIGUOUS"],
+            flags["F_CONTIGUOUS"],
             aligned,
         )
-    if isinstance(value, LaunchArrays):
-        return value.key
-    return type(value)
+    return vtype
 
 
 def _flatten(layout, args):
-    """Flatten ``args`` into the MLIR memref and scalar ABI arguments of a kernel.
+    """Flatten ``args`` into raw MLIR memref and scalar values for ``cuLaunchKernel``.
 
-    ``layout`` holds, for every argument, how to pass it: as an array, as a
-    :class:`LaunchArrays` group, or as the ``ctypes`` scalar to convert it to.
+    ``layout`` holds, for every argument, :data:`_ARRAY`, :data:`_ARRAYS` or
+    :data:`_SCALAR`. Matching ``ctypes`` types are precomputed once in
+    :func:`_build_layout`.
     """
     flat = []
+    extend = flat.extend
+    append = flat.append
     for kind, value in zip(layout, args, strict=True):
         if kind is _ARRAY:
             ptr = int(value.gpu_data.device_pointer)
             itemsize = value.dtype.itemsize
-            flat += (ptr, ptr, 0)
-            flat += value.shape
-            flat += tuple(s // itemsize for s in value.strides)
+            shape = value.shape
+            strides = value.strides
+            ndim = len(shape)
+            if ndim == 1:
+                extend((ptr, ptr, 0, shape[0], strides[0] // itemsize))
+            elif ndim == 2:
+                extend(
+                    (
+                        ptr,
+                        ptr,
+                        0,
+                        shape[0],
+                        shape[1],
+                        strides[0] // itemsize,
+                        strides[1] // itemsize,
+                    )
+                )
+            else:
+                extend((ptr, ptr, 0))
+                extend(shape)
+                for s in strides:
+                    append(s // itemsize)
         elif kind is _ARRAYS:
-            flat += value.flat
+            extend(value.flat)
         else:
-            flat.append(kind(value))
-    return flat
-
-
-_SCALARS = {
-    types.int32: ctypes.c_int32,
-    types.int64: ctypes.c_int64,
-    types.uint32: ctypes.c_uint32,
-    types.uint64: ctypes.c_uint64,
-    types.float32: ctypes.c_float,
-    types.float64: ctypes.c_double,
-}
+            append(value)
+    return tuple(flat)
 
 
 def _expand(args):
@@ -118,37 +172,50 @@ def _has_element_strides(array):
     return all(s % itemsize == 0 for s in array.strides)
 
 
+def _array_ctypes(array):
+    """Return the ``ctypes`` tuple for one MLIR memref descriptor."""
+    return (
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_int64,
+        *((ctypes.c_int64,) * (2 * array.ndim)),
+    )
+
+
 def _build_layout(args, arg_types):
-    """Return the flattening layout for ``args`` and ``arg_types``, or None."""
+    """Return ``(layout, c_types)`` for ``args`` and ``arg_types``, or None pair."""
     kinds = iter(arg_types)
     layout = []
+    c_types = []
     for arg in args:
         if isinstance(arg, LaunchArrays):
             group = [next(kinds) for _ in arg.arrays]
-            if not all(
-                isinstance(kind, types.Array) and _has_element_strides(arr)
-                for kind, arr in zip(group, arg.arrays, strict=True)
-            ):
-                return None
+            for kind, arr in zip(group, arg.arrays, strict=True):
+                if not (isinstance(kind, types.Array) and _has_element_strides(arr)):
+                    return None, None
+                c_types.extend(_array_ctypes(arr))
             layout.append(_ARRAYS)
             continue
         kind = next(kinds)
         if isinstance(kind, types.Array):
             if not _has_element_strides(arg):
-                return None
+                return None, None
             layout.append(_ARRAY)
+            c_types.extend(_array_ctypes(arg))
         elif kind in _SCALARS:
-            layout.append(_SCALARS[kind])
+            layout.append(_SCALAR)
+            c_types.append(_SCALARS[kind])
         else:
-            return None
-    return layout
+            return None, None
+    return tuple(layout), tuple(c_types)
 
 
 def _load_cached_kernel(kernel, sig, args):
     """Load a cached CUBIN directly via ``cuModuleLoadData`` without MLIR lowering.
 
-    Returns ``(handle, layout, module)`` on a clean warm disk-cache hit, or
-    ``None`` when compilation is needed or the entry uses NRT/dynamic shared mem.
+    Returns ``(cufunc, layout, c_types, module)`` on a clean warm disk-cache
+    hit, or ``None`` when compilation is needed or NRT/dynamic shared mem is
+    used.
     """
     cache = getattr(kernel, "_cache", None)
     tc = getattr(getattr(kernel, "targetdescr", None), "target_context", None)
@@ -169,7 +236,7 @@ def _load_cached_kernel(kernel, sig, args):
         or meta.get("has_runtime_sized_shared_memory")
     ):
         return None
-    layout = _build_layout(args, cached.signature.args)
+    layout, c_types = _build_layout(args, cached.signature.args)
     if layout is None:
         return None
     module = _check(driver.cuModuleLoadData(cubin))
@@ -177,11 +244,11 @@ def _load_cached_kernel(kernel, sig, args):
     cache_hits = getattr(kernel, "_cache_hits", None)
     if cache_hits is not None:
         cache_hits[sig] += 1
-    return core.Kernel.from_handle(int(cufunc)), layout, module
+    return cufunc, layout, c_types, module
 
 
 def _launch_layout(kernel, args):
-    """Compile or warm-load ``kernel`` and return ``(handle, layout, owner)``.
+    """Compile or warm-load ``kernel`` and return ``(cufunc, layout, c_types, owner)``.
 
     ``layout`` says how :func:`_flatten` passes every argument, or is None when
     some argument must go through the dispatcher's own launch.
@@ -195,10 +262,22 @@ def _launch_layout(kernel, args):
             return loaded
         ensure_cuda_registered()
         compiled = kernel.compile(sig)
-    cufunc = compiled._codelibrary.get_cufunc()
-    handle = core.Kernel.from_handle(int(cufunc._handle))
-    layout = _build_layout(args, compiled.cres.signature.args)
-    return handle, layout, compiled
+    cufunc = driver.CUfunction(int(compiled._codelibrary.get_cufunc()._handle))
+    layout, c_types = _build_layout(args, compiled.cres.signature.args)
+    return cufunc, layout, c_types, compiled
+
+
+def _dims3(spec):
+    """Normalize a 1-D int or 1..3-tuple launch dimension to ``(x, y, z)``."""
+    if type(spec) is int:
+        return spec, 1, 1
+    if isinstance(spec, tuple):
+        if len(spec) == 1:
+            return int(spec[0]), 1, 1
+        if len(spec) == 2:
+            return int(spec[0]), int(spec[1]), 1
+        return int(spec[0]), int(spec[1]), int(spec[2])
+    return int(spec), 1, 1
 
 
 def launch_kernel(kernel, grid, block, stream, *args):
@@ -207,7 +286,8 @@ def launch_kernel(kernel, grid, block, stream, *args):
     This reproduces ``numba-cuda-mlir``'s own launch (compile once per argument
     types, then pass every array as its MLIR memref descriptor: allocated and
     aligned pointers, offset, shape and element strides) while caching the
-    compiled kernel handle and skipping per-launch Python dispatch overhead.
+    compiled ``CUfunction`` handle and ``ctypes`` signature to invoke
+    ``cuLaunchKernel`` directly with minimal Python overhead.
     Arguments must be device arrays, :class:`LaunchArrays` groups and plain
     numbers; anything else takes the dispatcher's normal path.
     """
@@ -217,12 +297,33 @@ def launch_kernel(kernel, grid, block, stream, *args):
     entry = _launchers.get(key)
     if entry is None:
         entry = _launchers[key] = _launch_layout(kernel, args)
-    handle, layout, _ = entry
+    cufunc, layout, c_types, _ = entry
     if layout is None:
         kernel[grid, block, numba_stream(stream)](*_expand(args))
         return
-    config = core.LaunchConfig(grid=grid, block=block)
-    core.launch(stream, config, handle, *_flatten(layout, args))
+    if type(grid) is int:
+        gx, gy, gz = grid, 1, 1
+    else:
+        gx, gy, gz = _dims3(grid)
+    if type(block) is int:
+        bx, by, bz = block, 1, 1
+    else:
+        bx, by, bz = _dims3(block)
+    status = _cu_launch(
+        cufunc,
+        gx,
+        gy,
+        gz,
+        bx,
+        by,
+        bz,
+        0,
+        int(stream.handle),
+        (_flatten(layout, args), c_types),
+        0,
+    )[0]
+    if status != _SUCCESS:
+        raise RuntimeError(f"CUDA driver call failed: {status!r}")
 
 
 def launch(kernel, threads, stream, *args, block=BLOCK):
