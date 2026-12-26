@@ -10,3 +10,4 @@ dist/
 __pycache__/
 *.py[cod]
 *.nb[ci]
+profiling/
