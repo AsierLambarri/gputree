@@ -35,6 +35,7 @@ from ._device import (
     record,
     to_device,
     to_host,
+    trim_default_pool,
     wait_for,
 )
 from ._pinned import download_many, host_empty
@@ -115,6 +116,12 @@ class Engine(RadiusSearchMixin):
         self._data = None
         if device is not None:
             self._adopt_device(device, stream, owners)
+
+    def __del__(self):
+        """Trim already-retired unused pool VRAM when a device engine is freed."""
+        dev_id = getattr(self, "device_id", None)
+        if dev_id is not None and trim_default_pool is not None:
+            trim_default_pool(dev_id)
 
     def _adopt_device(self, tree, stream, owners=()):
         """Record the device tree, its readiness event and a kernel view."""

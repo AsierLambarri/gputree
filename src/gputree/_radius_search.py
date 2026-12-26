@@ -26,7 +26,7 @@ from ._device import (
 from ._pinned import download, download_many, host_empty
 from ._pipeline import Pipeline, chunk_count
 from ._primitives import exclusive_offsets
-from ._results import KEY, sort_indices, sort_keys
+from ._results import sort_indices, sort_pairs
 from ._rows import Rows
 from ._validation import (
     FLOAT,
@@ -320,10 +320,11 @@ class RadiusSearchMixin:
 
         Unsorted fills write indices (and distances) directly. Index-sorted
         fills without distances fill ``indices`` directly and sort in place via
-        :func:`sort_indices`, avoiding the ``int64`` key buffer completely.
-        Distance-sorted fills and index-sorted fills with distances write
-        ``int64`` keys, sort/unpack via :func:`sort_keys`, and stream-close
-        the temporary key buffer immediately.
+        :func:`sort_indices`. Distance-sorted fills and index-sorted fills with
+        distances fill ``(indices, distances)`` directly and sort in place via
+        :func:`sort_pairs`, avoiding a separate ``int64`` key buffer (using a
+        temporary ``float32`` distance buffer only when sorting by distance
+        without returning distances).
         """
         if order is None:
             _search.fill(
@@ -351,20 +352,32 @@ class RadiusSearchMixin:
             )
             sort_indices(offsets, indices, stream)
             return
-        keys = empty(indices.shape, KEY, stream=stream)
+        temp_distances = None
+        pair_distances = distances
+        if pair_distances is None:
+            temp_distances = empty(indices.shape, FLOAT, stream=stream)
+            pair_distances = temp_distances
         _search.fill(
             self.box_tree(),
             queries,
             radii,
             offsets,
-            keys,
+            indices,
             stream,
             walk=walk,
-            key_order=order,
+            distances=pair_distances,
             coarse_leaf=coarse_leaf,
         )
-        sort_keys(offsets, keys, indices, distances, order, stream)
-        close_on_stream(stream, keys)
+        sort_pairs(
+            offsets,
+            indices,
+            pair_distances,
+            order,
+            stream,
+            write_distances=temp_distances is None,
+        )
+        if temp_distances is not None:
+            close_on_stream(stream, temp_distances)
 
     def _count_chunk(self, chunk, queries, radii, walk):
         """Upload a chunk's queries and radii, count its matches and scan them.
@@ -403,10 +416,9 @@ class RadiusSearchMixin:
         every match in the order of ``indices`` (otherwise None).
 
         Rows are unsorted, or sorted with ``order`` ``"index"`` (by original
-        index) or ``"distance"`` (by squared distance, then index). Unsorted
-        fills write the indices and distances themselves. Sorted fills write
-        one int64 key per match, as many as ``indices`` holds, which are
-        sorted and unpacked into both (:func:`gputree._results.sort_keys`).
+        index) or ``"distance"`` (by squared distance, then index). Sorted fills
+        sort ``indices`` or ``(indices, distances)`` in place on the device
+        (:func:`gputree._results.sort_indices`, :func:`gputree._results.sort_pairs`).
 
         A ``stream`` is the one :meth:`use_stream` returned for this call, which
         is not prepared again; by default it is the legacy default stream.

@@ -199,6 +199,7 @@ def numba_context():
     if context is None or context.device.primary_context is not context:
         context = cuda.current_context()
         _contexts[driver.cuCtxGetCurrent()[1]] = context
+        _configure_default_pool(context.device.id)
     return context
 
 
@@ -210,6 +211,7 @@ def context_key():
         context = cuda.current_context()
         handle = driver.cuCtxGetCurrent()[1]
         _contexts[handle] = context
+        _configure_default_pool(context.device.id)
     return handle
 
 
@@ -265,6 +267,10 @@ class _PooledBlock:
 
 
 _SUCCESS = driver.CUresult.CUDA_SUCCESS
+_UINT64_MAX = (1 << 64) - 1
+_MIN_RELEASE_THRESHOLD = 256 << 20
+_TRIM_KEEP_BYTES = 64 << 20
+_configured_pools = set()
 
 
 def _check(result):
@@ -273,6 +279,60 @@ def _check(result):
     if status != _SUCCESS:
         raise RuntimeError(f"CUDA driver call failed: {status!r}")
     return result[1] if len(result) > 1 else None
+
+
+def _configure_default_pool(dev_id):
+    """Bound the CUDA default mempool release threshold when still at ``UINT64_MAX``.
+
+    ``cuda.core`` initializes the default stream-ordered pool with an infinite
+    release threshold, which keeps large transient VRAM spikes reserved
+    indefinitely. When the active resource is still the unmodified default
+    pool, cap its release threshold to ``max(256 MiB, total_vram // 8)`` so
+    repeated working sets stay warm while huge spikes return to the OS.
+    """
+    if dev_id in _configured_pools:
+        return
+    _configured_pools.add(dev_id)
+    try:
+        resource = core.Device(dev_id).memory_resource
+        status, default_pool = driver.cuDeviceGetDefaultMemPool(dev_id)
+        if status != _SUCCESS or int(resource.handle) != int(default_pool):
+            return
+        if resource.attributes.release_threshold != _UINT64_MAX:
+            return
+        status, total_vram = driver.cuDeviceTotalMem(dev_id)
+        if status != _SUCCESS:
+            return
+        threshold = max(_MIN_RELEASE_THRESHOLD, int(total_vram) // 8)
+        driver.cuMemPoolSetAttribute(
+            default_pool,
+            driver.CUmemPool_attribute.CU_MEMPOOL_ATTR_RELEASE_THRESHOLD,
+            driver.cuuint64_t(threshold),
+        )
+    except Exception:
+        pass
+
+
+def trim_default_pool(device_id=None):
+    """Release already-retired unused VRAM above a small cache floor.
+
+    Safe to call from finalizers: never synchronizes and never frees live or
+    stream-ordered in-flight allocations, and leaves custom application memory
+    resources untouched.
+    """
+    if core is None or driver is None:
+        return
+    try:
+        device = core.Device() if device_id is None else core.Device(device_id)
+        resource = device.memory_resource
+        status, default_pool = driver.cuDeviceGetDefaultMemPool(device.device_id)
+        if status != _SUCCESS or int(resource.handle) != int(default_pool):
+            return
+        attrs = resource.attributes
+        if attrs.reserved_mem_current - attrs.used_mem_current > _TRIM_KEEP_BYTES:
+            resource.trim(_TRIM_KEEP_BYTES)
+    except Exception:
+        pass
 
 
 def _memory_resource():

@@ -1,23 +1,25 @@
-"""Radius results: sorting CSR rows on the GPU.
+"""Radius results: sorting CSR rows in place on the GPU.
 
-Two sorting paths cover every ordered radius search without adding sort
-overhead to the traversal kernels:
+Two in-place sorting paths cover every ordered radius search without adding
+sort overhead to the traversal kernels or allocating an extra ``int64`` key
+buffer:
 
 * :func:`sort_indices` sorts CSR rows of ``int32`` original indices **in place**
-  (used whenever ``order == "index"`` and no distances are requested), avoiding
-  the ``int64`` key buffer completely and doubling shared-memory row capacity.
-* :func:`sort_keys` sorts ``int64`` packed ``(index, squared_distance)`` keys
-  and unpacks them into ``indices`` and optional ``distances`` (used for
-  ``order == "distance"`` or ``order == "index"`` with ``distances``).
+  (used whenever ``order == "index"`` and no distances are requested), doubling
+  shared-memory row capacity.
+* :func:`sort_pairs` sorts CSR rows of ``(indices, distances)`` pairs
+  **in place** by packing ``int64`` keys transiently in registers or shared
+  memory (and running an in-place paired bitonic sort in global memory for rows
+  longer than :data:`BLOCK_ROW`), eliminating the global ``int64`` key buffer.
 
 Both paths use the same three-tier bitonic network:
 
 * Up to 64 entries: one warp sorts in registers via warp shuffles.
-* Up to 512 (``int32``) or 256 (``int64``) entries: one warp sorts in shared
-  memory (8 KB per block).
+* Up to 512 (``int32``) or 256 (paired ``int64``) entries: one warp sorts in
+  shared memory (8 KB per block).
 * Longer rows: appended to a worklist and sorted by a fixed grid of blocks in
-  shared memory up to 8,192 (``int32``) or 4,096 (``int64``) entries, or in
-  place in global memory beyond.
+  shared memory up to 8,192 (``int32``) or 4,096 (paired ``int64``) entries, or
+  in place in global memory beyond.
 """
 
 from functools import cache
@@ -36,12 +38,8 @@ from ._device import (
 )
 from ._launch import launch, launch_kernel
 from ._primitives import zeros
-from ._search import no_distances
 from ._stack_search import MAX_OFFSETS
 from ._warp_search import FULL_MASK, WARP, _warp_compare, _warp_merge_64, _warp_sort_32
-
-KEY = np.dtype(np.int64)
-"""The type of the keys that key-sorted radius fills write, one per match."""
 
 LARGEST = 0x7FFFFFFFFFFFFFFF
 """Sentinel key above every real int64 key, used to pad warp register sorts."""
@@ -352,7 +350,16 @@ def _sort_long_indices(offsets, indices, long_count, long_rows):
         entry += gdim
 
 
-# Key-unpacking int64 sort kernels --------------------------------------------------
+# In-place paired (index, squared_distance) sort kernels ----------------------------
+
+
+@cuda.jit(device=True, inline=True)
+def _pack_pair(identifier, squared, by_distance):
+    """Pack ``(identifier, squared)`` into an ascending ``int64`` sort key."""
+    dist_bits = libdevice.float_as_int(squared)
+    if by_distance:
+        return (int64(dist_bits) << 32) | int64(uint32(identifier))
+    return (int64(identifier) << 32) | int64(uint32(dist_bits))
 
 
 @cuda.jit(device=True, inline=True)
@@ -371,10 +378,92 @@ def _write_match(key, slot, indices, distances, by_distance, with_distances):
             distances[slot64] = libdevice.int_as_float(low)
 
 
+@cuda.jit(device=True, inline=True)
+def _compare_exchange_pairs(
+    indices,
+    distances,
+    start,
+    length,
+    half,
+    mirrored,
+    first,
+    step,
+    comparators,
+    by_distance,
+):
+    """Run one in-place bitonic compare-exchange pass on ``(indices, distances)``."""
+    mask = uint32(half - uint32(1))
+    comparator = first
+    while comparator < comparators:
+        low = uint32(comparator & mask)
+        item = uint32((uint32(comparator - low) << uint32(1)) | low)
+        partner = uint32(item ^ mirrored)
+        if partner < length:
+            i_slot = start + int64(item)
+            p_slot = start + int64(partner)
+            pi = indices[p_slot]
+            pd = distances[p_slot]
+            ii = indices[i_slot]
+            id_val = distances[i_slot]
+            if _pack_pair(pi, pd, by_distance) < _pack_pair(ii, id_val, by_distance):
+                indices[i_slot] = pi
+                distances[i_slot] = pd
+                indices[p_slot] = ii
+                distances[p_slot] = id_val
+        comparator = uint32(comparator + step)
+
+
+@cuda.jit(device=True, inline=True)
+def _sort_pairs_by_block(indices, distances, start, length, first, step, by_distance):
+    """Sort ``(indices, distances)[start : start + length]`` in place with a block."""
+    if length <= int32(1) or step <= int32(0):
+        return
+    ulength = uint32(length)
+    ufirst = uint32(first)
+    ustep = uint32(step)
+    padded = uint32(1)
+    while padded < ulength and padded < uint32(0x80000000):
+        padded = uint32(padded << uint32(1))
+    comparators = uint32(padded >> uint32(1))
+    stage_half = uint32(1)
+    while stage_half <= comparators:
+        half = stage_half
+        mirrored = uint32(uint32(stage_half << uint32(1)) - uint32(1))
+        _compare_exchange_pairs(
+            indices,
+            distances,
+            start,
+            ulength,
+            half,
+            mirrored,
+            ufirst,
+            ustep,
+            comparators,
+            by_distance,
+        )
+        cuda.syncthreads()
+        half = uint32(half >> uint32(1))
+        while half > uint32(0):
+            _compare_exchange_pairs(
+                indices,
+                distances,
+                start,
+                ulength,
+                half,
+                half,
+                ufirst,
+                ustep,
+                comparators,
+                by_distance,
+            )
+            cuda.syncthreads()
+            half = uint32(half >> uint32(1))
+        stage_half = uint32(stage_half << uint32(1))
+
+
 @cuda.jit(cache=True, lto=True)
-def _sort_short_rows(
+def _sort_short_pairs(
     offsets,
-    keys,
     indices,
     distances,
     by_distance,
@@ -382,13 +471,18 @@ def _sort_short_rows(
     long_count,
     long_rows,
 ):
-    """Sort and unpack the rows of up to :data:`WARP_ROW` keys, one warp per row."""
+    """Sort paired ``(indices, distances)`` CSR rows up to :data:`WARP_ROW` in place."""
     tiles = cuda.shared.array((WARPS_PER_BLOCK, WARP_ROW), int64)
     n_rows = int64(offsets.size) - 1
     if n_rows <= 0:
         return
     total = offsets[n_rows]
-    if total < 0 or total > keys.size or total >= int64(MAX_OFFSETS):
+    if (
+        total < 0
+        or total > indices.size
+        or total > distances.size
+        or total >= int64(MAX_OFFSETS)
+    ):
         return
     warp = int32(cuda.threadIdx.x >> 5)
     lane = int32(cuda.laneid)
@@ -399,23 +493,17 @@ def _sort_short_rows(
     while row < n_rows:
         start_i = int64(offsets[row])
         length = int32(offsets[row + 1] - start_i)
-        if length == int32(1):
-            if lane == int32(0):
-                _write_match(
-                    keys[start_i],
-                    start_i,
-                    indices,
-                    distances,
-                    by_distance,
-                    with_distances,
-                )
-        elif length > int32(WARP_ROW):
+        if length > int32(WARP_ROW):
             if lane == int32(0):
                 long_rows[cuda.atomic.add(long_count, 0, 1)] = int32(row)
-        elif length > int32(0):
+        elif length > int32(1):
             ulength = uint32(length)
             if length <= int32(REGISTER_ROW):
-                k0 = keys[start_i + int64(ulane)] if ulane < ulength else int64(LARGEST)
+                if ulane < ulength:
+                    s0 = start_i + int64(ulane)
+                    k0 = _pack_pair(indices[s0], distances[s0], by_distance)
+                else:
+                    k0 = int64(LARGEST)
                 lower = _sort_lanes(k0, lane)
                 if length <= int32(WARP):
                     if ulane < ulength:
@@ -429,11 +517,11 @@ def _sort_short_rows(
                         )
                 else:
                     slot1 = uint32(ulane + uint32(WARP))
-                    k1 = (
-                        keys[start_i + int64(slot1)]
-                        if slot1 < ulength
-                        else int64(LARGEST)
-                    )
+                    if slot1 < ulength:
+                        s1 = start_i + int64(slot1)
+                        k1 = _pack_pair(indices[s1], distances[s1], by_distance)
+                    else:
+                        k1 = int64(LARGEST)
                     upper = _sort_lanes(k1, lane)
                     lower, upper = _merge_lanes(lower, upper, lane)
                     _write_match(
@@ -461,11 +549,11 @@ def _sort_short_rows(
                 while chunk < padded:
                     idx = uint32(chunk + ulane)
                     if chunk < ulength:
-                        k = (
-                            keys[start_i + int64(idx)]
-                            if idx < ulength
-                            else int64(LARGEST)
-                        )
+                        if idx < ulength:
+                            slot = start_i + int64(idx)
+                            k = _pack_pair(indices[slot], distances[slot], by_distance)
+                        else:
+                            k = int64(LARGEST)
                         tile[idx] = _sort_lanes(k, lane)
                     else:
                         tile[idx] = int64(LARGEST)
@@ -514,9 +602,8 @@ def _sort_short_rows(
 
 
 @cuda.jit(cache=True, lto=True)
-def _sort_long_rows(
+def _sort_long_pairs(
     offsets,
-    keys,
     indices,
     distances,
     by_distance,
@@ -524,7 +611,7 @@ def _sort_long_rows(
     long_count,
     long_rows,
 ):
-    """Sort and unpack the rows that :func:`_sort_short_rows` listed."""
+    """Sort paired CSR rows longer than :data:`WARP_ROW` in place, one block/row."""
     tile = cuda.shared.array(BLOCK_ROW, int64)
     count = int64(long_count[0])
     if count <= 0:
@@ -540,12 +627,13 @@ def _sort_long_rows(
         start_i = int64(offsets[row])
         end_i = int64(offsets[row + 1])
         length = int32(end_i - start_i)
-        if length > int32(0):
+        if length > int32(1):
             ulength = uint32(length)
             if length <= int32(BLOCK_ROW):
                 item = uthread
                 while item < ulength:
-                    tile[item] = keys[start_i + int64(item)]
+                    slot = start_i + int64(item)
+                    tile[item] = _pack_pair(indices[slot], distances[slot], by_distance)
                     item = uint32(item + ubdim)
                 cuda.syncthreads()
                 _sort_by_block(tile, length, thread, bdim)
@@ -561,19 +649,9 @@ def _sort_long_rows(
                     )
                     item = uint32(item + ubdim)
             else:
-                sorted_keys = keys[start_i:end_i]
-                _sort_by_block(sorted_keys, length, thread, bdim)
-                item = uthread
-                while item < ulength:
-                    _write_match(
-                        sorted_keys[item],
-                        start_i + int64(item),
-                        indices,
-                        distances,
-                        by_distance,
-                        with_distances,
-                    )
-                    item = uint32(item + ubdim)
+                _sort_pairs_by_block(
+                    indices, distances, start_i, length, thread, bdim, by_distance
+                )
             cuda.syncthreads()
         entry += gdim
 
@@ -633,44 +711,50 @@ def sort_indices(offsets, indices, stream):
         release_after(stream, long_count, long_rows)
 
 
-def sort_keys(offsets, keys, indices, distances, order, stream):
-    """Sort every CSR row of ``keys`` and unpack it into ``indices`` and ``distances``.
+def sort_pairs(offsets, indices, distances, order, stream, *, write_distances=True):
+    """Sort every CSR row of ``(indices, distances)`` in place on ``stream``.
 
     Parameters
     ----------
     offsets : device array of int64, shape (rows + 1,)
         CSR row offsets.
-    keys : device array of int64
-        One key per match, as written by a fill with ``key_order=order``.
     indices : device array of int32
-        Receives the original index of every match, in sorted order.
-    distances : device array of float32 or None
-        Receives the squared distance of every match, if not None.
+        Match original indices, sorted in place per row.
+    distances : device array of float32
+        Match squared distances aligned with ``indices``. Sorted in place when
+        ``write_distances`` is True (and for rows longer than :data:`BLOCK_ROW`).
     order : {"index", "distance"}
-        The order of the keys: by index, or by squared distance, then index.
+        Row sort key: by original index, or by squared distance then index.
     stream : cuda.core.Stream
         The stream of every kernel.
+    write_distances : bool, default=True
+        Whether to write sorted distances back for rows up to :data:`BLOCK_ROW`.
+        Set False when ``distances`` is a temporary buffer for distance-ordered
+        index-only searches.
+
+    Notes
+    -----
+    Nothing is written when ``offsets[-1]`` exceeds ``indices.size`` or
+    ``distances.size`` (overflow). Checked on the device with zero host
+    synchronization.
     """
     n_rows = len(offsets) - 1
-    if n_rows <= 0 or not keys.size:
+    if n_rows <= 0 or not indices.size:
         return
-    with_distances = distances is not None
-    if not with_distances:
-        distances = no_distances()
-    may_have_long = keys.size > WARP_ROW
+    may_have_long = indices.size > WARP_ROW
     if may_have_long:
         long_count = zeros(1, np.int32, stream=stream)
         long_rows = empty(n_rows, np.int32, stream=stream)
     else:
         long_count = long_rows = _no_long()
     arguments = (
-        *as_numba(offsets, keys, indices, distances),
+        *as_numba(offsets, indices, distances),
         int(order == "distance"),
-        int(with_distances),
+        int(write_distances),
         *as_numba(long_count, long_rows),
     )
-    launch(_sort_short_rows, n_rows * WARP, stream, *arguments, block=WARP_BLOCK)
+    launch(_sort_short_pairs, n_rows * WARP, stream, *arguments, block=WARP_BLOCK)
     if may_have_long:
         blocks = BLOCKS_PER_MULTIPROCESSOR * _multiprocessors(current_device_id())
-        launch_kernel(_sort_long_rows, blocks, BLOCK_THREADS, stream, *arguments)
+        launch_kernel(_sort_long_pairs, blocks, BLOCK_THREADS, stream, *arguments)
         release_after(stream, long_count, long_rows)
