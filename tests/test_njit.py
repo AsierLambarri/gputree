@@ -161,6 +161,41 @@ class NjitCallers(unittest.TestCase):
         with self.assertRaisesRegex(TypingError, "constant"):
             flag_from_argument(tree, queries, True)
 
+    def test_plain_python_gpu_zero_numba_import(self):
+        """Plain-Python GPU usage never imports ``numba`` or ``llvmlite``."""
+        import subprocess
+        import sys
+
+        code = """
+import sys
+import numpy as np
+from gputree import Rows, gpuKDTree
+from gputree.sklearn import gpuKDTree as SkGPU
+assert "numba" not in sys.modules
+assert "llvmlite" not in sys.modules
+rng = np.random.default_rng(7)
+pts = rng.random((2000, 3), dtype=np.float32)
+qs = rng.random((100, 3), dtype=np.float32)
+tree = gpuKDTree(pts)
+tree.query(qs, k=4)
+tree.query_radius(qs, 0.2, return_sorted="distance", return_distance=True)
+tree.query_length(qs, 0.2)
+sk = SkGPU(pts)
+sk.query(qs, k=4)
+sk.query_radius(qs, 0.2, count_only=True)
+assert "numba" not in sys.modules
+assert "llvmlite" not in sys.modules
+print("ZERO_NUMBA_OK")
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"{proc.stdout}\n{proc.stderr}")
+        self.assertIn("ZERO_NUMBA_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

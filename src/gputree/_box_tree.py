@@ -35,9 +35,8 @@ from functools import cache
 from typing import Any, Self
 
 import numpy as np
-from numba import njit
 
-from ._jit import jitable, register_namedtuple
+from ._jit import ensure_cpu_registered, jitable, register_namedtuple
 
 LEAF_BITS = 6
 """Trees of ``n`` points have ``2 ** (n.bit_length() - LEAF_BITS)`` leaves."""
@@ -294,18 +293,8 @@ def widest_axis(lower, upper, node):
     return best
 
 
-@njit(cache=True)
-def build_tree_host(points):
-    """Build the box tree of host ``points`` on the CPU.
-
-    Returns
-    -------
-    packed : ndarray, shape (n, m)
-    ids : ndarray of int32, shape (n,)
-    lower, upper : ndarray, shape (m, 2 * leaves)
-    split_axes : ndarray of int32, shape (buckets,)
-    split_values : ndarray, shape (buckets,)
-    """
+def _build_tree_host_impl(points):
+    """Build the box tree of host ``points`` on the CPU (Numba kernel body)."""
     n, dimensions = points.shape
     depth = bucket_depth(n)
     leaves = 1 << depth
@@ -337,3 +326,26 @@ def build_tree_host(points):
     lower = np.ascontiguousarray(lower[:, :boxes])
     upper = np.ascontiguousarray(upper[:, :boxes])
     return packed, order, lower, upper, split_axes, split_values
+
+
+@cache
+def _compiled_build_tree_host():
+    """Lazily compile :func:`_build_tree_host_impl` with CPU Numba."""
+    ensure_cpu_registered()
+    from numba import njit
+
+    return njit(cache=True)(_build_tree_host_impl)
+
+
+def build_tree_host(points):
+    """Build the box tree of host ``points`` on the CPU.
+
+    Returns
+    -------
+    packed : ndarray, shape (n, m)
+    ids : ndarray of int32, shape (n,)
+    lower, upper : ndarray, shape (m, 2 * leaves)
+    split_axes : ndarray of int32, shape (buckets,)
+    split_values : ndarray, shape (buckets,)
+    """
+    return _compiled_build_tree_host()(points)

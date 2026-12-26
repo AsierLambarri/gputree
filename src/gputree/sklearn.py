@@ -8,8 +8,6 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from ._adapter import TreeAdapter, _import_engine
-from ._cpu_build import pack_boxes, unpack_boxes
-from ._cpu_search import query_cpu, radius_counts_cpu, radius_rows_cpu
 from ._rows import Rows
 from ._validation import (
     as_host_queries,
@@ -20,6 +18,7 @@ from ._validation import (
     check_walk,
     is_device_array,
 )
+from .kd_tree import _get_cpu_build, _get_cpu_search
 from .kd_tree import cpuKDTree as _BaseCPUKDTree
 
 Walk = Literal["auto", "stack", "warp"]
@@ -106,6 +105,7 @@ class gpuKDTree(TreeAdapter):  # noqa: N801
     def to_cpu(self) -> "cpuKDTree":
         """Copy tree arrays to RAM as :class:`gputree.sklearn.cpuKDTree`."""
         points, ids, lower, upper, split_axes, split_values = self._engine.host_arrays()
+        _, pack_boxes, _, _ = _get_cpu_build()
         boxes = pack_boxes(lower, upper)
         base = _BaseCPUKDTree._from_arrays(points, ids, split_axes, split_values, boxes)
         tree = cpuKDTree.__new__(cpuKDTree)
@@ -296,6 +296,7 @@ class cpuKDTree:  # noqa: N801
 
     def to_gpu(self) -> gpuKDTree:
         """Upload tree arrays to GPU as :class:`gputree.sklearn.gpuKDTree`."""
+        _, _, _, unpack_boxes = _get_cpu_build()
         lower, upper = unpack_boxes(self._tree._boxes)
         engine_cls = _import_engine()
         engine = engine_cls.__new__(engine_cls)
@@ -394,6 +395,7 @@ class cpuKDTree:  # noqa: N801
             )
         check_walk(walk)
         queries = self._queries(X)
+        query_cpu, _, _ = _get_cpu_search()
         distances, indices, _ = query_cpu(
             self._tree._points,
             self._tree._ids,
@@ -464,6 +466,7 @@ class cpuKDTree:  # noqa: N801
             keep_sign=True,
         )
         if count_only:
+            _, radius_counts_cpu, _ = _get_cpu_search()
             return radius_counts_cpu(
                 self._tree._points,
                 self._tree._boxes,
@@ -472,6 +475,7 @@ class cpuKDTree:  # noqa: N801
                 queries,
                 radii,
             )
+        _, _, radius_rows_cpu = _get_cpu_search()
         offsets, out_ids, out_d2, _ = radius_rows_cpu(
             self._tree._points,
             self._tree._ids,

@@ -700,6 +700,62 @@ print("OK")
             th.join()
         self.assertEqual(errors, [])
 
+    def test_deferred_numba_import_and_cached_njit_reload(self):
+        """Deferred Numba hook registers on reverse import and cached @njit reloads."""
+        import os
+        import tempfile
+        import textwrap
+
+        with tempfile.TemporaryDirectory() as tmp:
+            script = os.path.join(tmp, "cached_cpu_njit.py")
+            with open(script, "w") as handle:
+                handle.write(
+                    textwrap.dedent(
+                        """
+                        import sys
+                        import numpy as np
+                        import gputree
+                        assert "numba" not in sys.modules
+                        assert "llvmlite" not in sys.modules
+                        from numba import njit
+                        from gputree import cpuKDTree
+
+                        @njit(cache=True)
+                        def run_all(pts, qs):
+                            tree = cpuKDTree(pts)
+                            d, idx, cnt = tree.query(qs, k=4)
+                            rows, rcnt = tree.query_radius(qs, 0.2, return_sorted=True)
+                            lens = tree.query_length(qs, 0.2)
+                            return d, idx, cnt, rows, rcnt, lens, tree.data.shape[0]
+
+                        rng = np.random.default_rng(11)
+                        pts = rng.random((500, 3), dtype=np.float32)
+                        qs = rng.random((40, 3), dtype=np.float32)
+                        d, idx, cnt, rows, rcnt, lens, n = run_all(pts, qs)
+                        ref = cpuKDTree(pts)
+                        rd, ri, _ = ref.query(qs, k=4)
+                        np.testing.assert_array_equal(d, rd)
+                        np.testing.assert_array_equal(idx, ri)
+                        np.testing.assert_array_equal(rcnt, lens)
+                        assert n == 500
+                        hits = sum(run_all._cache_hits.values())
+                        misses = sum(run_all._cache_misses.values())
+                        print(f"HITS={hits} MISSES={misses}")
+                        """
+                    )
+                )
+            env = dict(os.environ, NUMBA_CACHE_DIR=os.path.join(tmp, "cache"))
+            for expected in ("HITS=0 MISSES=1", "HITS=1 MISSES=0"):
+                proc = subprocess.run(
+                    [sys.executable, script],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, f"{proc.stdout}\n{proc.stderr}")
+                self.assertIn(expected, proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,13 +14,6 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from ._adapter import TreeAdapter, _import_engine
-from ._cpu_build import (
-    build_tree_cpu,
-    pack_boxes,
-    scatter_original_points,
-    unpack_boxes,
-)
-from ._cpu_search import query_cpu, radius_counts_cpu, radius_rows_cpu
 from ._rows import Rows
 from ._validation import (
     FLOAT,
@@ -44,6 +37,39 @@ FloatArray = NDArray[np.float32]
 IntArray = NDArray[np.int32]
 
 _PICKLE_VERSION = 2
+
+_cpu_build_fns: tuple[Any, Any, Any, Any] | None = None
+_cpu_search_fns: tuple[Any, Any, Any] | None = None
+
+
+def _get_cpu_build() -> tuple[Any, Any, Any, Any]:
+    """Lazily import CPU build helpers so GPU-only imports skip ``numba``."""
+    global _cpu_build_fns
+    if _cpu_build_fns is None:
+        from ._cpu_build import (
+            build_tree_cpu,
+            pack_boxes,
+            scatter_original_points,
+            unpack_boxes,
+        )
+
+        _cpu_build_fns = (
+            build_tree_cpu,
+            pack_boxes,
+            scatter_original_points,
+            unpack_boxes,
+        )
+    return _cpu_build_fns
+
+
+def _get_cpu_search() -> tuple[Any, Any, Any]:
+    """Lazily import CPU search helpers so GPU-only imports skip ``numba``."""
+    global _cpu_search_fns
+    if _cpu_search_fns is None:
+        from ._cpu_search import query_cpu, radius_counts_cpu, radius_rows_cpu
+
+        _cpu_search_fns = (query_cpu, radius_counts_cpu, radius_rows_cpu)
+    return _cpu_search_fns
 
 
 class gpuKDTree(TreeAdapter):  # noqa: N801
@@ -116,6 +142,7 @@ class gpuKDTree(TreeAdapter):  # noqa: N801
     def to_cpu(self) -> "cpuKDTree":
         """Copy tree arrays to host RAM as :class:`cpuKDTree` without rebuilding."""
         points, ids, lower, upper, split_axes, split_values = self._engine.host_arrays()
+        _, pack_boxes, _, _ = _get_cpu_build()
         boxes = pack_boxes(lower, upper)
         return cpuKDTree._from_arrays(points, ids, split_axes, split_values, boxes)
 
@@ -345,6 +372,7 @@ class cpuKDTree:  # noqa: N801
     def __init__(self, data: ArrayLike | Any) -> None:
         """Build the box tree on the CPU; see the class docstring."""
         points = as_host_points(data)
+        build_tree_cpu, _, _, _ = _get_cpu_build()
         packed, ids, split_axes, split_values, boxes = build_tree_cpu(points)
         self._install(packed, ids, split_axes, split_values, boxes)
 
@@ -384,6 +412,7 @@ class cpuKDTree:  # noqa: N801
 
     def to_gpu(self) -> gpuKDTree:
         """Upload tree arrays to GPU as :class:`gpuKDTree` without rebuilding."""
+        _, _, _, unpack_boxes = _get_cpu_build()
         lower, upper = unpack_boxes(self._boxes)
         return gpuKDTree._from_host_arrays(
             self._points,
@@ -396,6 +425,7 @@ class cpuKDTree:  # noqa: N801
 
     def __getstate__(self) -> tuple[int, tuple[Any, ...]]:
         """Return the six box-tree arrays for pickling (same format as gpuKDTree)."""
+        _, _, _, unpack_boxes = _get_cpu_build()
         lower, upper = unpack_boxes(self._boxes)
         return (
             _PICKLE_VERSION,
@@ -430,6 +460,7 @@ class cpuKDTree:  # noqa: N801
         upper = np.ascontiguousarray(upper, dtype=FLOAT)
         split_axes = np.ascontiguousarray(split_axes, dtype=INDEX)
         split_values = np.ascontiguousarray(split_values, dtype=FLOAT)
+        _, pack_boxes, _, _ = _get_cpu_build()
         boxes = pack_boxes(lower, upper)
         self._install(points, ids, split_axes, split_values, boxes)
 
@@ -450,6 +481,7 @@ class cpuKDTree:  # noqa: N801
             if self._n == 0:
                 reconstructed = np.empty((0, self._m), dtype=FLOAT)
             else:
+                _, _, scatter_original_points, _ = _get_cpu_build()
                 reconstructed = scatter_original_points(self._points, self._ids)
             with self._lock:
                 if self._data is None:
@@ -484,6 +516,7 @@ class cpuKDTree:  # noqa: N801
         check_walk(walk)
         bound = check_upper_bound(distance_upper_bound, p)
         queries, _ = as_host_queries(X, self._m, flatten=True)
+        query_cpu, _, _ = _get_cpu_search()
         return query_cpu(
             self._points,
             self._ids,
@@ -550,6 +583,7 @@ class cpuKDTree:  # noqa: N801
         check_walk(walk)
         queries, batch_shape = as_host_queries(X, self._m, flatten=True)
         radii = as_radii(r, batch_shape, p, device=False)
+        _, _, radius_rows_cpu = _get_cpu_search()
         offsets, out_ids, out_d2, counts = radius_rows_cpu(
             self._points,
             self._ids,
@@ -617,6 +651,7 @@ class cpuKDTree:  # noqa: N801
         check_walk(walk)
         queries, batch_shape = as_host_queries(X, self._m, flatten=True)
         radii = as_radii(r, batch_shape, p, device=False)
+        _, radius_counts_cpu, _ = _get_cpu_search()
         return radius_counts_cpu(
             self._points,
             self._boxes,

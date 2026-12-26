@@ -40,6 +40,9 @@ from ._box_tree import (
     leaf_depth,
     node_rows,
 )
+from ._jit import ensure_cpu_registered
+
+ensure_cpu_registered()
 
 # Below this point count, a single-threaded build avoids parallel launch overhead.
 _PARALLEL_MIN_N = 16_384

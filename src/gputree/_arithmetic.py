@@ -8,39 +8,12 @@ the GPU. (Left alone, NVVM fuses some operations and LLVM on the CPU fuses
 none.) The tests compile it for the CPU to reproduce the searches exactly.
 """
 
-from numba import float32 as cpu_float32
-from numba import float64 as cpu_float64
-from numba import types as cpu_types
-from numba.core.extending import intrinsic
-from numba.core.extending import overload as cpu_overload
-
-from ._jit import jitable, register_cuda_hook
+from ._jit import jitable, register_cpu_hook, register_cuda_hook
 
 
 def fused_multiply_add_in_type(a, b, c):
     """Return ``a * b + c`` rounded once in the type of ``c``, float32 or float64."""
     return a * b + c
-
-
-@intrinsic
-def _llvm_fma_in_type(typing_context, a, b, c):
-    """Lower ``a * b + c`` to the LLVM fused multiply-add of ``c``'s type."""
-    signature = c(c, c, c)
-
-    def codegen(context, builder, signature, arguments):
-        """Emit the ``llvm.fma`` call."""
-        value_type = context.get_value_type(signature.return_type)
-        function = builder.module.declare_intrinsic("llvm.fma", [value_type] * 3)
-        return builder.call(function, arguments)
-
-    return signature, codegen
-
-
-@cpu_overload(fused_multiply_add_in_type, target="cpu")
-def _fused_multiply_add_in_type_cpu(a, b, c):
-    """Fused multiply-add in float32 or float64 on the CPU."""
-    kind = cpu_float32 if c == cpu_types.float32 else cpu_float64
-    return lambda a, b, c: _llvm_fma_in_type(kind(a), kind(b), kind(c))
 
 
 def narrow(points, point, value):
@@ -52,12 +25,42 @@ def narrow(points, point, value):
     return value
 
 
-@cpu_overload(narrow, target="cpu")
-def _narrow_cpu(points, point, value):
-    """Pick the conversion to the distance precision on the CPU."""
-    if points.dtype == cpu_types.float32 and point.dtype == cpu_types.float32:
-        return lambda points, point, value: cpu_float32(value)
-    return lambda points, point, value: cpu_float64(value)
+def _register_cpu_overloads():
+    """Lazily register CPU Numba overloads for FMA and precision narrowing."""
+    from numba import float32 as cpu_float32
+    from numba import float64 as cpu_float64
+    from numba import types as cpu_types
+    from numba.core.extending import intrinsic
+    from numba.core.extending import overload as cpu_overload
+
+    @intrinsic
+    def _llvm_fma_in_type(typing_context, a, b, c):
+        """Lower ``a * b + c`` to the LLVM fused multiply-add of ``c``'s type."""
+        signature = c(c, c, c)
+
+        def codegen(context, builder, signature, arguments):
+            """Emit the ``llvm.fma`` call."""
+            value_type = context.get_value_type(signature.return_type)
+            function = builder.module.declare_intrinsic("llvm.fma", [value_type] * 3)
+            return builder.call(function, arguments)
+
+        return signature, codegen
+
+    @cpu_overload(fused_multiply_add_in_type, target="cpu")
+    def _fused_multiply_add_in_type_cpu(a, b, c):
+        """Fused multiply-add in float32 or float64 on the CPU."""
+        kind = cpu_float32 if c == cpu_types.float32 else cpu_float64
+        return lambda a, b, c: _llvm_fma_in_type(kind(a), kind(b), kind(c))
+
+    @cpu_overload(narrow, target="cpu")
+    def _narrow_cpu(points, point, value):
+        """Pick the conversion to the distance precision on the CPU."""
+        if points.dtype == cpu_types.float32 and point.dtype == cpu_types.float32:
+            return lambda points, point, value: cpu_float32(value)
+        return lambda points, point, value: cpu_float64(value)
+
+
+register_cpu_hook(_register_cpu_overloads)
 
 
 def _register_cuda_overloads(mlir_extending, mlir_types):

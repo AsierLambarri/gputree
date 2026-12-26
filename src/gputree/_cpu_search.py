@@ -35,6 +35,9 @@ from numba.extending import overload
 
 from ._box_tree import bucket_depth, leaf_depth, leaf_start
 from ._cpu_build import _atomic_add_i32, _compile_cached, _f32_bits, _u32_to_f32
+from ._jit import ensure_cpu_registered
+
+ensure_cpu_registered()
 
 _STACK_DEPTH = 32
 # 512-byte per-thread stride eliminates Intel 128B spatial-prefetcher false sharing.
