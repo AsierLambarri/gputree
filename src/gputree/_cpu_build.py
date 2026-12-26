@@ -30,7 +30,7 @@ import math
 from functools import cache
 
 import numpy as np
-from numba import get_num_threads, get_thread_id, njit, prange, types
+from numba import get_num_threads, njit, prange, types
 from numba.core import types as nb_types
 from numba.core.extending import intrinsic
 from numba.extending import overload
@@ -70,6 +70,18 @@ _RADIX_BINS = 256
 
 
 # Bitcast intrinsics & ordered float32 keys -----------------------------------------
+
+
+@intrinsic
+def _atomic_add_i32(typingctx, arr_ty, val_ty):
+    """Atomically add ``val`` to ``arr[0]`` and return the previous ``int32`` value."""
+    sig = nb_types.int32(arr_ty, nb_types.int32)
+
+    def codegen(context, builder, signature, args):
+        arr = context.make_helper(builder, arr_ty, value=args[0])
+        return builder.atomic_rmw("add", arr.data, args[1], ordering="monotonic")
+
+    return sig, codegen
 
 
 @intrinsic
@@ -898,6 +910,17 @@ def _select_top_pivots(pts, starts, stops, middles, axes, n_nodes, n_threads):
     chunk = (n + n_threads - 1) // n_threads
     lt_cnt = np.zeros((n_threads, n_nodes), dtype=np.int32)
     in_cnt = np.zeros((n_threads, n_nodes), dtype=np.int32)
+    use_hist = np.zeros(n_nodes, dtype=np.uint8)
+    h_scale = np.zeros(n_nodes, dtype=np.float64)
+    for ni in range(n_nodes):
+        if resolved[ni] == np.uint8(0):
+            span = np.float64(hi_b[ni]) - np.float64(lo_b[ni])
+            if span > 0.0 and math.isfinite(span):
+                sc = np.float64(255.999) / span
+                if sc > 0.0 and math.isfinite(sc):
+                    use_hist[ni] = np.uint8(1)
+                    h_scale[ni] = sc
+    b_hist = np.zeros((n_threads, n_nodes, _RADIX_BINS), dtype=np.int32)
     for t in prange(n_threads):
         s = t * chunk
         e = min(s + chunk, n)
@@ -915,12 +938,29 @@ def _select_top_pivots(pts, starts, stops, middles, axes, n_nodes, n_threads):
             hb = hi_b[ni]
             c_lt = np.int32(0)
             c_in = np.int32(0)
-            for i in range(ss, se):
-                v = pts[i, ax]
-                if v < lb:
-                    c_lt += np.int32(1)
-                elif v <= hb:
-                    c_in += np.int32(1)
+            if use_hist[ni] != np.uint8(0):
+                lo64 = np.float64(lb)
+                sc = h_scale[ni]
+                hb_row = b_hist[t, ni]
+                for i in range(ss, se):
+                    v = pts[i, ax]
+                    if v < lb:
+                        c_lt += np.int32(1)
+                    elif v <= hb:
+                        b = np.int32((np.float64(v) - lo64) * sc)
+                        if b < np.int32(0):
+                            b = np.int32(0)
+                        elif b > np.int32(255):
+                            b = np.int32(255)
+                        hb_row[b] += np.int32(1)
+                        c_in += np.int32(1)
+            else:
+                for i in range(ss, se):
+                    v = pts[i, ax]
+                    if v < lb:
+                        c_lt += np.int32(1)
+                    elif v <= hb:
+                        c_in += np.int32(1)
             lt_cnt[t, ni] = c_lt
             in_cnt[t, ni] = c_in
 
@@ -929,6 +969,8 @@ def _select_top_pivots(pts, starts, stops, middles, axes, n_nodes, n_threads):
     node_in = np.zeros(n_nodes, dtype=np.int64)
     node_off = np.zeros(n_nodes + 1, dtype=np.int64)
     t_off = np.zeros((n_threads, n_nodes), dtype=np.int64)
+    t_take = np.zeros((n_threads, n_nodes), dtype=np.int32)
+    target_bin = np.full(n_nodes, -1, dtype=np.int32)
     gather_flag = np.zeros(n_nodes, dtype=np.uint8)
     total_gather = np.int64(0)
     any_unresolved = False
@@ -942,8 +984,6 @@ def _select_top_pivots(pts, starts, stops, middles, axes, n_nodes, n_threads):
         for t in range(n_threads):
             tot_lt += lt_cnt[t, ni]
             tot_in += in_cnt[t, ni]
-        node_lt[ni] = tot_lt
-        node_in[ni] = tot_in
         mid = middles[ni]
         if lo_b[ni] == hi_b[ni] and tot_lt <= mid < tot_lt + tot_in:
             pv = lo_b[ni]
@@ -951,13 +991,48 @@ def _select_top_pivots(pts, starts, stops, middles, axes, n_nodes, n_threads):
                 pv = np.float32(0.0)
             pivots[ni] = pv
             resolved[ni] = np.uint8(1)
-        elif tot_lt <= mid < tot_lt + tot_in and total_gather + tot_in <= cap_total:
-            gather_flag[ni] = np.uint8(1)
-            run = total_gather
-            for t in range(n_threads):
-                t_off[t, ni] = run
-                run += in_cnt[t, ni]
-            total_gather = run
+        elif tot_lt <= mid < tot_lt + tot_in:
+            if use_hist[ni] != np.uint8(0):
+                rem = mid - tot_lt
+                acc = np.int64(0)
+                chosen = np.int32(255)
+                chosen_cnt = np.int64(0)
+                for b in range(_RADIX_BINS):
+                    bc = np.int64(0)
+                    for t in range(n_threads):
+                        bc += b_hist[t, ni, b]
+                    if acc + bc > rem:
+                        chosen = np.int32(b)
+                        chosen_cnt = bc
+                        break
+                    acc += bc
+                if chosen_cnt > 0 and total_gather + chosen_cnt <= cap_total:
+                    target_bin[ni] = chosen
+                    node_lt[ni] = tot_lt + acc
+                    node_in[ni] = chosen_cnt
+                    gather_flag[ni] = np.uint8(1)
+                    run = total_gather
+                    for t in range(n_threads):
+                        tc = b_hist[t, ni, chosen]
+                        t_off[t, ni] = run
+                        t_take[t, ni] = tc
+                        run += tc
+                    total_gather = run
+                else:
+                    any_unresolved = True
+            elif total_gather + tot_in <= cap_total:
+                node_lt[ni] = tot_lt
+                node_in[ni] = tot_in
+                gather_flag[ni] = np.uint8(1)
+                run = total_gather
+                for t in range(n_threads):
+                    tc = in_cnt[t, ni]
+                    t_off[t, ni] = run
+                    t_take[t, ni] = tc
+                    run += tc
+                total_gather = run
+            else:
+                any_unresolved = True
         else:
             any_unresolved = True
     node_off[n_nodes] = total_gather
@@ -970,7 +1045,7 @@ def _select_top_pivots(pts, starts, stops, middles, axes, n_nodes, n_threads):
             if s >= e:
                 continue
             for ni in range(n_nodes):
-                if gather_flag[ni] == np.uint8(0) or in_cnt[t, ni] <= 0:
+                if gather_flag[ni] == np.uint8(0) or t_take[t, ni] <= 0:
                     continue
                 ss = max(s, starts[ni])
                 se = min(e, stops[ni])
@@ -980,11 +1055,27 @@ def _select_top_pivots(pts, starts, stops, middles, axes, n_nodes, n_threads):
                 lb = lo_b[ni]
                 hb = hi_b[ni]
                 dst = t_off[t, ni]
-                for i in range(ss, se):
-                    v = pts[i, ax]
-                    if lb <= v <= hb:
-                        cands[dst] = v
-                        dst += 1
+                tb = target_bin[ni]
+                if tb >= 0:
+                    lo64 = np.float64(lb)
+                    sc = h_scale[ni]
+                    for i in range(ss, se):
+                        v = pts[i, ax]
+                        if lb <= v <= hb:
+                            b = np.int32((np.float64(v) - lo64) * sc)
+                            if b < np.int32(0):
+                                b = np.int32(0)
+                            elif b > np.int32(255):
+                                b = np.int32(255)
+                            if b == tb:
+                                cands[dst] = v
+                                dst += 1
+                else:
+                    for i in range(ss, se):
+                        v = pts[i, ax]
+                        if lb <= v <= hb:
+                            cands[dst] = v
+                            dst += 1
         for ni in prange(n_nodes):
             if gather_flag[ni] != np.uint8(0):
                 s0 = node_off[ni]
@@ -1402,31 +1493,73 @@ def _parallel_partition_inplace(
         l_len = sp - s0
         ls = s0 + (p * l_len) // n_parts
         le = s0 + ((p + 1) * l_len) // n_parts
-        for d in range(m):
-            lo = np.float32(np.inf)
-            hi = np.float32(-np.inf)
-            for i in range(ls, le):
-                v = pts[i, d]
-                if v < lo:
-                    lo = v
-                if v > hi:
-                    hi = v
-            c_lo[task, 0, d] = lo
-            c_hi[task, 0, d] = hi
         r_len = s1 - sp
         rs = sp + (p * r_len) // n_parts
         re = sp + ((p + 1) * r_len) // n_parts
-        for d in range(m):
-            lo = np.float32(np.inf)
-            hi = np.float32(-np.inf)
+        if m == 3:
+            l0 = l1 = l2 = np.float32(np.inf)
+            h0 = h1 = h2 = np.float32(-np.inf)
+            for i in range(ls, le):
+                v0 = pts[i, 0]
+                v1 = pts[i, 1]
+                v2 = pts[i, 2]
+                if v0 < l0:
+                    l0 = v0
+                if v0 > h0:
+                    h0 = v0
+                if v1 < l1:
+                    l1 = v1
+                if v1 > h1:
+                    h1 = v1
+                if v2 < l2:
+                    l2 = v2
+                if v2 > h2:
+                    h2 = v2
+            c_lo[task, 0, 0] = l0
+            c_lo[task, 0, 1] = l1
+            c_lo[task, 0, 2] = l2
+            c_hi[task, 0, 0] = h0
+            c_hi[task, 0, 1] = h1
+            c_hi[task, 0, 2] = h2
+            l0 = l1 = l2 = np.float32(np.inf)
+            h0 = h1 = h2 = np.float32(-np.inf)
             for i in range(rs, re):
-                v = pts[i, d]
-                if v < lo:
-                    lo = v
-                if v > hi:
-                    hi = v
-            c_lo[task, 1, d] = lo
-            c_hi[task, 1, d] = hi
+                v0 = pts[i, 0]
+                v1 = pts[i, 1]
+                v2 = pts[i, 2]
+                if v0 < l0:
+                    l0 = v0
+                if v0 > h0:
+                    h0 = v0
+                if v1 < l1:
+                    l1 = v1
+                if v1 > h1:
+                    h1 = v1
+                if v2 < l2:
+                    l2 = v2
+                if v2 > h2:
+                    h2 = v2
+            c_lo[task, 1, 0] = l0
+            c_lo[task, 1, 1] = l1
+            c_lo[task, 1, 2] = l2
+            c_hi[task, 1, 0] = h0
+            c_hi[task, 1, 1] = h1
+            c_hi[task, 1, 2] = h2
+        else:
+            for i in range(ls, le):
+                for d in range(m):
+                    v = pts[i, d]
+                    if v < c_lo[task, 0, d]:
+                        c_lo[task, 0, d] = v
+                    if v > c_hi[task, 0, d]:
+                        c_hi[task, 0, d] = v
+            for i in range(rs, re):
+                for d in range(m):
+                    v = pts[i, d]
+                    if v < c_lo[task, 1, d]:
+                        c_lo[task, 1, d] = v
+                    if v > c_hi[task, 1, d]:
+                        c_hi[task, 1, d] = v
 
     out_lo = np.full((2 * n_nodes, m), np.float32(np.inf), dtype=np.float32)
     out_hi = np.full((2 * n_nodes, m), np.float32(-np.inf), dtype=np.float32)
@@ -1598,17 +1731,21 @@ def _make_subtree_runner(dim_tag: int, parallel: bool):
             t_off_l = np.empty((n_threads, _BLOCK_STRIDE), dtype=np.int32)
             t_off_r = np.empty((n_threads, _BLOCK_STRIDE), dtype=np.int32)
 
-            # Split levels 4..6 one level at a time, then finish L2-local subtrees
-            # inside a single unified prange to halve LLVM compile time.
+            # Split intermediate levels one level at a time, then dynamically
+            # work-steal L2-local subtrees so heterogeneous cores and skewed
+            # spatial distributions stay balanced.
             target_depth = top_depth
-            if target_depth == 4 and ldepth >= 5 and n >= 65_536:
+            if target_depth < 5 and ldepth >= 5 and n >= 65_536:
                 target_depth = 5
-            if target_depth == 5 and ldepth >= 6 and n >= 262_144:
+            if target_depth < 6 and ldepth >= 6 and n >= 262_144:
                 target_depth = 6
-            if target_depth == 6 and ldepth >= 7 and n >= 1_048_576:
+            if target_depth < 7 and ldepth >= 7 and n >= 524_288:
                 target_depth = 7
+            if target_depth < 8 and ldepth >= 8 and n >= 2_097_152:
+                target_depth = 8
 
             n_passes = (target_depth - top_depth) + 1
+            cursor = np.zeros(1, dtype=np.int32)
             for pass_idx in range(n_passes):
                 cur_level = top_depth + pass_idx
                 stop_level = (
@@ -1618,27 +1755,36 @@ def _make_subtree_runner(dim_tag: int, parallel: bool):
                 )
                 first_node = np.int64(1) << cur_level
                 n_tasks = int(first_node)
-                for sub in prange(n_tasks):
-                    tid = get_thread_id()
-                    _build_subtree_bounded(
-                        pts,
-                        ids,
-                        boxes,
-                        split_axes,
-                        split_values,
-                        first_node + sub,
-                        np.int64(cur_level),
-                        stop_level,
-                        bdepth,
-                        ldepth,
-                        n,
-                        m,
-                        t_st_node[tid],
-                        t_st_lvl[tid],
-                        t_off_l[tid],
-                        t_off_r[tid],
-                        dim_tag,
-                    )
+                cursor[0] = np.int32(0)
+                n_workers = n_threads if n_threads < n_tasks else n_tasks
+                for tid in prange(n_workers):
+                    st_n = t_st_node[tid]
+                    st_l = t_st_lvl[tid]
+                    ol = t_off_l[tid]
+                    or_ = t_off_r[tid]
+                    for _ in range(n_tasks):
+                        sub = _atomic_add_i32(cursor, np.int32(1))
+                        if sub >= n_tasks:
+                            break
+                        _build_subtree_bounded(
+                            pts,
+                            ids,
+                            boxes,
+                            split_axes,
+                            split_values,
+                            first_node + np.int64(sub),
+                            np.int64(cur_level),
+                            stop_level,
+                            bdepth,
+                            ldepth,
+                            n,
+                            m,
+                            st_n,
+                            st_l,
+                            ol,
+                            or_,
+                            dim_tag,
+                        )
 
         return _compile_cached(_run_par, suffix, parallel=True)
 
@@ -1778,7 +1924,7 @@ def build_tree_cpu(points):
         boxes[1, 1, :] = root_hi
         packed = np.empty((n, m), dtype=np.float32)
         ids = np.empty(n, dtype=np.int32)
-        top_depth = 4
+        top_depth = min(4, max(1, (n_threads - 1).bit_length()))
         _build_top_levels_py(
             points,
             packed,
