@@ -54,11 +54,14 @@ _CELL_KNN_MAX_K = 32
 _ONEPASS_MIN_QUERIES = 256
 _ONEPASS_MAX_ESTIMATE = 48_000_000
 _LOCAL_D2_CAP = 4096
+_PACK_SORT_CAP = 4096
+_CELL_BLK_D2_CAP = 16384
 _OFFSET_MAX = np.int64(9_223_372_036_854_775_807)
 
 ORDER_NONE = 0
 ORDER_INDEX = 1
 ORDER_DISTANCE = 2
+ORDER_DISTANCE_UNSORTED = 3
 
 _EMPTY_MASK = np.empty(0, dtype=np.uint8)
 _EMPTY_F32_1D = np.empty(0, dtype=np.float32)
@@ -619,6 +622,481 @@ def _introsort_by_distance(out_ids, out_d2, start, stop, st_lo, st_hi, st_dp):
                 sp += 1
 
 
+@njit(inline="always")
+def _bit_length_u64(x):
+    """Return bit length of positive ``uint64`` ``x`` (1..64)."""
+    b = np.int32(0)
+    if x >> np.uint64(32):
+        x >>= np.uint64(32)
+        b += np.int32(32)
+    if x >> np.uint64(16):
+        x >>= np.uint64(16)
+        b += np.int32(16)
+    if x >> np.uint64(8):
+        x >>= np.uint64(8)
+        b += np.int32(8)
+    if x >> np.uint64(4):
+        x >>= np.uint64(4)
+        b += np.int32(4)
+    if x >> np.uint64(2):
+        x >>= np.uint64(2)
+        b += np.int32(2)
+    if x >> np.uint64(1):
+        b += np.int32(1)
+    return b + np.int32(1)
+
+
+@njit
+def _heapsort_i64_range(keys, start, stop):
+    """Sort ``keys[start:stop]`` ascending in place via heapsort."""
+    length = stop - start
+    for root in range((length >> 1) - 1, -1, -1):
+        slot = root
+        val = keys[start + slot]
+        child = (slot << 1) + 1
+        while child < length:
+            cv = keys[start + child]
+            if child + 1 < length and keys[start + child + 1] > cv:
+                child += 1
+                cv = keys[start + child]
+            if cv <= val:
+                break
+            keys[start + slot] = cv
+            slot = child
+            child = (slot << 1) + 1
+        keys[start + slot] = val
+    for end in range(length - 1, 0, -1):
+        val = keys[start + end]
+        keys[start + end] = keys[start]
+        slot = 0
+        child = 1
+        while child < end:
+            cv = keys[start + child]
+            if child + 1 < end and keys[start + child + 1] > cv:
+                child += 1
+                cv = keys[start + child]
+            if cv <= val:
+                break
+            keys[start + slot] = cv
+            slot = child
+            child = (slot << 1) + 1
+        keys[start + slot] = val
+
+
+@njit
+def _introsort_i64_range(keys, start, stop, st_lo, st_hi, st_dp):
+    """Zero-allocation introsort of ``int64`` ``keys[start:stop]`` ascending."""
+    n_row = stop - start
+    if n_row <= 1:
+        return
+    if n_row <= 24:
+        for i in range(start + 1, stop):
+            v = keys[i]
+            j = i - 1
+            while j >= start and keys[j] > v:
+                keys[j + 1] = keys[j]
+                j -= 1
+            keys[j + 1] = v
+        return
+    st_lo[0] = np.int64(start)
+    st_hi[0] = np.int64(stop)
+    st_dp[0] = np.int32(32)
+    sp = 1
+    while sp > 0:
+        sp -= 1
+        lo = st_lo[sp]
+        hi = st_hi[sp]
+        dp = st_dp[sp]
+        ln = hi - lo
+        if ln <= 24:
+            for i in range(lo + 1, hi):
+                v = keys[i]
+                j = i - 1
+                while j >= lo and keys[j] > v:
+                    keys[j + 1] = keys[j]
+                    j -= 1
+                keys[j + 1] = v
+            continue
+        if dp <= 0:
+            _heapsort_i64_range(keys, lo, hi)
+            continue
+        mid = lo + (ln >> 1)
+        last = hi - 1
+        if keys[lo] > keys[mid]:
+            keys[lo], keys[mid] = keys[mid], keys[lo]
+        if keys[mid] > keys[last]:
+            keys[mid], keys[last] = keys[last], keys[mid]
+            if keys[lo] > keys[mid]:
+                keys[lo], keys[mid] = keys[mid], keys[lo]
+        pv = keys[mid]
+        p1 = last - 1
+        keys[mid], keys[p1] = keys[p1], keys[mid]
+        i = lo
+        j = p1
+        for _ in range(ln + 2):
+            i += 1
+            while i < p1 and keys[i] < pv:
+                i += 1
+            j -= 1
+            while j > lo and keys[j] > pv:
+                j -= 1
+            if i >= j:
+                break
+            keys[i], keys[j] = keys[j], keys[i]
+        keys[p1], keys[i] = keys[i], keys[p1]
+        ll = i - lo
+        rl = hi - (i + 1)
+        ndp = dp - np.int32(1)
+        if ll > rl:
+            if ll > 1:
+                st_lo[sp] = lo
+                st_hi[sp] = i
+                st_dp[sp] = ndp
+                sp += 1
+            if rl > 1:
+                st_lo[sp] = i + 1
+                st_hi[sp] = hi
+                st_dp[sp] = ndp
+                sp += 1
+        else:
+            if rl > 1:
+                st_lo[sp] = i + 1
+                st_hi[sp] = hi
+                st_dp[sp] = ndp
+                sp += 1
+            if ll > 1:
+                st_lo[sp] = lo
+                st_hi[sp] = i
+                st_dp[sp] = ndp
+                sp += 1
+
+
+@njit
+def _sort_packed_dist_buckets(
+    kbuf,
+    aux,
+    bbuf,
+    hist,
+    off,
+    d2_arr,
+    d2_off,
+    n_row,
+    min_d2,
+    max_d2,
+    min_k,
+    max_k,
+    st_lo,
+    st_hi,
+    st_dp,
+):
+    """Sort packed ``(f32_bits(d2) << 32) | id`` keys via 64-bucket radix + introsort.
+
+    Returns True when the sorted keys live in ``aux``, False when in ``kbuf``.
+    """
+    if min_k == max_k:
+        return False
+    if n_row < 48:
+        _introsort_i64_range(kbuf, np.int64(0), np.int64(n_row), st_lo, st_hi, st_dp)
+        return False
+    for b in range(64):
+        hist[b] = np.int32(0)
+    span_d = np.float64(max_d2) - np.float64(min_d2)
+    if span_d > 0.0 and math.isfinite(span_d):
+        scale = np.float64(63.999) / span_d
+        lo_d = np.float64(min_d2)
+        for i in range(n_row):
+            b = np.int32((np.float64(d2_arr[d2_off + i]) - lo_d) * scale)
+            if b < np.int32(0):
+                b = np.int32(0)
+            elif b > np.int32(63):
+                b = np.int32(63)
+            bbuf[i] = np.uint8(b)
+            hist[b] += np.int32(1)
+    else:
+        span_k = np.uint64(max_k - min_k)
+        bl = _bit_length_u64(span_k)
+        shift = np.uint64(bl - 6) if bl > 6 else np.uint64(0)
+        for i in range(n_row):
+            b = np.int32((np.uint64(kbuf[i] - min_k) >> shift) & np.uint64(63))
+            bbuf[i] = np.uint8(b)
+            hist[b] += np.int32(1)
+    acc = np.int32(0)
+    for b in range(64):
+        off[b] = acc
+        acc += hist[b]
+        hist[b] = off[b]
+    off[64] = acc
+    for i in range(n_row):
+        b = np.int32(bbuf[i])
+        pos = hist[b]
+        hist[b] = pos + np.int32(1)
+        aux[pos] = kbuf[i]
+    for b in range(64):
+        b0 = np.int64(off[b])
+        b1 = np.int64(off[b + 1])
+        blen = b1 - b0
+        if blen > 1:
+            if blen <= 24:
+                for i in range(b0 + 1, b1):
+                    v = aux[i]
+                    j = i - 1
+                    while j >= b0 and aux[j] > v:
+                        aux[j + 1] = aux[j]
+                        j -= 1
+                    aux[j + 1] = v
+            else:
+                _introsort_i64_range(aux, b0, b1, st_lo, st_hi, st_dp)
+    return True
+
+
+@njit
+def _introsort_by_local_d2(
+    out_ids, local_d2, start, d2_off, n_row, st_lo, st_hi, st_dp
+):
+    """Zero-allocation introsort of ``out_ids[start:start+n_row]`` by ``local_d2``."""
+    if n_row <= 1:
+        return
+    if n_row <= 24:
+        for i in range(1, n_row):
+            vd = local_d2[d2_off + i]
+            vi = out_ids[start + i]
+            j = i - 1
+            while j >= 0 and (
+                local_d2[d2_off + j] > vd
+                or (local_d2[d2_off + j] == vd and out_ids[start + j] > vi)
+            ):
+                local_d2[d2_off + j + 1] = local_d2[d2_off + j]
+                out_ids[start + j + 1] = out_ids[start + j]
+                j -= 1
+            local_d2[d2_off + j + 1] = vd
+            out_ids[start + j + 1] = vi
+        return
+    st_lo[0] = np.int64(0)
+    st_hi[0] = np.int64(n_row)
+    st_dp[0] = np.int32(32)
+    sp = 1
+    while sp > 0:
+        sp -= 1
+        lo = st_lo[sp]
+        hi = st_hi[sp]
+        dp = st_dp[sp]
+        ln = hi - lo
+        if ln <= 24:
+            for i in range(lo + 1, hi):
+                vd = local_d2[d2_off + i]
+                vi = out_ids[start + i]
+                j = i - 1
+                while j >= lo and (
+                    local_d2[d2_off + j] > vd
+                    or (local_d2[d2_off + j] == vd and out_ids[start + j] > vi)
+                ):
+                    local_d2[d2_off + j + 1] = local_d2[d2_off + j]
+                    out_ids[start + j + 1] = out_ids[start + j]
+                    j -= 1
+                local_d2[d2_off + j + 1] = vd
+                out_ids[start + j + 1] = vi
+            continue
+        if dp <= 0:
+            _sort_row_by_local_d2(
+                out_ids, local_d2[d2_off + lo : d2_off + hi], start + lo, ln
+            )
+            continue
+        mid = lo + (ln >> 1)
+        last = hi - 1
+        if local_d2[d2_off + lo] > local_d2[d2_off + mid] or (
+            local_d2[d2_off + lo] == local_d2[d2_off + mid]
+            and out_ids[start + lo] > out_ids[start + mid]
+        ):
+            local_d2[d2_off + lo], local_d2[d2_off + mid] = (
+                local_d2[d2_off + mid],
+                local_d2[d2_off + lo],
+            )
+            out_ids[start + lo], out_ids[start + mid] = (
+                out_ids[start + mid],
+                out_ids[start + lo],
+            )
+        if local_d2[d2_off + mid] > local_d2[d2_off + last] or (
+            local_d2[d2_off + mid] == local_d2[d2_off + last]
+            and out_ids[start + mid] > out_ids[start + last]
+        ):
+            local_d2[d2_off + mid], local_d2[d2_off + last] = (
+                local_d2[d2_off + last],
+                local_d2[d2_off + mid],
+            )
+            out_ids[start + mid], out_ids[start + last] = (
+                out_ids[start + last],
+                out_ids[start + mid],
+            )
+            if local_d2[d2_off + lo] > local_d2[d2_off + mid] or (
+                local_d2[d2_off + lo] == local_d2[d2_off + mid]
+                and out_ids[start + lo] > out_ids[start + mid]
+            ):
+                local_d2[d2_off + lo], local_d2[d2_off + mid] = (
+                    local_d2[d2_off + mid],
+                    local_d2[d2_off + lo],
+                )
+                out_ids[start + lo], out_ids[start + mid] = (
+                    out_ids[start + mid],
+                    out_ids[start + lo],
+                )
+        pd = local_d2[d2_off + mid]
+        pi = out_ids[start + mid]
+        p1 = last - 1
+        local_d2[d2_off + mid], local_d2[d2_off + p1] = (
+            local_d2[d2_off + p1],
+            local_d2[d2_off + mid],
+        )
+        out_ids[start + mid], out_ids[start + p1] = (
+            out_ids[start + p1],
+            out_ids[start + mid],
+        )
+        i = lo
+        j = p1
+        for _ in range(ln + 2):
+            i += 1
+            while i < p1 and (
+                local_d2[d2_off + i] < pd
+                or (local_d2[d2_off + i] == pd and out_ids[start + i] < pi)
+            ):
+                i += 1
+            j -= 1
+            while j > lo and (
+                local_d2[d2_off + j] > pd
+                or (local_d2[d2_off + j] == pd and out_ids[start + j] > pi)
+            ):
+                j -= 1
+            if i >= j:
+                break
+            local_d2[d2_off + i], local_d2[d2_off + j] = (
+                local_d2[d2_off + j],
+                local_d2[d2_off + i],
+            )
+            out_ids[start + i], out_ids[start + j] = (
+                out_ids[start + j],
+                out_ids[start + i],
+            )
+        local_d2[d2_off + p1], local_d2[d2_off + i] = (
+            local_d2[d2_off + i],
+            local_d2[d2_off + p1],
+        )
+        out_ids[start + p1], out_ids[start + i] = (
+            out_ids[start + i],
+            out_ids[start + p1],
+        )
+        ll = i - lo
+        rl = hi - (i + 1)
+        ndp = dp - np.int32(1)
+        if ll > rl:
+            if ll > 1:
+                st_lo[sp] = lo
+                st_hi[sp] = i
+                st_dp[sp] = ndp
+                sp += 1
+            if rl > 1:
+                st_lo[sp] = i + 1
+                st_hi[sp] = hi
+                st_dp[sp] = ndp
+                sp += 1
+        else:
+            if rl > 1:
+                st_lo[sp] = i + 1
+                st_hi[sp] = hi
+                st_dp[sp] = ndp
+                sp += 1
+            if ll > 1:
+                st_lo[sp] = lo
+                st_hi[sp] = i
+                st_dp[sp] = ndp
+                sp += 1
+
+
+@njit
+def _sort_row_dist_fast(
+    out_ids,
+    d2_arr,
+    start,
+    d2_off,
+    n_row,
+    write_d2,
+    kbuf,
+    aux,
+    bbuf,
+    hist,
+    off,
+    slo,
+    shi,
+    sdp,
+):
+    """Sort ``out_ids[start:start+n_row]`` by ``(d2_arr[d2_off:], out_ids)``."""
+    if n_row <= 1:
+        return
+    if n_row <= 24:
+        for i in range(1, n_row):
+            vd = d2_arr[d2_off + i]
+            vi = out_ids[start + i]
+            j = i - 1
+            while j >= 0 and (
+                d2_arr[d2_off + j] > vd
+                or (d2_arr[d2_off + j] == vd and out_ids[start + j] > vi)
+            ):
+                d2_arr[d2_off + j + 1] = d2_arr[d2_off + j]
+                out_ids[start + j + 1] = out_ids[start + j]
+                j -= 1
+            d2_arr[d2_off + j + 1] = vd
+            out_ids[start + j + 1] = vi
+        return
+    if n_row <= _PACK_SORT_CAP:
+        min_d2 = np.float32(np.inf)
+        max_d2 = np.float32(0.0)
+        min_k = np.int64(0x7FFFFFFFFFFFFFFF)
+        max_k = np.int64(0)
+        for i in range(n_row):
+            dv = d2_arr[d2_off + i]
+            db = np.int64(_f32_bits(dv))
+            ib = np.int64(np.uint32(out_ids[start + i]))
+            k = (db << np.int64(32)) | ib
+            kbuf[i] = k
+            if dv < min_d2:
+                min_d2 = dv
+            if dv > max_d2:
+                max_d2 = dv
+            if k < min_k:
+                min_k = k
+            if k > max_k:
+                max_k = k
+        in_aux = _sort_packed_dist_buckets(
+            kbuf,
+            aux,
+            bbuf,
+            hist,
+            off,
+            d2_arr,
+            d2_off,
+            n_row,
+            min_d2,
+            max_d2,
+            min_k,
+            max_k,
+            slo,
+            shi,
+            sdp,
+        )
+        src = aux if in_aux else kbuf
+        if write_d2:
+            for i in range(n_row):
+                k = src[i]
+                out_ids[start + i] = np.int32(k & np.int64(0xFFFFFFFF))
+                d2_arr[d2_off + i] = _u32_to_f32(np.uint32(k >> np.int64(32)))
+        else:
+            for i in range(n_row):
+                out_ids[start + i] = np.int32(src[i] & np.int64(0xFFFFFFFF))
+        return
+    if write_d2:
+        _introsort_by_distance(out_ids, d2_arr, start, start + n_row, slo, shi, sdp)
+    else:
+        _introsort_by_local_d2(out_ids, d2_arr, start, d2_off, n_row, slo, shi, sdp)
+
+
 @njit
 def _sort_row_by_local_d2(out_ids, local_d2, start, n_row):
     """Sort ``out_ids[start:start+n_row]`` by ``(local_d2[i], out_ids[start+i])``."""
@@ -859,6 +1337,7 @@ def _flush_cand_block(
     cur_b,
     end_b,
     row_off_b,
+    loff_b,
     n_cand,
     cand_p,
     cand_id,
@@ -1481,6 +1960,7 @@ def _ol_flush_cand_block(
     cur_b,
     end_b,
     row_off_b,
+    loff_b,
     n_cand,
     cand_p,
     cand_id,
@@ -1503,6 +1983,7 @@ def _ol_flush_cand_block(
             cur_b,
             end_b,
             row_off_b,
+            loff_b,
             n_cand,
             cand_p,
             cand_id,
@@ -1526,6 +2007,7 @@ def _ol_flush_cand_block(
                 q2 = b_q[2, j]
                 rq2 = r2 if is_scalar else b_r2[j]
                 r0 = row_off_b[j]
+                l0 = loff_b[j]
                 for k in range(n_cand):
                     d0 = c0[k] - q0
                     d1 = c1[k] - q1
@@ -1536,13 +2018,11 @@ def _ol_flush_cand_block(
                         if write_d2:
                             out_d2[cur] = dv
                         elif need_local:
-                            local_d2[cur - r0] = dv
+                            local_d2[l0 + (cur - r0)] = dv
                         cur += 1
                         if cur >= e_j:
                             break
                 cur_b[j] = cur
-                if need_local:
-                    _sort_row_by_local_d2(out_ids, local_d2, r0, cur - r0)
 
         return impl3
     if d == 2:
@@ -1556,6 +2036,7 @@ def _ol_flush_cand_block(
             cur_b,
             end_b,
             row_off_b,
+            loff_b,
             n_cand,
             cand_p,
             cand_id,
@@ -1577,6 +2058,7 @@ def _ol_flush_cand_block(
                 q1 = b_q[1, j]
                 rq2 = r2 if is_scalar else b_r2[j]
                 r0 = row_off_b[j]
+                l0 = loff_b[j]
                 for k in range(n_cand):
                     d0 = c0[k] - q0
                     d1 = c1[k] - q1
@@ -1586,13 +2068,11 @@ def _ol_flush_cand_block(
                         if write_d2:
                             out_d2[cur] = dv
                         elif need_local:
-                            local_d2[cur - r0] = dv
+                            local_d2[l0 + (cur - r0)] = dv
                         cur += 1
                         if cur >= e_j:
                             break
                 cur_b[j] = cur
-                if need_local:
-                    _sort_row_by_local_d2(out_ids, local_d2, r0, cur - r0)
 
         return impl2
 
@@ -1605,6 +2085,7 @@ def _ol_flush_cand_block(
         cur_b,
         end_b,
         row_off_b,
+        loff_b,
         n_cand,
         cand_p,
         cand_id,
@@ -1634,6 +2115,7 @@ def _ol_flush_cand_block(
             q5 = b_q[5, j]
             rq2 = r2 if is_scalar else b_r2[j]
             r0 = row_off_b[j]
+            l0 = loff_b[j]
             for k in range(n_cand):
                 d0 = c0[k] - q0
                 d1 = c1[k] - q1
@@ -1647,13 +2129,11 @@ def _ol_flush_cand_block(
                     if write_d2:
                         out_d2[cur] = dv
                     elif need_local:
-                        local_d2[cur - r0] = dv
+                        local_d2[l0 + (cur - r0)] = dv
                     cur += 1
                     if cur >= e_j:
                         break
             cur_b[j] = cur
-            if need_local:
-                _sort_row_by_local_d2(out_ids, local_d2, r0, cur - r0)
 
     return impl6
 
@@ -2097,8 +2577,8 @@ def _fill_one(
     if _box_min_d2(boxes, np.int32(1), qp, queries, q, m, dim_tag) > r2:
         return
     cursor = start_out
-    need_d2 = write_d2 or order == ORDER_DISTANCE
-    need_local = not write_d2 and order == ORDER_DISTANCE
+    need_d2 = write_d2 or order >= ORDER_DISTANCE
+    need_local = not write_d2 and order >= ORDER_DISTANCE
     bmax_min = boxed >> np.int32(4)
 
     stack_node[0] = np.int32(1)
@@ -2240,8 +2720,8 @@ def _collect_one(
     q_start = pos
     found = np.int32(0)
     ovf = False
-    need_d2 = write_d2 or order == ORDER_DISTANCE
-    need_local = not write_d2 and order == ORDER_DISTANCE
+    need_d2 = write_d2 or order >= ORDER_DISTANCE
+    need_local = not write_d2 and order >= ORDER_DISTANCE
     bmax_min = boxed >> np.int32(4)
 
     stack_node[0] = np.int32(1)
@@ -2820,9 +3300,25 @@ def _make_cell_count_runner(dim_tag: int, is_scalar: bool):
 
 @njit(inline="always")
 def _cell_fill_sort_rows(
-    m_blk, roff_b, cur_b, out_ids, out_d2, slo, shi, sdp, order, write_d2
+    m_blk,
+    roff_b,
+    cur_b,
+    loff_b,
+    out_ids,
+    out_d2,
+    ld2,
+    kbuf,
+    aux,
+    bbuf,
+    hist,
+    off,
+    slo,
+    shi,
+    sdp,
+    order,
+    write_d2,
 ):
-    """Sort completed rows of a cell block in place using hoisted introsort."""
+    """Sort completed rows of a cell block in place using hoisted sort scratch."""
     if order == ORDER_INDEX:
         if write_d2:
             for j in range(m_blk):
@@ -2832,9 +3328,45 @@ def _cell_fill_sort_rows(
         else:
             for j in range(m_blk):
                 _introsort_indices(out_ids, roff_b[j], cur_b[j], slo, shi, sdp)
-    elif order == ORDER_DISTANCE and write_d2:
-        for j in range(m_blk):
-            _introsort_by_distance(out_ids, out_d2, roff_b[j], cur_b[j], slo, shi, sdp)
+    elif order == ORDER_DISTANCE:
+        if write_d2:
+            for j in range(m_blk):
+                r0 = roff_b[j]
+                _sort_row_dist_fast(
+                    out_ids,
+                    out_d2,
+                    r0,
+                    r0,
+                    cur_b[j] - r0,
+                    True,
+                    kbuf,
+                    aux,
+                    bbuf,
+                    hist,
+                    off,
+                    slo,
+                    shi,
+                    sdp,
+                )
+        else:
+            for j in range(m_blk):
+                r0 = roff_b[j]
+                _sort_row_dist_fast(
+                    out_ids,
+                    ld2,
+                    r0,
+                    loff_b[j],
+                    cur_b[j] - r0,
+                    False,
+                    kbuf,
+                    aux,
+                    bbuf,
+                    hist,
+                    off,
+                    slo,
+                    shi,
+                    sdp,
+                )
 
 
 @njit
@@ -2850,6 +3382,7 @@ def _cell_fill_block_leaf6d(
     cur_b,
     end_b,
     roff_b,
+    loff_b,
     points,
     ids,
     boxes,
@@ -2861,11 +3394,18 @@ def _cell_fill_block_leaf6d(
     d2t,
     out_ids,
     out_d2,
+    ld2,
+    kbuf,
+    aux,
+    bbuf,
+    hist,
+    off,
     slo,
     shi,
     sdp,
     order,
     write_d2,
+    need_local,
     dim_tag,
 ):
     """Fill a 6D query block via per-leaf box pruning + AVX2 ``any_hit`` scan."""
@@ -2895,12 +3435,16 @@ def _cell_fill_block_leaf6d(
                     loaded = True
                 any_h = _eval_leaf_d2_avx2(lp, llen, b_q, j, rq2, d2t, dim_tag)
                 if any_h != 0:
+                    r0 = roff_b[j]
+                    l0 = loff_b[j]
                     for u in range(llen):
                         dv = d2t[u]
                         if dv <= rq2:
                             out_ids[cur] = ids[s0 + u]
                             if write_d2:
                                 out_d2[cur] = dv
+                            elif need_local:
+                                ld2[l0 + (cur - r0)] = dv
                             cur += 1
                             if cur >= e_j:
                                 break
@@ -2912,7 +3456,23 @@ def _cell_fill_block_leaf6d(
             sn[top] = left
             top += 1
     _cell_fill_sort_rows(
-        m_blk, roff_b, cur_b, out_ids, out_d2, slo, shi, sdp, order, write_d2
+        m_blk,
+        roff_b,
+        cur_b,
+        loff_b,
+        out_ids,
+        out_d2,
+        ld2,
+        kbuf,
+        aux,
+        bbuf,
+        hist,
+        off,
+        slo,
+        shi,
+        sdp,
+        order,
+        write_d2,
     )
 
 
@@ -2933,6 +3493,7 @@ def _cell_fill_block_cand(
     cur_b,
     end_b,
     roff_b,
+    loff_b,
     points,
     ids,
     boxes,
@@ -2945,6 +3506,11 @@ def _cell_fill_block_cand(
     out_ids,
     out_d2,
     ld2,
+    kbuf,
+    aux,
+    bbuf,
+    hist,
+    off,
     slo,
     shi,
     sdp,
@@ -2953,11 +3519,7 @@ def _cell_fill_block_cand(
     need_local,
     dim_tag,
 ):
-    """Fill a 2D/3D query block via L1 SoA candidate buffering.
-
-    Returns True if completed cleanly, or False if ``need_local`` overflowed
-    ``_CELL_CAND_CAP`` and needs single-query fallback.
-    """
+    """Fill a 2D/3D query block via L1 SoA candidate buffering."""
     for ax in range(dim_tag):
         e_lo[ax] = b_lo[ax] - r_max
         e_hi[ax] = b_hi[ax] + r_max
@@ -2975,8 +3537,6 @@ def _cell_fill_block_cand(
             s0 = leaf_start(leaf, n, ld)
             s1 = leaf_start(leaf + np.int64(1), n, ld)
             if n_cand + (s1 - s0) > _CELL_CAND_CAP:
-                if need_local:
-                    return False
                 _flush_cand_block(
                     m_blk,
                     b_q,
@@ -2986,6 +3546,7 @@ def _cell_fill_block_cand(
                     cur_b,
                     end_b,
                     roff_b,
+                    loff_b,
                     n_cand,
                     cand_p,
                     cand_id,
@@ -2993,7 +3554,7 @@ def _cell_fill_block_cand(
                     out_d2,
                     ld2,
                     write_d2,
-                    False,
+                    need_local,
                     dim_tag,
                 )
                 n_cand = np.int32(0)
@@ -3029,6 +3590,7 @@ def _cell_fill_block_cand(
             cur_b,
             end_b,
             roff_b,
+            loff_b,
             n_cand,
             cand_p,
             cand_id,
@@ -3041,15 +3603,31 @@ def _cell_fill_block_cand(
         )
     if not presorted:
         _cell_fill_sort_rows(
-            m_blk, roff_b, cur_b, out_ids, out_d2, slo, shi, sdp, order, write_d2
+            m_blk,
+            roff_b,
+            cur_b,
+            loff_b,
+            out_ids,
+            out_d2,
+            ld2,
+            kbuf,
+            aux,
+            bbuf,
+            hist,
+            off,
+            slo,
+            shi,
+            sdp,
+            order,
+            write_d2,
         )
-    return True
 
 
 @cache
 def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: bool):
     """Return cached 2-level L2-local candidate-buffered radius-fill kernel."""
     need_local = not write_d2 and order == ORDER_DISTANCE
+    need_pack = order == ORDER_DISTANCE
 
     def _run_cell_fill(
         queries,
@@ -3100,6 +3678,7 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
         b_cur_all = np.empty((n_threads, _CELL_BLOCK_RAD + 64), dtype=np.int64)
         b_end_all = np.empty((n_threads, _CELL_BLOCK_RAD + 64), dtype=np.int64)
         b_roff_all = np.empty((n_threads, _CELL_BLOCK_RAD + 64), dtype=np.int64)
+        b_loff_all = np.empty((n_threads, _CELL_BLOCK_RAD + 64), dtype=np.int64)
         b_lo_all = np.empty((n_threads, 16), dtype=np.float32)
         b_hi_all = np.empty((n_threads, 16), dtype=np.float32)
         e_lo_all = np.empty((n_threads, 16), dtype=np.float32)
@@ -3118,8 +3697,20 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
         st_lo_all = np.empty((n_threads, _SORT_STACK_CAP), dtype=np.int64)
         st_hi_all = np.empty((n_threads, _SORT_STACK_CAP), dtype=np.int64)
         st_dp_all = np.empty((n_threads, _STACK_STRIDE), dtype=np.int32)
+        kbuf_all = np.empty(
+            (n_threads, _PACK_SORT_CAP + 64 if need_pack else 1), dtype=np.int64
+        )
+        aux_all = np.empty(
+            (n_threads, _PACK_SORT_CAP + 64 if need_pack else 1), dtype=np.int64
+        )
+        bbuf_all = np.empty(
+            (n_threads, _PACK_SORT_CAP + 64 if need_pack else 1), dtype=np.uint8
+        )
+        hist_all = np.empty((n_threads, 96 if need_pack else 1), dtype=np.int32)
+        off_all = np.empty((n_threads, 96 if need_pack else 1), dtype=np.int32)
+        blk_d2_cap = max(max_row, _CELL_BLK_D2_CAP) if need_local else 0
         t_local = np.empty(
-            (n_threads, max_row + _F32_PAD if need_local else _F32_PAD),
+            (n_threads, blk_d2_cap + _F32_PAD if need_local else _F32_PAD),
             dtype=np.float32,
         )
 
@@ -3174,6 +3765,7 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
                 cur_b = b_cur_all[tid]
                 end_b = b_end_all[tid]
                 roff_b = b_roff_all[tid]
+                loff_b = b_loff_all[tid]
                 b_lo = b_lo_all[tid]
                 b_hi = b_hi_all[tid]
                 e_lo = e_lo_all[tid]
@@ -3185,6 +3777,11 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
                 slo = st_lo_all[tid]
                 shi = st_hi_all[tid]
                 sdp = st_dp_all[tid]
+                kbuf = kbuf_all[tid]
+                aux = aux_all[tid]
+                bbuf = bbuf_all[tid]
+                hist = hist_all[tid]
+                off = off_all[tid]
                 ld2 = t_local[tid]
                 base_node = n_top + np.int32(tc)
                 sh = sub_hist[tid]
@@ -3228,22 +3825,31 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
                         own_node = sub_base + np.int32(sc)
                         p = c0
                         while p < c1:
-                            p_end = min(p + _CELL_BLOCK_RAD, c1)
-                            m_blk = p_end - p
+                            max_m = min(_CELL_BLOCK_RAD, c1 - p)
                             for ax in range(dim_tag):
                                 b_lo[ax] = np.float32(np.inf)
                                 b_hi[ax] = np.float32(-np.inf)
                             r_max = r32_s if is_scalar else np.float32(0.0)
                             r_min = r32_s if is_scalar else np.float32(np.inf)
                             blk_edges = np.int64(0)
-                            for j in range(m_blk):
+                            m_blk = 0
+                            for j in range(max_m):
                                 q = lo[p + j]
                                 r0 = offsets[q]
                                 r1 = offsets[q + 1]
+                                row_len = r1 - r0
+                                if (
+                                    need_local
+                                    and m_blk > 0
+                                    and blk_edges + row_len > blk_d2_cap
+                                ):
+                                    break
                                 cur_b[j] = r0
                                 end_b[j] = r1
                                 roff_b[j] = r0
-                                blk_edges += r1 - r0
+                                loff_b[j] = blk_edges
+                                blk_edges += row_len
+                                m_blk += 1
                                 for ax in range(dim_tag):
                                     v = queries[q, ax]
                                     b_q[ax, j] = v
@@ -3258,6 +3864,7 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
                                         r_max = rq
                                     if rq < r_min:
                                         r_min = rq
+                            p_end = p + m_blk
 
                             fallback = (
                                 not is_scalar and r_max > np.float32(2.0) * r_min
@@ -3267,41 +3874,46 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
                             r2_max = r2_s if is_scalar else (r_max * r_max)
                             if not fallback:
                                 if dim_tag == 6:
-                                    if need_local:
-                                        fallback = True
-                                    else:
-                                        _cell_fill_block_leaf6d(
-                                            m_blk,
-                                            b_q,
-                                            b_r2,
-                                            is_scalar,
-                                            r2_s,
-                                            r2_max,
-                                            b_lo,
-                                            b_hi,
-                                            cur_b,
-                                            end_b,
-                                            roff_b,
-                                            points,
-                                            ids,
-                                            boxes,
-                                            n,
-                                            ld,
-                                            leaves,
-                                            sn,
-                                            lp,
-                                            d2t,
-                                            out_ids,
-                                            out_d2,
-                                            slo,
-                                            shi,
-                                            sdp,
-                                            order,
-                                            write_d2,
-                                            dim_tag,
-                                        )
+                                    _cell_fill_block_leaf6d(
+                                        m_blk,
+                                        b_q,
+                                        b_r2,
+                                        is_scalar,
+                                        r2_s,
+                                        r2_max,
+                                        b_lo,
+                                        b_hi,
+                                        cur_b,
+                                        end_b,
+                                        roff_b,
+                                        loff_b,
+                                        points,
+                                        ids,
+                                        boxes,
+                                        n,
+                                        ld,
+                                        leaves,
+                                        sn,
+                                        lp,
+                                        d2t,
+                                        out_ids,
+                                        out_d2,
+                                        ld2,
+                                        kbuf,
+                                        aux,
+                                        bbuf,
+                                        hist,
+                                        off,
+                                        slo,
+                                        shi,
+                                        sdp,
+                                        order,
+                                        write_d2,
+                                        need_local,
+                                        dim_tag,
+                                    )
                                 else:
-                                    ok = _cell_fill_block_cand(
+                                    _cell_fill_block_cand(
                                         m_blk,
                                         blk_edges,
                                         b_q,
@@ -3317,6 +3929,7 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
                                         cur_b,
                                         end_b,
                                         roff_b,
+                                        loff_b,
                                         points,
                                         ids,
                                         boxes,
@@ -3329,6 +3942,11 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
                                         out_ids,
                                         out_d2,
                                         ld2,
+                                        kbuf,
+                                        aux,
+                                        bbuf,
+                                        hist,
+                                        off,
                                         slo,
                                         shi,
                                         sdp,
@@ -3337,13 +3955,18 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
                                         need_local,
                                         dim_tag,
                                     )
-                                    if not ok:
-                                        fallback = True
 
                             if fallback:
+                                fill_ord = (
+                                    ORDER_DISTANCE_UNSORTED
+                                    if order == ORDER_DISTANCE
+                                    else order
+                                )
                                 for j in range(m_blk):
                                     q = lo[p + j]
                                     rq = r32_s if is_scalar else radii[q]
+                                    s0 = offsets[q]
+                                    s1 = offsets[q + 1]
                                     _fill_one(
                                         queries,
                                         q,
@@ -3359,17 +3982,56 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
                                         bd,
                                         ld,
                                         rq,
-                                        offsets[q],
-                                        offsets[q + 1],
+                                        s0,
+                                        s1,
                                         sn,
                                         sl,
                                         ld2,
                                         out_ids,
                                         out_d2,
                                         write_d2,
-                                        order,
+                                        fill_ord,
                                         dim_tag,
                                     )
+                                    if (
+                                        order == ORDER_DISTANCE
+                                        and s1 - s0 > 1
+                                        and rq >= np.float32(0.0)
+                                    ):
+                                        if write_d2:
+                                            _sort_row_dist_fast(
+                                                out_ids,
+                                                out_d2,
+                                                s0,
+                                                s0,
+                                                s1 - s0,
+                                                True,
+                                                kbuf,
+                                                aux,
+                                                bbuf,
+                                                hist,
+                                                off,
+                                                slo,
+                                                shi,
+                                                sdp,
+                                            )
+                                        else:
+                                            _sort_row_dist_fast(
+                                                out_ids,
+                                                ld2,
+                                                s0,
+                                                np.int64(0),
+                                                s1 - s0,
+                                                False,
+                                                kbuf,
+                                                aux,
+                                                bbuf,
+                                                hist,
+                                                off,
+                                                slo,
+                                                shi,
+                                                sdp,
+                                            )
                             p = p_end
                     seg_s = seg_e
 
@@ -4018,6 +4680,8 @@ def _make_fill_runner(
 ):
     """Return cached radius-fill kernel specialized on compile-time flags."""
     need_local = not write_d2 and order == ORDER_DISTANCE
+    need_pack = order == ORDER_DISTANCE
+    fill_ord = ORDER_DISTANCE_UNSORTED if need_pack else order
     suffix = f"d{dim_tag}_s{int(is_scalar)}_o{order}_w{int(write_d2)}_p{int(parallel)}"
     if parallel:
 
@@ -4047,6 +4711,26 @@ def _make_fill_runner(
                 (n_threads, max_row + _F32_PAD if need_local else _F32_PAD),
                 dtype=np.float32,
             )
+            st_lo_all = np.empty(
+                (n_threads, _SORT_STACK_CAP if need_pack else 1), dtype=np.int64
+            )
+            st_hi_all = np.empty(
+                (n_threads, _SORT_STACK_CAP if need_pack else 1), dtype=np.int64
+            )
+            st_dp_all = np.empty(
+                (n_threads, _STACK_STRIDE if need_pack else 1), dtype=np.int32
+            )
+            kbuf_all = np.empty(
+                (n_threads, _PACK_SORT_CAP + 64 if need_pack else 1), dtype=np.int64
+            )
+            aux_all = np.empty(
+                (n_threads, _PACK_SORT_CAP + 64 if need_pack else 1), dtype=np.int64
+            )
+            bbuf_all = np.empty(
+                (n_threads, _PACK_SORT_CAP + 64 if need_pack else 1), dtype=np.uint8
+            )
+            hist_all = np.empty((n_threads, 96 if need_pack else 1), dtype=np.int32)
+            off_all = np.empty((n_threads, 96 if need_pack else 1), dtype=np.int32)
             r32 = np.float32(radii) if is_scalar else np.float32(0.0)
             for c in prange(nc):
                 if has_mask and mask[c] == np.uint8(0):
@@ -4057,6 +4741,14 @@ def _make_fill_runner(
                 sn = s_nodes[tid]
                 sl = s_lvls[tid]
                 ld2 = t_local[tid]
+                slo = st_lo_all[tid]
+                shi = st_hi_all[tid]
+                sdp = st_dp_all[tid]
+                kbuf = kbuf_all[tid]
+                aux = aux_all[tid]
+                bbuf = bbuf_all[tid]
+                hist = hist_all[tid]
+                off = off_all[tid]
                 for q in range(q0, q1):
                     s0 = offsets[q]
                     s1 = offsets[q + 1]
@@ -4085,9 +4777,44 @@ def _make_fill_runner(
                             out_ids,
                             out_d2,
                             write_d2,
-                            order,
+                            fill_ord,
                             dim_tag,
                         )
+                        if need_pack and s1 - s0 > 1 and rq >= np.float32(0.0):
+                            if write_d2:
+                                _sort_row_dist_fast(
+                                    out_ids,
+                                    out_d2,
+                                    s0,
+                                    s0,
+                                    s1 - s0,
+                                    True,
+                                    kbuf,
+                                    aux,
+                                    bbuf,
+                                    hist,
+                                    off,
+                                    slo,
+                                    shi,
+                                    sdp,
+                                )
+                            else:
+                                _sort_row_dist_fast(
+                                    out_ids,
+                                    ld2,
+                                    s0,
+                                    np.int64(0),
+                                    s1 - s0,
+                                    False,
+                                    kbuf,
+                                    aux,
+                                    bbuf,
+                                    hist,
+                                    off,
+                                    slo,
+                                    shi,
+                                    sdp,
+                                )
 
         return _compile_cached(_run_par, suffix, parallel=True)
 
@@ -4114,6 +4841,14 @@ def _make_fill_runner(
         sn = np.empty(_STACK_DEPTH, dtype=np.int32)
         sl = np.empty(_STACK_DEPTH, dtype=np.int32)
         ld2 = np.empty(max_row if need_local else 1, dtype=np.float32)
+        slo = np.empty(_SORT_STACK_CAP if need_pack else 1, dtype=np.int64)
+        shi = np.empty(_SORT_STACK_CAP if need_pack else 1, dtype=np.int64)
+        sdp = np.empty(_STACK_STRIDE if need_pack else 1, dtype=np.int32)
+        kbuf = np.empty(_PACK_SORT_CAP + 64 if need_pack else 1, dtype=np.int64)
+        aux = np.empty(_PACK_SORT_CAP + 64 if need_pack else 1, dtype=np.int64)
+        bbuf = np.empty(_PACK_SORT_CAP + 64 if need_pack else 1, dtype=np.uint8)
+        hist = np.empty(96 if need_pack else 1, dtype=np.int32)
+        off = np.empty(96 if need_pack else 1, dtype=np.int32)
         r32 = np.float32(radii) if is_scalar else np.float32(0.0)
         for c in range(nc):
             if has_mask and mask[c] == np.uint8(0):
@@ -4148,9 +4883,44 @@ def _make_fill_runner(
                         out_ids,
                         out_d2,
                         write_d2,
-                        order,
+                        fill_ord,
                         dim_tag,
                     )
+                    if need_pack and s1 - s0 > 1 and rq >= np.float32(0.0):
+                        if write_d2:
+                            _sort_row_dist_fast(
+                                out_ids,
+                                out_d2,
+                                s0,
+                                s0,
+                                s1 - s0,
+                                True,
+                                kbuf,
+                                aux,
+                                bbuf,
+                                hist,
+                                off,
+                                slo,
+                                shi,
+                                sdp,
+                            )
+                        else:
+                            _sort_row_dist_fast(
+                                out_ids,
+                                ld2,
+                                s0,
+                                np.int64(0),
+                                s1 - s0,
+                                False,
+                                kbuf,
+                                aux,
+                                bbuf,
+                                hist,
+                                off,
+                                slo,
+                                shi,
+                                sdp,
+                            )
 
     return _compile_cached(_run_ser, suffix)
 
@@ -4161,6 +4931,8 @@ def _make_collect_runner(
 ):
     """Return cached 1-pass radius collector specialized on compile-time flags."""
     need_local = not write_d2 and order == ORDER_DISTANCE
+    need_pack = order == ORDER_DISTANCE
+    fill_ord = ORDER_DISTANCE_UNSORTED if need_pack else order
     ld_cap = _LOCAL_D2_CAP if need_local else 1
     suffix = f"d{dim_tag}_s{int(is_scalar)}_o{order}_w{int(write_d2)}_p{int(parallel)}"
     if parallel:
@@ -4190,6 +4962,26 @@ def _make_collect_runner(
                 (n_threads, ld_cap + _F32_PAD if need_local else _F32_PAD),
                 dtype=np.float32,
             )
+            st_lo_all = np.empty(
+                (n_threads, _SORT_STACK_CAP if need_pack else 1), dtype=np.int64
+            )
+            st_hi_all = np.empty(
+                (n_threads, _SORT_STACK_CAP if need_pack else 1), dtype=np.int64
+            )
+            st_dp_all = np.empty(
+                (n_threads, _STACK_STRIDE if need_pack else 1), dtype=np.int32
+            )
+            kbuf_all = np.empty(
+                (n_threads, _PACK_SORT_CAP + 64 if need_pack else 1), dtype=np.int64
+            )
+            aux_all = np.empty(
+                (n_threads, _PACK_SORT_CAP + 64 if need_pack else 1), dtype=np.int64
+            )
+            bbuf_all = np.empty(
+                (n_threads, _PACK_SORT_CAP + 64 if need_pack else 1), dtype=np.uint8
+            )
+            hist_all = np.empty((n_threads, 96 if need_pack else 1), dtype=np.int32)
+            off_all = np.empty((n_threads, 96 if need_pack else 1), dtype=np.int32)
             r32 = np.float32(radii) if is_scalar else np.float32(0.0)
             for c in prange(nc):
                 tid = get_thread_id()
@@ -4198,6 +4990,14 @@ def _make_collect_runner(
                 sn = s_nodes[tid]
                 sl = s_lvls[tid]
                 ld2 = t_local[tid]
+                slo = st_lo_all[tid]
+                shi = st_hi_all[tid]
+                sdp = st_dp_all[tid]
+                kbuf = kbuf_all[tid]
+                aux = aux_all[tid]
+                bbuf = bbuf_all[tid]
+                hist = hist_all[tid]
+                off = off_all[tid]
                 b_ids = buf_ids[c]
                 b_d2 = buf_d2[np.int64(c) if write_d2 else np.int64(0)]
                 pos = np.int64(0)
@@ -4224,6 +5024,7 @@ def _make_collect_runner(
                             dim_tag,
                         )
                     else:
+                        q_start = pos
                         found, pos, ovf = _collect_one(
                             queries,
                             q,
@@ -4247,9 +5048,44 @@ def _make_collect_runner(
                             b_ids,
                             b_d2,
                             write_d2,
-                            order,
+                            fill_ord,
                             dim_tag,
                         )
+                        if need_pack and not ovf and found > 1:
+                            if write_d2:
+                                _sort_row_dist_fast(
+                                    b_ids,
+                                    b_d2,
+                                    q_start,
+                                    q_start,
+                                    pos - q_start,
+                                    True,
+                                    kbuf,
+                                    aux,
+                                    bbuf,
+                                    hist,
+                                    off,
+                                    slo,
+                                    shi,
+                                    sdp,
+                                )
+                            else:
+                                _sort_row_dist_fast(
+                                    b_ids,
+                                    ld2,
+                                    q_start,
+                                    np.int64(0),
+                                    pos - q_start,
+                                    False,
+                                    kbuf,
+                                    aux,
+                                    bbuf,
+                                    hist,
+                                    off,
+                                    slo,
+                                    shi,
+                                    sdp,
+                                )
                         counts[q] = found
                 overflow[c] = np.uint8(1) if ovf else np.uint8(0)
             return overflow
@@ -4278,6 +5114,14 @@ def _make_collect_runner(
         sn = np.empty(_STACK_DEPTH, dtype=np.int32)
         sl = np.empty(_STACK_DEPTH, dtype=np.int32)
         ld2 = np.empty(ld_cap, dtype=np.float32)
+        slo = np.empty(_SORT_STACK_CAP if need_pack else 1, dtype=np.int64)
+        shi = np.empty(_SORT_STACK_CAP if need_pack else 1, dtype=np.int64)
+        sdp = np.empty(_STACK_STRIDE if need_pack else 1, dtype=np.int32)
+        kbuf = np.empty(_PACK_SORT_CAP + 64 if need_pack else 1, dtype=np.int64)
+        aux = np.empty(_PACK_SORT_CAP + 64 if need_pack else 1, dtype=np.int64)
+        bbuf = np.empty(_PACK_SORT_CAP + 64 if need_pack else 1, dtype=np.uint8)
+        hist = np.empty(96 if need_pack else 1, dtype=np.int32)
+        off = np.empty(96 if need_pack else 1, dtype=np.int32)
         r32 = np.float32(radii) if is_scalar else np.float32(0.0)
         for c in range(nc):
             q0 = (c * n_q) // nc
@@ -4308,6 +5152,7 @@ def _make_collect_runner(
                         dim_tag,
                     )
                 else:
+                    q_start = pos
                     found, pos, ovf = _collect_one(
                         queries,
                         q,
@@ -4331,9 +5176,44 @@ def _make_collect_runner(
                         b_ids,
                         b_d2,
                         write_d2,
-                        order,
+                        fill_ord,
                         dim_tag,
                     )
+                    if need_pack and not ovf and found > 1:
+                        if write_d2:
+                            _sort_row_dist_fast(
+                                b_ids,
+                                b_d2,
+                                q_start,
+                                q_start,
+                                pos - q_start,
+                                True,
+                                kbuf,
+                                aux,
+                                bbuf,
+                                hist,
+                                off,
+                                slo,
+                                shi,
+                                sdp,
+                            )
+                        else:
+                            _sort_row_dist_fast(
+                                b_ids,
+                                ld2,
+                                q_start,
+                                np.int64(0),
+                                pos - q_start,
+                                False,
+                                kbuf,
+                                aux,
+                                bbuf,
+                                hist,
+                                off,
+                                slo,
+                                shi,
+                                sdp,
+                            )
                     counts[q] = found
             overflow[c] = np.uint8(1) if ovf else np.uint8(0)
         return overflow
