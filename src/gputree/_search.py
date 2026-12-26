@@ -52,7 +52,7 @@ LIGHT_WARP_K = 8
 SMALL_BATCH = 4096
 """Small batches leave SMs idle at one thread per query; warps fill them."""
 
-COUNT_WARP_HITS = 40.0
+COUNT_WARP_HITS = 32.0
 """Expected matches/query above which the warp walk beats stack on 3D radius count."""
 
 COUNT_WARP_HITS_2D = 128.0

@@ -414,18 +414,56 @@ def _compare_exchange_pairs(
 
 
 @cuda.jit(device=True, inline=True)
-def _sort_pairs_by_block(indices, distances, start, length, first, step, by_distance):
-    """Sort ``(indices, distances)[start : start + length]`` in place with a block."""
+def _sort_pairs_by_block(
+    indices, distances, start, length, tile, first, step, by_distance
+):
+    """Sort ``(indices, distances)[start : start + length]`` in place with a block.
+
+    Tiles every bitonic stage with stride ``< BLOCK_ROW`` inside the caller's
+    shared-memory ``tile`` (``BLOCK_ROW`` int64 entries), reducing global memory
+    sweeps by ~6-8x on giant CSR rows (>4096 matches) with zero extra VRAM.
+    """
     if length <= int32(1) or step <= int32(0):
         return
     ulength = uint32(length)
     ufirst = uint32(first)
     ustep = uint32(step)
+    tile_cap = uint32(BLOCK_ROW)
     padded = uint32(1)
     while padded < ulength and padded < uint32(0x80000000):
         padded = uint32(padded << uint32(1))
     comparators = uint32(padded >> uint32(1))
-    stage_half = uint32(1)
+
+    # Phase 1: sort every aligned BLOCK_ROW tile ascending in shared memory
+    # (equivalent to all bitonic stages with stage_half < BLOCK_ROW).
+    base = uint32(0)
+    while base < ulength:
+        rem = uint32(ulength - base)
+        tlen = tile_cap if rem > tile_cap else rem
+        if tlen > uint32(1):
+            item = ufirst
+            while item < tlen:
+                slot = start + int64(base + item)
+                tile[item] = _pack_pair(indices[slot], distances[slot], by_distance)
+                item = uint32(item + ustep)
+            cuda.syncthreads()
+            _sort_by_block(tile, int32(tlen), first, step)
+            item = ufirst
+            while item < tlen:
+                _write_match(
+                    tile[item],
+                    start + int64(base + item),
+                    indices,
+                    distances,
+                    by_distance,
+                    True,
+                )
+                item = uint32(item + ustep)
+            cuda.syncthreads()
+        base = uint32(base + tile_cap)
+
+    # Phase 2: outer bitonic merges across tiles (stage_half >= BLOCK_ROW).
+    stage_half = tile_cap
     while stage_half <= comparators:
         half = stage_half
         mirrored = uint32(uint32(stage_half << uint32(1)) - uint32(1))
@@ -443,7 +481,7 @@ def _sort_pairs_by_block(indices, distances, start, length, first, step, by_dist
         )
         cuda.syncthreads()
         half = uint32(half >> uint32(1))
-        while half > uint32(0):
+        while half >= tile_cap:
             _compare_exchange_pairs(
                 indices,
                 distances,
@@ -458,6 +496,42 @@ def _sort_pairs_by_block(indices, distances, start, length, first, step, by_dist
             )
             cuda.syncthreads()
             half = uint32(half >> uint32(1))
+
+        # Finish all strides < BLOCK_ROW inside shared memory per tile.
+        base = uint32(0)
+        while base < ulength:
+            rem = uint32(ulength - base)
+            tlen = tile_cap if rem > tile_cap else rem
+            if tlen > uint32(1):
+                item = ufirst
+                while item < tlen:
+                    slot = start + int64(base + item)
+                    tile[item] = _pack_pair(indices[slot], distances[slot], by_distance)
+                    item = uint32(item + ustep)
+                cuda.syncthreads()
+                tpad = uint32(1)
+                while tpad < tlen:
+                    tpad = uint32(tpad << uint32(1))
+                tcomp = uint32(tpad >> uint32(1))
+                mhalf = tcomp
+                while mhalf > uint32(0):
+                    _compare_exchange(tile, tlen, mhalf, mhalf, ufirst, ustep, tcomp)
+                    cuda.syncthreads()
+                    mhalf = uint32(mhalf >> uint32(1))
+                item = ufirst
+                while item < tlen:
+                    _write_match(
+                        tile[item],
+                        start + int64(base + item),
+                        indices,
+                        distances,
+                        by_distance,
+                        True,
+                    )
+                    item = uint32(item + ustep)
+                cuda.syncthreads()
+            base = uint32(base + tile_cap)
+
         stage_half = uint32(stage_half << uint32(1))
 
 
@@ -650,7 +724,14 @@ def _sort_long_pairs(
                     item = uint32(item + ubdim)
             else:
                 _sort_pairs_by_block(
-                    indices, distances, start_i, length, thread, bdim, by_distance
+                    indices,
+                    distances,
+                    start_i,
+                    length,
+                    tile,
+                    thread,
+                    bdim,
+                    by_distance,
                 )
             cuda.syncthreads()
         entry += gdim

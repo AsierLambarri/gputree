@@ -2959,18 +2959,25 @@ def _choose_cell_depths(ld):
 
 @njit(inline="always")
 def _cell_is_outlier(boxes, own_node, b_lo, b_hi, r_lim, d):
-    """Return True if query block box is far wider than both ``own_node`` and ``r``."""
+    """Return True if query block box is far wider than or overhangs ``own_node``."""
     cell_ext = np.float32(0.0)
     own_ext = np.float32(0.0)
+    gap_ext = np.float32(0.0)
     for ax in range(d):
+        olo = boxes[own_node, 0, ax]
+        ohi = boxes[own_node, 1, ax]
         ce = b_hi[ax] - b_lo[ax]
-        oe = boxes[own_node, 1, ax] - boxes[own_node, 0, ax]
+        oe = ohi - olo
         if ce > cell_ext:
             cell_ext = ce
         if oe > own_ext:
             own_ext = oe
+        ov = max(olo - b_lo[ax], b_hi[ax] - ohi)
+        if ov > gap_ext:
+            gap_ext = ov
     lim = max(np.float32(4.0) * r_lim, np.float32(2.0) * own_ext)
-    return cell_ext > lim and own_ext >= np.float32(0.0)
+    gap_lim = max(np.float32(2.0) * own_ext, r_lim)
+    return own_ext >= np.float32(0.0) and (cell_ext > lim or gap_ext > gap_lim)
 
 
 @njit(inline="always")
@@ -3081,11 +3088,54 @@ def _make_cell_count_runner(dim_tag: int, is_scalar: bool):
                     t_hist[t, cid] += np.int32(1)
             acc = np.int32(0)
             top_off[0] = np.int32(0)
+            max_tc = np.int32(0)
             for c in range(n_top):
+                c_start = acc
                 for t in range(n_threads):
                     t_write[t, c] = acc
                     acc += t_hist[t, c]
                 top_off[c + 1] = acc
+                c_len = acc - c_start
+                if c_len > max_tc:
+                    max_tc = c_len
+            if max_tc > (t_len >> 3):
+                # Severe OOD / border-cell pile-up: bypass cell batching and
+                # run direct per-query traversal with balanced work-stealing.
+                n_blk = (t_len + _CELL_BLOCK_RAD - 1) // _CELL_BLOCK_RAD
+                tc_cursor[0] = np.int32(0)
+                for tid in prange(n_threads):
+                    sn = s_nodes[tid]
+                    sl = s_lvls[tid]
+                    for _ in range(n_blk):
+                        b = _atomic_add_i32(tc_cursor, np.int32(1))
+                        if b >= n_blk:
+                            break
+                        b0 = tile_start + b * _CELL_BLOCK_RAD
+                        b1 = min(b0 + _CELL_BLOCK_RAD, tile_start + t_len)
+                        for q in range(b0, b1):
+                            if counts[q] < 0:
+                                counts[q] = np.int32(0)
+                                continue
+                            rq = r32_s if is_scalar else radii[q]
+                            counts[q] = _count_one(
+                                queries,
+                                q,
+                                points,
+                                boxes,
+                                sa,
+                                sv,
+                                n,
+                                dim_tag,
+                                boxed,
+                                buckets,
+                                bd,
+                                ld,
+                                rq,
+                                sn,
+                                sl,
+                                dim_tag,
+                            )
+                continue
             for t in prange(n_threads):
                 s = t * chunk
                 e = min(s + chunk, t_len)
@@ -4129,11 +4179,80 @@ def _make_cell_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool):
                     t_hist[t, cid] += np.int32(1)
             acc = np.int32(0)
             top_off[0] = np.int32(0)
+            max_tc = np.int32(0)
             for c in range(n_top):
+                c_start = acc
                 for t in range(n_threads):
                     t_write[t, c] = acc
                     acc += t_hist[t, c]
                 top_off[c + 1] = acc
+                c_len = acc - c_start
+                if c_len > max_tc:
+                    max_tc = c_len
+            if max_tc > (t_len >> 3):
+                # Severe OOD / border-cell pile-up: bypass cell batching and
+                # run direct per-query traversal with balanced work-stealing.
+                n_blk = (t_len + blk_sz - 1) // blk_sz
+                tc_cursor[0] = np.int32(0)
+                for tid in prange(n_threads):
+                    sn = s_nodes[tid]
+                    sd = s_dists[tid]
+                    tk = b_keys_all[tid, 0]
+                    for _ in range(n_blk):
+                        b = _atomic_add_i32(tc_cursor, np.int32(1))
+                        if b >= n_blk:
+                            break
+                        b0 = tile_start + b * blk_sz
+                        b1 = min(b0 + blk_sz, tile_start + t_len)
+                        for q in range(b0, b1):
+                            if is_k1:
+                                _closest_one(
+                                    queries,
+                                    q,
+                                    points,
+                                    ids,
+                                    boxes,
+                                    sa,
+                                    sv,
+                                    n,
+                                    dim_tag,
+                                    boxed,
+                                    buckets,
+                                    bd,
+                                    math.inf,
+                                    sn,
+                                    sd,
+                                    out_dist,
+                                    out_idx,
+                                    out_cnt,
+                                    dim_tag,
+                                )
+                            else:
+                                _knn_one(
+                                    queries,
+                                    q,
+                                    points,
+                                    ids,
+                                    boxes,
+                                    sa,
+                                    sv,
+                                    n,
+                                    dim_tag,
+                                    boxed,
+                                    buckets,
+                                    bd,
+                                    k,
+                                    math.inf,
+                                    sort_rows,
+                                    sn,
+                                    sd,
+                                    tk,
+                                    out_dist,
+                                    out_idx,
+                                    out_cnt,
+                                    dim_tag,
+                                )
+                continue
             for t in prange(n_threads):
                 s = t * chunk
                 e = min(s + chunk, t_len)
@@ -5446,8 +5565,8 @@ def _make_collect_runner(
 
 
 def _parallel_chunks(n_q, n_threads):
-    """Return chunk count: 1/thread for tiny batches (0 atomics), 4x for large."""
-    if n_q < n_threads * 16:
+    """Return chunk count: 1/thread for small/medium batches (0 atomics), 4x large."""
+    if n_q < n_threads * 128:
         return min(n_q, n_threads)
     return min(n_q, n_threads * 4)
 
