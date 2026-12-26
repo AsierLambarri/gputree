@@ -1,5 +1,6 @@
 """GPU and CPU k-d trees with the interface of :class:`sklearn.neighbors.KDTree`."""
 
+from itertools import pairwise
 from math import inf
 from typing import Any, Literal, overload
 
@@ -50,11 +51,21 @@ def _metric_norm(metric: str, p: float) -> float:
     return check_p(_METRIC_NORMS[metric])
 
 
+_OBJECT_ROWS_CAPI_MIN = 64
+
+
 def _object_rows(rows: Rows) -> ObjectArray:
-    """Return :class:`gputree.Rows` as an object array of NumPy arrays."""
-    result = np.empty(len(rows), dtype=object)
-    for position, row in enumerate(rows):
-        result[position] = row
+    """Return :class:`gputree.Rows` as an object array of NumPy views."""
+    n_rows = len(rows)
+    if n_rows == 0:
+        return np.empty(0, dtype=object)
+    if n_rows >= _OBJECT_ROWS_CAPI_MIN:
+        from ._object_views import rows_to_object_array
+
+        return rows_to_object_array(rows.values, rows.offsets)
+    result = np.empty(n_rows, dtype=object)
+    values = rows.values
+    result[:] = [values[start:stop] for start, stop in pairwise(rows.offsets.tolist())]
     return result
 
 

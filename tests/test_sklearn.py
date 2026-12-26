@@ -177,6 +177,41 @@ class ScikitLearnCompatibility(unittest.TestCase):
         with self.assertRaises(ValueError):
             tree.query(queries[0], 2)  # scikit-learn wants 2-D queries
 
+    def test_object_rows_fast_path_and_refcounts(self):
+        """Fast C-API object-row view builder preserves values, base, and refcounts."""
+        import gc
+        import sys
+
+        rng = np.random.default_rng(99)
+        data = rng.random((4000, 3), dtype=np.float32)
+        queries = rng.random((256, 3), dtype=np.float32)
+        tree = KDTree(data)
+        idx_rows, dist_rows = tree.query_radius(
+            queries, 0.12, return_distance=True, sort_results=True
+        )
+        self.assertEqual(len(idx_rows), 256)
+        self.assertEqual(len(dist_rows), 256)
+        for row, dists in zip(idx_rows, dist_rows, strict=True):
+            self.assertEqual(row.dtype, np.int32)
+            self.assertEqual(dists.dtype, np.float32)
+            self.assertTrue(row.flags.writeable)
+            self.assertTrue(np.all(dists[:-1] <= dists[1:]))
+        # Verify base refcount returns to exact baseline after deletion.
+        from gputree._object_views import rows_to_object_array
+
+        vals = np.arange(10_000, dtype=np.int32)
+        offs = np.linspace(0, 10_000, 201, dtype=np.int64)
+        rc_v = sys.getrefcount(vals)
+        rc_d = sys.getrefcount(vals.dtype)
+        arr = rows_to_object_array(vals, offs)
+        self.assertEqual(len(arr), 200)
+        self.assertTrue(np.shares_memory(arr[0], vals))
+        np.testing.assert_array_equal(arr[-1], vals[offs[-2] : offs[-1]])
+        del arr
+        gc.collect()
+        self.assertEqual(sys.getrefcount(vals), rc_v)
+        self.assertEqual(sys.getrefcount(vals.dtype), rc_d)
+
 
 if __name__ == "__main__":
     unittest.main()
