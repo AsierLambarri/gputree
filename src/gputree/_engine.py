@@ -38,13 +38,22 @@ from ._device import (
     trim_default_pool,
     wait_for,
 )
-from ._pinned import download_many, host_empty
+from ._pinned import (
+    StagingRing,
+    download_many,
+    host_empty_batch,
+    is_pageable_output,
+    trim_pinned_pools,
+)
 from ._pipeline import Pipeline, chunk_count
 from ._primitives import scatter_rows
 from ._radius_search import RadiusSearchMixin
 from ._validation import FLOAT, INDEX, as_points, check_disjoint, check_output
 
 PICKLE_VERSION = 2
+
+_live_engines_lock = threading.Lock()
+_live_engines = 0
 
 
 def _root_log_volume(lower, upper):
@@ -114,12 +123,23 @@ class Engine(RadiusSearchMixin):
         self._host_arrays = host
         self._tree = None
         self._data = None
+        self._counted_live = False
         if device is not None:
             self._adopt_device(device, stream, owners)
 
     def __del__(self):
-        """Trim already-retired unused pool VRAM when a device engine is freed."""
+        """Trim idle VRAM and pinned host caches when device engines are freed."""
         dev_id = getattr(self, "device_id", None)
+        if getattr(self, "_counted_live", False):
+            self._counted_live = False
+            global _live_engines
+            trim_host = False
+            if _live_engines_lock is not None:
+                with _live_engines_lock:
+                    _live_engines = max(0, _live_engines - 1)
+                    trim_host = _live_engines == 0
+            if trim_host and trim_pinned_pools is not None:
+                trim_pinned_pools()
         if dev_id is not None and trim_default_pool is not None:
             trim_default_pool(dev_id)
 
@@ -132,6 +152,11 @@ class Engine(RadiusSearchMixin):
         if owners:
             self._pending[int(stream.handle)] = deque([(self._ready, owners)])
         self._tree = tree
+        if not self._counted_live:
+            global _live_engines
+            with _live_engines_lock:
+                _live_engines += 1
+            self._counted_live = True
 
     def box_tree(self):
         """Return the device :class:`~gputree._box_tree.BoxTree`.
@@ -376,32 +401,85 @@ class Engine(RadiusSearchMixin):
             return host_results
         shapes = ((n_queries, k), (n_queries, k), (n_queries,))
         dtypes = (FLOAT, INDEX, INDEX)
-        outputs = [
-            host_empty(shape, dtype)
-            for shape, dtype in zip(shapes, dtypes, strict=True)
-        ]
+        outputs = host_empty_batch(tuple(zip(shapes, dtypes, strict=True)))
+        staged = [is_pageable_output(host, copies) for host, copies in outputs]
         with Pipeline(self, n_queries) as pipeline:
-            for chunk in pipeline.chunks:
-                device_queries = to_device(chunk.rows(queries), chunk.stream)
-                results = tuple(
-                    empty((len(chunk), *shape[1:]), dtype, stream=chunk.stream)
-                    for shape, dtype in zip(shapes, dtypes, strict=True)
-                )
-                scratch = _search.nearest(
-                    self.box_tree(),
-                    device_queries,
-                    k,
-                    bound,
-                    *results,
-                    chunk.stream,
-                    sort=sort,
-                    walk=walk,
-                )
-                close_on_stream(chunk.stream, device_queries, scratch)
-                for (host, copies), device in zip(outputs, results, strict=True):
-                    to_host(device, chunk.stream, out=chunk.rows(host), sync=False)
-                    copies.queued(chunk.stream)
-                close_on_stream(chunk.stream, *results)
+            if not any(staged):
+                for chunk in pipeline.chunks:
+                    device_queries = to_device(chunk.rows(queries), chunk.stream)
+                    results = tuple(
+                        empty((len(chunk), *shape[1:]), dtype, stream=chunk.stream)
+                        for shape, dtype in zip(shapes, dtypes, strict=True)
+                    )
+                    scratch = _search.nearest(
+                        self.box_tree(),
+                        device_queries,
+                        k,
+                        bound,
+                        *results,
+                        chunk.stream,
+                        sort=sort,
+                        walk=walk,
+                    )
+                    close_on_stream(chunk.stream, device_queries, scratch)
+                    for (host, copies), device in zip(outputs, results, strict=True):
+                        to_host(device, chunk.stream, out=chunk.rows(host), sync=False)
+                        copies.queued(chunk.stream)
+                    close_on_stream(chunk.stream, *results)
+            else:
+                active = None
+                with StagingRing() as staging:
+                    for chunk in pipeline.chunks:
+                        device_queries = to_device(chunk.rows(queries), chunk.stream)
+                        results = tuple(
+                            empty((len(chunk), *shape[1:]), dtype, stream=chunk.stream)
+                            for shape, dtype in zip(shapes, dtypes, strict=True)
+                        )
+                        scratch = _search.nearest(
+                            self.box_tree(),
+                            device_queries,
+                            k,
+                            bound,
+                            *results,
+                            chunk.stream,
+                            sort=sort,
+                            walk=walk,
+                        )
+                        close_on_stream(chunk.stream, device_queries, scratch)
+                        for (host, copies), use_stage, device in zip(
+                            outputs, staged, results, strict=True
+                        ):
+                            if not use_stage:
+                                to_host(
+                                    device,
+                                    chunk.stream,
+                                    out=chunk.rows(host),
+                                    sync=False,
+                                )
+                                copies.queued(chunk.stream)
+                        if active is not None:
+                            prev_chunk, prev_results = active
+                            for (host, _), use_stage, device in zip(
+                                outputs, staged, prev_results, strict=True
+                            ):
+                                if use_stage:
+                                    staging.download(
+                                        device,
+                                        prev_chunk.stream,
+                                        prev_chunk.rows(host),
+                                    )
+                            close_on_stream(prev_chunk.stream, *prev_results)
+                        active = (chunk, results)
+                    if active is not None:
+                        prev_chunk, prev_results = active
+                        for (host, _), use_stage, device in zip(
+                            outputs, staged, prev_results, strict=True
+                        ):
+                            if use_stage:
+                                staging.download(
+                                    device, prev_chunk.stream, prev_chunk.rows(host)
+                                )
+                        close_on_stream(prev_chunk.stream, *prev_results)
         return tuple(host for host, _ in outputs)
 
     def _nearest_outputs(self, n_queries, k, out, queries, stream):

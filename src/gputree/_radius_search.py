@@ -23,7 +23,14 @@ from ._device import (
     to_device,
     to_host,
 )
-from ._pinned import download, download_many, host_empty
+from ._pinned import (
+    StagingRing,
+    download,
+    download_many,
+    host_empty,
+    host_empty_batch,
+    is_pageable_output,
+)
 from ._pipeline import Pipeline, chunk_count
 from ._primitives import exclusive_offsets
 from ._results import sort_indices, sort_pairs
@@ -249,47 +256,99 @@ class RadiusSearchMixin:
                 plan.append((chunk, arrays, total, matches))
                 total += matches
             offsets[n_queries] = total
-            outputs = [host_empty((total,), INDEX)]
+            specs = [((total,), INDEX)]
             if distances:
-                outputs.append(host_empty((total,), FLOAT))
-            fill_done = None
-            for chunk, (d_queries, d_radii, d_offsets), start, matches in plan:
-                stream = chunk.stream
-                if matches == 0:
-                    close_on_stream(
-                        stream, d_queries, None if is_scalar else d_radii, d_offsets
-                    )
-                    continue
-                if fill_done is not None:
-                    # Serialize GPU fills across the ring so each chunk's fill
-                    # finishes at full SM throughput and begins its D2H copy
-                    # immediately while the next chunk fills.
-                    stream.wait(fill_done)
-                fill_walk = self._fill_walk(walk, matches, len(chunk), radii)
-                coarse = (
-                    fill_walk == "warp"
-                    and self.m <= 4
-                    and matches >= _search.COARSE_LEAF_HITS * len(chunk)
+                specs.append(((total,), FLOAT))
+            outputs = host_empty_batch(specs)
+            staged = [is_pageable_output(host, copies) for host, copies in outputs]
+            if any(staged):
+                self._download_rows_staged(
+                    plan, outputs, staged, order, walk, radii, is_scalar, distances
                 )
-                indices = empty(matches, INDEX, stream=stream)
-                found = empty(matches, FLOAT, stream=stream) if distances else None
-                self._fill_sorted(
-                    d_queries,
-                    d_radii,
-                    d_offsets,
-                    indices,
-                    found,
-                    order,
-                    fill_walk,
+            else:
+                self._download_rows_pinned(
+                    plan, outputs, order, walk, radii, is_scalar, distances
+                )
+        rows = [Rows(host, offsets) for host, _ in outputs]
+        if distances:
+            return rows[1], rows[0], counts
+        return rows[0], counts
+
+    def _launch_row_chunk(
+        self, entry, fill_done, order, walk, radii, is_scalar, distances
+    ):
+        """Launch Stage 2 fill+sort for one chunk and return its outputs and event."""
+        chunk, (d_queries, d_radii, d_offsets), start, matches = entry
+        stream = chunk.stream
+        if matches == 0:
+            close_on_stream(
+                stream, d_queries, None if is_scalar else d_radii, d_offsets
+            )
+            return None, fill_done
+        if fill_done is not None:
+            # Serialize GPU fills across the ring so each chunk's fill finishes
+            # at full SM throughput and begins its D2H copy immediately while
+            # the next chunk fills.
+            stream.wait(fill_done)
+        fill_walk = self._fill_walk(walk, matches, len(chunk), radii)
+        coarse = (
+            fill_walk == "warp"
+            and self.m <= 4
+            and matches >= _search.COARSE_LEAF_HITS * len(chunk)
+        )
+        indices = empty(matches, INDEX, stream=stream)
+        found = empty(matches, FLOAT, stream=stream) if distances else None
+        self._fill_sorted(
+            d_queries,
+            d_radii,
+            d_offsets,
+            indices,
+            found,
+            order,
+            fill_walk,
+            stream,
+            coarse_leaf=coarse,
+        )
+        new_done = record(stream)
+        close_on_stream(stream, d_queries, None if is_scalar else d_radii, d_offsets)
+        device_outs = (indices,) if found is None else (indices, found)
+        return (stream, device_outs, start, matches), new_done
+
+    def _download_rows_pinned(
+        self, plan, outputs, order, walk, radii, is_scalar, distances
+    ):
+        """Stream all-pinned chunk outputs directly over the 3-stream ring."""
+        fill_done = None
+        for entry in plan:
+            launched, fill_done = self._launch_row_chunk(
+                entry, fill_done, order, walk, radii, is_scalar, distances
+            )
+            if launched is None:
+                continue
+            stream, device_outs, start, matches = launched
+            for (host, copies), device in zip(outputs, device_outs, strict=True):
+                to_host(
+                    device,
                     stream,
-                    coarse_leaf=coarse,
+                    out=host[start : start + matches],
+                    sync=False,
                 )
-                fill_done = record(stream)
-                close_on_stream(
-                    stream, d_queries, None if is_scalar else d_radii, d_offsets
-                )
-                device_outs = (indices,) if found is None else (indices, found)
-                for (host, copies), device in zip(outputs, device_outs, strict=True):
+                copies.queued(stream)
+            close_on_stream(stream, *device_outs)
+
+    def _download_rows_staged(
+        self, plan, outputs, staged, order, walk, radii, is_scalar, distances
+    ):
+        """Overlap GPU fill+sort with async pinned staging for pageable outputs."""
+        fill_done = None
+        active = None
+
+        def queue_pinned(launched):
+            stream, device_outs, start, matches = launched
+            for (host, copies), use_stage, device in zip(
+                outputs, staged, device_outs, strict=True
+            ):
+                if not use_stage:
                     to_host(
                         device,
                         stream,
@@ -297,11 +356,28 @@ class RadiusSearchMixin:
                         sync=False,
                     )
                     copies.queued(stream)
-                close_on_stream(stream, indices, found)
-        rows = [Rows(host, offsets) for host, _ in outputs]
-        if distances:
-            return rows[1], rows[0], counts
-        return rows[0], counts
+
+        def finish_staged(launched, staging):
+            stream, device_outs, start, matches = launched
+            for (host, _), use_stage, device in zip(
+                outputs, staged, device_outs, strict=True
+            ):
+                if use_stage:
+                    staging.download(device, stream, host[start : start + matches])
+            close_on_stream(stream, *device_outs)
+
+        with StagingRing() as staging:
+            for entry in plan:
+                next_launched, fill_done = self._launch_row_chunk(
+                    entry, fill_done, order, walk, radii, is_scalar, distances
+                )
+                if next_launched is not None:
+                    queue_pinned(next_launched)
+                if active is not None:
+                    finish_staged(active, staging)
+                active = next_launched
+            if active is not None:
+                finish_staged(active, staging)
 
     def _fill_sorted(
         self,

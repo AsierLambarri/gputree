@@ -6,6 +6,7 @@ lent block returns to the pool only once every NumPy array or Numba slice
 viewing it has been collected and every queued copy into it has completed.
 """
 
+import ctypes
 import math
 import threading
 import weakref
@@ -14,7 +15,15 @@ from collections import OrderedDict
 import numpy as np
 from cuda.bindings import driver
 
-from ._device import as_device_array, as_stream, context_key, record, to_host
+from ._device import (
+    _check,
+    as_device_array,
+    as_stream,
+    context_key,
+    pointer,
+    record,
+    to_host,
+)
 
 PINNED_LIMIT = 1 << 30
 """Most host memory, in bytes, that results keep pinned, lent and cached together."""
@@ -25,7 +34,17 @@ PINNED_CACHE_LIMIT = 320 << 20
 PINNED_MINIMUM = 1 << 20
 """Results smaller than this many bytes go to ordinary memory."""
 
+_REUSE_SLACK_BYTES = 16 << 20
+"""Minimum upward reuse headroom when matching a smaller request to a cached block."""
+
+_STAGING_SLOTS = 4
+"""Number of small pinned staging slots used to pipeline pageable D2H copies."""
+
+_STAGING_SLOT_BYTES = 2 << 20
+"""Byte size of each pinned staging slot (8 MiB total for a 4-slot ring)."""
+
 _PORTABLE_FLAG = int(driver.CU_MEMHOSTALLOC_PORTABLE)
+_memmove = ctypes.memmove
 
 
 def _size_class(nbytes):
@@ -45,6 +64,9 @@ class _PinnedBlock:
 
     def __init__(self, size):
         """Allocate ``size`` bytes of portable page-locked host memory."""
+        self._ptr = None
+        self.address = 0
+        self.size = 0
         status, ptr = driver.cuMemHostAlloc(size, _PORTABLE_FLAG)
         if int(status) != 0:
             msg = f"cuMemHostAlloc({size}) failed with CUDA error {int(status)}"
@@ -143,7 +165,7 @@ class PinnedPool:
         """int: bytes pinned now, lent and cached."""
         return self._pinned
 
-    def empty(self, shape, dtype):
+    def empty(self, shape, dtype, *, allow_alloc=True):
         """Return an uninitialized C-ordered host array and the record of its copies.
 
         After queueing a copy into the array on a stream, call
@@ -154,7 +176,11 @@ class PinnedPool:
         dtype = np.dtype(dtype)
         shape = tuple(map(int, shape))
         nbytes = math.prod(shape) * dtype.itemsize
-        block = self._lend(nbytes) if nbytes >= PINNED_MINIMUM else None
+        block = (
+            self._lend(nbytes, allow_alloc=allow_alloc)
+            if nbytes >= PINNED_MINIMUM
+            else None
+        )
         if block is None:
             return np.empty(shape, dtype), _UntrackedCopies()
         copies = _Copies()
@@ -164,8 +190,59 @@ class PinnedPool:
         finalizer.atexit = False
         return np.asarray(owner), copies
 
+    def empty_batch(self, specs):
+        """Allocate a group of host outputs for one call without cache thrashing.
+
+        Each ``(shape, dtype)`` entry prefers a cached pinned block. On a cache
+        miss, a fresh ``cuMemHostAlloc`` is issued only while the batch's own
+        pinned total fits within ``cache_limit``; remaining outputs fall back to
+        pageable NumPy arrays so callers can pipeline them through
+        :class:`StagingRing` instead of paying repeated pin/unpin overhead.
+        """
+        results = []
+        batch_pinned = 0
+        for shape, dtype in specs:
+            dtype = np.dtype(dtype)
+            shape = tuple(map(int, shape))
+            nbytes = math.prod(shape) * dtype.itemsize
+            if nbytes < PINNED_MINIMUM:
+                results.append((np.empty(shape, dtype), _UntrackedCopies()))
+                continue
+            size = _size_class(nbytes)
+            allow_alloc = batch_pinned + size <= self.cache_limit
+            block = self._lend(nbytes, allow_alloc=allow_alloc)
+            if block is None:
+                results.append((np.empty(shape, dtype), _UntrackedCopies()))
+                continue
+            batch_pinned += block.size
+            copies = _Copies()
+            ctx = self._context
+            owner = _LentBlock(block.address, shape, dtype)
+            finalizer = weakref.finalize(owner, self._give_back, block, copies, ctx)
+            finalizer.atexit = False
+            results.append((np.asarray(owner), copies))
+        return results
+
+    def trim(self):
+        """Release all idle cached pinned blocks back to the OS immediately.
+
+        Lent blocks still referenced by live NumPy results are untouched.
+        """
+        to_free = []
+        with self._lock:
+            if not self._lru:
+                return
+            freed = self._cached
+            to_free.extend(self._lru.values())
+            self._free.clear()
+            self._lru.clear()
+            self._cached = 0
+            self._pinned = max(0, self._pinned - freed)
+        for blk in to_free:
+            blk.free()
+
     def _take_cached(self, size):
-        """Pop an exact or within-12.5% larger cached block, or return None."""
+        """Pop an exact or smallest-fit (up to 4x) cached block, or return None."""
         cached = self._free.get(size)
         if cached:
             block = cached.pop()
@@ -174,7 +251,7 @@ class PinnedPool:
             self._lru.pop(id(block), None)
             self._cached -= size
             return block
-        max_sz = size + (size >> 3)
+        max_sz = max(size << 2, size + _REUSE_SLACK_BYTES)
         best = 0
         for sz, blocks in self._free.items():
             if blocks and size <= sz <= max_sz and (best == 0 or sz < best):
@@ -207,7 +284,7 @@ class PinnedPool:
         self._cached -= sz
         return block
 
-    def _lend(self, nbytes):
+    def _lend(self, nbytes, *, allow_alloc=True):
         """Return a cached or new pinned block of at least ``nbytes``, or None."""
         size = _size_class(nbytes)
         ctx = context_key()
@@ -225,6 +302,10 @@ class PinnedPool:
             hit = self._take_cached(size)
             if hit is not None:
                 return hit
+            if not allow_alloc:
+                for blk in to_free:
+                    blk.free()
+                return None
             # Proactively release stale idle blocks before allocating a new
             # block whenever keeping them would exceed cache_limit.
             while self._pinned + size > self.cache_limit:
@@ -286,6 +367,156 @@ class PinnedPool:
 _pinned_pool = PinnedPool()
 
 
+class _StagingPool:
+    """Thread-safe pool of small reusable pinned blocks for pageable D2H staging."""
+
+    def __init__(self, slot_bytes=_STAGING_SLOT_BYTES, max_cached=2 * _STAGING_SLOTS):
+        self.slot_bytes = slot_bytes
+        self.max_cached = max_cached
+        self._lock = threading.Lock()
+        self._context = None
+        self._free = []
+
+    def acquire(self, count):
+        """Return ``count`` pinned staging blocks and the CUDA context key."""
+        ctx = context_key()
+        to_free = []
+        blocks = []
+        with self._lock:
+            if self._context != ctx:
+                to_free.extend(self._free)
+                self._free.clear()
+                self._context = ctx
+            while len(blocks) < count and self._free:
+                blocks.append(self._free.pop())
+        for blk in to_free:
+            blk.free()
+        while len(blocks) < count:
+            blocks.append(_PinnedBlock(self.slot_bytes))
+        return blocks, ctx
+
+    def release(self, blocks, ctx):
+        """Return staging blocks to the cache, freeing any excess immediately."""
+        to_free = []
+        with self._lock:
+            if self._context != ctx:
+                to_free.extend(blocks)
+            else:
+                for blk in blocks:
+                    if len(self._free) < self.max_cached:
+                        self._free.append(blk)
+                    else:
+                        to_free.append(blk)
+        for blk in to_free:
+            blk.free()
+
+    def trim(self):
+        """Release all cached staging blocks back to the OS immediately."""
+        with self._lock:
+            to_free = list(self._free)
+            self._free.clear()
+        for blk in to_free:
+            blk.free()
+
+
+_staging_pool = _StagingPool()
+_unsynchronized_staging = []
+
+
+class StagingRing:
+    """Async pinned staging ring for non-blocking D2H copies into pageable arrays.
+
+    Splits large device-to-pageable transfers into fixed-size slices across a
+    small ring of pinned blocks so GPU kernels, PCIe D2H transfers and host
+    memory copies overlap instead of stalling the CUDA stream synchronously.
+    """
+
+    def __init__(self, n_slots=_STAGING_SLOTS):
+        self._n_slots = n_slots
+        self._blocks = []
+        self._ctx = None
+        self._pending = [None] * n_slots
+        self._cursor = 0
+
+    def __enter__(self):
+        self._blocks, self._ctx = _staging_pool.acquire(self._n_slots)
+        return self
+
+    def _drain_slot(self, slot):
+        """Wait for the D2H event on ``slot`` and copy its bytes to host memory."""
+        item = self._pending[slot]
+        if item is None:
+            return
+        event, src_addr, dst_addr, nbytes, _keep = item
+        event.sync()
+        _memmove(dst_addr, src_addr, nbytes)
+        self._pending[slot] = None
+
+    def download(self, device_array, stream, host_out):
+        """Copy ``device_array`` into pageable ``host_out`` via the staging ring."""
+        if not host_out.size:
+            return
+        device = as_device_array(device_array)
+        if not (device.is_c_contiguous() and host_out.flags.c_contiguous):
+            to_host(device, stream, out=host_out, sync=False)
+            return
+        slot_bytes = _staging_pool.slot_bytes
+        total_bytes = host_out.nbytes
+        dst_base = host_out.ctypes.data
+        dev_ptr = pointer(device)
+        stream_handle = int(stream.handle)
+        n_slots = self._n_slots
+        blocks = self._blocks
+        offset = 0
+        while offset < total_bytes:
+            take = min(slot_bytes, total_bytes - offset)
+            slot = self._cursor % n_slots
+            self._cursor += 1
+            self._drain_slot(slot)
+            addr = blocks[slot].address
+            _check(
+                driver.cuMemcpyDtoHAsync(addr, dev_ptr + offset, take, stream_handle)
+            )
+            ev = record(stream)
+            self._pending[slot] = (ev, addr, dst_base + offset, take, host_out)
+            offset += take
+
+    def drain(self):
+        """Finish every queued staged copy."""
+        for slot in range(self._n_slots):
+            self._drain_slot(slot)
+
+    def __exit__(self, *exc_info):
+        error = None
+        synced_blocks = []
+        for slot, block in enumerate(self._blocks):
+            item = self._pending[slot]
+            self._pending[slot] = None
+            if item is None:
+                synced_blocks.append(block)
+                continue
+            event, src_addr, dst_addr, nbytes, _keep = item
+            try:
+                event.sync()
+                if exc_info[0] is None and error is None:
+                    _memmove(dst_addr, src_addr, nbytes)
+                synced_blocks.append(block)
+            except BaseException as caught:
+                error = error or caught
+                _unsynchronized_staging.append(block)
+        self._blocks = []
+        if synced_blocks:
+            _staging_pool.release(synced_blocks, self._ctx)
+        if error is not None:
+            raise error
+        return False
+
+
+def is_pageable_output(host, copies):
+    """Return True when ``host`` is a large pageable array needing staged D2H."""
+    return isinstance(copies, _UntrackedCopies) and host.nbytes >= PINNED_MINIMUM
+
+
 def host_empty(shape, dtype):
     """Return a new host array for downloads, pinned if possible, and its copy record.
 
@@ -293,6 +524,17 @@ def host_empty(shape, dtype):
     copy into the array.
     """
     return _pinned_pool.empty(shape, dtype)
+
+
+def host_empty_batch(specs):
+    """Allocate a call's host output arrays while avoiding pinned cache thrashing."""
+    return _pinned_pool.empty_batch(specs)
+
+
+def trim_pinned_pools():
+    """Release all idle cached pinned and staging blocks back to the OS."""
+    _pinned_pool.trim()
+    _staging_pool.trim()
 
 
 def download(array, stream=None):

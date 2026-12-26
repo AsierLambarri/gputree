@@ -312,6 +312,50 @@ class StreamsAndMemory(unittest.TestCase):
         np.testing.assert_array_equal(values, want_rows.values)
         np.testing.assert_array_equal(counts, want_counts)
 
+    def test_staged_pageable_downloads_and_pool_trim(self):
+        """Pageable fallback outputs download via StagingRing with exact parity."""
+        from gputree import _pinned
+
+        queries = self.queries
+        d_queries = self.device_queries
+        want_knn = host(gpu.device_query(self.tree, d_queries, 16))
+        want_rad = host(
+            gpu.device_query_radius(
+                self.tree,
+                d_queries,
+                0.03,
+                return_sorted="distance",
+                return_distance=True,
+            )
+        )
+        pool = _pinned._pinned_pool
+        saved_limit, saved_cache = pool.limit, pool.cache_limit
+        try:
+            # Force all large host outputs onto pageable memory + StagingRing.
+            pool.limit = 0
+            pool.cache_limit = 0
+            pool.trim()
+            got_knn = self.tree.query(queries, 16)
+            for got, want in zip(got_knn, want_knn, strict=True):
+                np.testing.assert_array_equal(got, want)
+            got_dist, got_idx, got_cnt = self.tree.query_radius(
+                queries, 0.03, return_sorted="distance", return_distance=True
+            )
+            np.testing.assert_array_equal(got_dist.values, want_rad[0])
+            np.testing.assert_array_equal(got_idx.values, want_rad[1])
+            np.testing.assert_array_equal(got_cnt, want_rad[2])
+            np.testing.assert_array_equal(got_idx.offsets, want_rad[3])
+        finally:
+            pool.limit = saved_limit
+            pool.cache_limit = saved_cache
+        # Verify pool trim releases idle blocks while keeping live arrays valid.
+        kept = self.tree.query(queries, 16)
+        snap = tuple(a.copy() for a in kept)
+        _pinned.trim_pinned_pools()
+        self.assertEqual(pool._cached, 0)
+        for got, want in zip(kept, snap, strict=True):
+            np.testing.assert_array_equal(got, want)
+
 
 if __name__ == "__main__":
     unittest.main()
