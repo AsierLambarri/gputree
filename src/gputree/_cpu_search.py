@@ -4377,8 +4377,7 @@ def query_cpu(
     parallel = n_q >= _SERIAL_MAX_QUERIES and n_threads > 1
 
     if (
-        parallel
-        and dk != 0
+        dk != 0
         and n_q >= _CELL_MIN_QUERIES
         and 1 <= k_int <= _CELL_KNN_MAX_K
         and bound_f == math.inf
@@ -4425,7 +4424,7 @@ def radius_counts_cpu(points, boxes, split_axes, split_values, queries, radii):
     parallel = n_q >= _SERIAL_MAX_QUERIES and n_threads > 1
     is_scalar = isinstance(radii, float)
 
-    if parallel and dk != 0 and n_q >= _CELL_MIN_QUERIES and leaf_depth(n) >= 6:
+    if dk != 0 and n_q >= _CELL_MIN_QUERIES and leaf_depth(n) >= 6:
         tile_size = min(n_q, _CELL_TILE_COUNT)
         runner = _make_cell_count_runner(dk, is_scalar)
         return runner(
@@ -4481,7 +4480,7 @@ def radius_rows_cpu(
     is_scalar = isinstance(radii, float)
 
     # 2-pass L2-local cell-batched path (faster AND exact 1.0x output RSS!)
-    if parallel and dk != 0 and n_q >= _CELL_MIN_QUERIES and leaf_depth(n) >= 6:
+    if dk != 0 and n_q >= _CELL_MIN_QUERIES and leaf_depth(n) >= 6:
         tile_cnt = min(n_q, _CELL_TILE_FILL)
         cnt_runner = _make_cell_count_runner(dk, is_scalar)
         counts = cnt_runner(
