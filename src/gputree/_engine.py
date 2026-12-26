@@ -11,7 +11,6 @@ validate arguments and format results. They delegate everything else to one
 * the searches (:mod:`gputree._search`), which all run on the GPU.
 """
 
-import math
 import threading
 from collections import deque
 
@@ -56,19 +55,6 @@ _live_engines_lock = threading.Lock()
 _live_engines = 0
 
 
-def _root_log_volume(lower, upper):
-    """Return log-volume of root box ``[lower, upper]``, or None if degenerate."""
-    if lower is None or upper is None or len(lower) == 0:
-        return None
-    log_vol = 0.0
-    for lo, hi in zip(lower, upper, strict=True):
-        span = float(hi) - float(lo)
-        if not (span > 0.0 and math.isfinite(span)):
-            return None
-        log_vol += math.log(span)
-    return log_vol
-
-
 class Engine(RadiusSearchMixin):
     """A box tree on the GPU and the searches that use it.
 
@@ -85,27 +71,18 @@ class Engine(RadiusSearchMixin):
         source = ensure_device(points)
         owned_source = source is not data
         stream = default_stream()
-        lower, upper, finite, host_bounds = bounding_box(
-            source, stream, return_host_bounds=True
-        )
+        lower, upper, finite = bounding_box(source, stream)
         if not finite:
             if owned_source:
                 close_on_stream(stream, source)
             raise ValueError("data must contain only finite coordinates")
         tree = build_tree(source, lower, upper, stream, consume_source=owned_source)
-        root_log_vol = (
-            _root_log_volume(*host_bounds) if host_bounds is not None else None
-        )
         if owned_source:
-            self._install(device=tree, stream=stream, root_log_vol=root_log_vol)
+            self._install(device=tree, stream=stream)
         else:
-            self._install(
-                device=tree, stream=stream, owners=(source,), root_log_vol=root_log_vol
-            )
+            self._install(device=tree, stream=stream, owners=(source,))
 
-    def _install(
-        self, *, host=None, device=None, stream=None, owners=(), root_log_vol=None
-    ):
+    def _install(self, *, host=None, device=None, stream=None, owners=()):
         """Adopt tree arrays held on the host or the device.
 
         ``host`` holds the six :class:`~gputree._box_tree.DeviceView` arrays,
@@ -114,9 +91,8 @@ class Engine(RadiusSearchMixin):
         reference = host[0] if host is not None else device.points
         self.n, self.m = reference.shape
         self.dtype = np.dtype(reference.dtype)
-        if root_log_vol is None and host is not None and self.n > 0:
-            root_log_vol = _root_log_volume(host[2][:, 1], host[3][:, 1])
-        self._root_log_vol = root_log_vol
+        self._density_summary = None
+        self._last_hit_est = None
         self._lock = threading.Lock()
         self._pending = {}
         self._derived_cache = {}

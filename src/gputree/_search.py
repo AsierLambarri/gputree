@@ -53,13 +53,43 @@ SMALL_BATCH = 4096
 """Small batches leave SMs idle at one thread per query; warps fill them."""
 
 COUNT_WARP_HITS = 40.0
-"""Expected matches/query above which the warp walk beats stack on radius count."""
+"""Expected matches/query above which the warp walk beats stack on 3D radius count."""
 
-FILL_WARP_HITS = 16.0
-"""Mean matches/query above which coalesced warp writes beat stack on radius fill."""
+COUNT_WARP_HITS_2D = 128.0
+"""Expected matches/query above which the warp walk beats stack on 1D/2D count."""
+
+COUNT_WARP_HITS_4D = 16.0
+"""Expected matches/query above which the warp walk beats stack on 4D radius count."""
+
+FILL_WARP_HITS = 20.0
+"""Mean matches/query above which coalesced warp writes beat stack on 3D fill."""
+
+FILL_WARP_HITS_2D = 40.0
+"""Mean matches/query above which coalesced warp writes beat stack on 1D/2D fill."""
+
+FILL_WARP_HITS_4D = 12.0
+"""Mean matches/query above which coalesced warp writes beat stack on 4D fill."""
 
 COARSE_LEAF_HITS = 64.0
 """Matches/query above which coarse (~2x) warp leaves speed up low-D radius walks."""
+
+
+def _count_warp_hits(dimensions):
+    """Return the expected-hits threshold for warp radius count in ``dimensions``."""
+    if dimensions <= 2:
+        return COUNT_WARP_HITS_2D
+    if dimensions >= 4:
+        return COUNT_WARP_HITS_4D
+    return COUNT_WARP_HITS
+
+
+def _fill_warp_hits(dimensions):
+    """Return the mean-hits threshold for warp radius fill in ``dimensions``."""
+    if dimensions <= 2:
+        return FILL_WARP_HITS_2D
+    if dimensions >= 4:
+        return FILL_WARP_HITS_4D
+    return FILL_WARP_HITS
 
 
 def select_walk(
@@ -85,8 +115,9 @@ def select_walk(
       walk for ``k > 1`` and radius searches, for all ``k == 1`` in 6D+, and
       for ``k == 1`` in 5D with ``n_points >= 2**21`` or ``<= 16,384`` queries;
     * light trees take the warp walk for ``8 <= k <= 64`` in 3D/4D and
-      ``16 <= k <= 64`` in 1D/2D, for radius count when ``expected_hits >= 40``,
-      for radius fill when ``mean_hits >= 16``, and the stack walk otherwise.
+      ``16 <= k <= 64`` in 1D/2D, for radius count and fill above
+      dimension-scaled hit thresholds (:func:`_count_warp_hits`,
+      :func:`_fill_warp_hits`), and the stack walk otherwise.
     """
     if walk not in PUBLIC_WALKS:
         raise ValueError(f"walk must be one of {PUBLIC_WALKS}, got {walk!r}")
@@ -112,9 +143,9 @@ def select_walk(
         cutoff = LIGHT_WARP_K if dimensions >= 3 else 16
         return "warp" if k >= cutoff else "stack"
     if mean_hits is not None:
-        return "warp" if mean_hits >= FILL_WARP_HITS else "stack"
+        return "warp" if mean_hits >= _fill_warp_hits(dimensions) else "stack"
     if expected_hits is not None:
-        return "warp" if expected_hits >= COUNT_WARP_HITS else "stack"
+        return "warp" if expected_hits >= _count_warp_hits(dimensions) else "stack"
     return "stack"
 
 

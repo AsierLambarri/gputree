@@ -12,16 +12,23 @@ flat arrays with row offsets, so no per-query object is built.
 import math
 
 import numpy as np
+from cuda.bindings import driver
 
 from . import _search
+from ._box_tree import leaf_depth
 from ._device import (
+    _check,
+    check_device,
     close_on_stream,
+    default_stream,
     empty,
     ensure_device,
     last_item,
+    pointer,
     record,
     to_device,
     to_host,
+    wait_for,
 )
 from ._pinned import (
     StagingRing,
@@ -43,6 +50,25 @@ from ._validation import (
     check_disjoint,
     check_output,
 )
+
+_DENSITY_MAX_LEVEL = 10
+"""Deepest box level sampled for local-density walk selection (<= 1,024 boxes)."""
+
+
+def _build_density_summary(lo, hi, n_points):
+    """Precompute per-box spans and log-volumes for fast local hit estimation."""
+    m, n_boxes = lo.shape
+    spans = np.maximum(hi.astype(np.float64) - lo.astype(np.float64), 0.0)
+    max_s = spans.max(axis=0, keepdims=True)
+    log_spans = np.log(np.where(spans > 0.0, spans, 1.0))
+    log_c = np.array(
+        [
+            0.5 * d * math.log(math.pi) - math.lgamma(0.5 * d + 1.0)
+            for d in range(m + 1)
+        ],
+        dtype=np.float64,
+    )
+    return spans, max_s, log_spans, float(n_points) / float(n_boxes), log_c
 
 
 class RadiusSearchMixin:
@@ -118,24 +144,103 @@ class RadiusSearchMixin:
                 close_on_stream(chunk.stream, device_counts)
         return counts
 
+    def _get_density_summary(self):
+        """Lazily fetch equal-mass tight sub-boxes for local hit-count estimation.
+
+        Copies at most ``2 * m * 1024`` floats (<= 32 KB for ``m <= 4``) from
+        level ``min(leaf_depth(n), 10)`` of the already-built box tree once per
+        tree, avoiding any build-time or k-NN overhead while accurately
+        capturing local density on clustered, manifold, anisotropic and
+        heavy-tailed point clouds.
+        """
+        summary = self._density_summary
+        if summary is not None:
+            return summary
+        bt = None if self._host_arrays is not None else self.box_tree()
+        with self._lock:
+            summary = self._density_summary
+            if summary is not None:
+                return summary
+            level = min(leaf_depth(self.n), _DENSITY_MAX_LEVEL)
+            n_boxes = 1 << level
+            host_arrays = self._host_arrays
+            if host_arrays is not None:
+                lo = host_arrays[2][:, n_boxes : 2 * n_boxes]
+                hi = host_arrays[3][:, n_boxes : 2 * n_boxes]
+            else:
+                check_device(self.device_id)
+                stream = default_stream()
+                if not self._ready_done:
+                    self._ready_done = wait_for(stream, self._ready)
+                lo = np.empty((self.m, n_boxes), dtype=self.dtype)
+                hi = np.empty((self.m, n_boxes), dtype=self.dtype)
+                row_stride = bt.lower.shape[1] * self.dtype.itemsize
+                col_offset = n_boxes * self.dtype.itemsize
+                row_bytes = n_boxes * self.dtype.itemsize
+                lo_ptr = pointer(bt.lower)
+                hi_ptr = pointer(bt.upper)
+                stream_handle = int(stream.handle)
+                for axis in range(self.m):
+                    src_off = axis * row_stride + col_offset
+                    _check(
+                        driver.cuMemcpyDtoHAsync(
+                            lo[axis].ctypes.data,
+                            lo_ptr + src_off,
+                            row_bytes,
+                            stream_handle,
+                        )
+                    )
+                    _check(
+                        driver.cuMemcpyDtoHAsync(
+                            hi[axis].ctypes.data,
+                            hi_ptr + src_off,
+                            row_bytes,
+                            stream_handle,
+                        )
+                    )
+                stream.sync()
+            summary = _build_density_summary(lo, hi, self.n)
+            self._density_summary = summary
+            return summary
+
     def _estimate_hits(self, radii):
-        """Estimate expected matches/query from root box volume for scalar ``radii``."""
-        log_vol = getattr(self, "_root_log_vol", None)
-        if log_vol is None or self.n <= 0 or not isinstance(radii, float):
+        """Estimate expected matches/query from local tight sub-boxes for scalar ``r``.
+
+        Averages local ball-to-box density across equal-mass nodes at level
+        ``min(leaf_depth(n), 10)``, naturally excluding collapsed/thin manifold
+        axes where the query ball spans the full local thickness.
+        """
+        if (
+            self.n <= 0
+            or self.m >= _search.HEAVY_DIMENSIONS
+            or not isinstance(radii, float)
+        ):
             return None
         r = abs(radii)
-        if not (r > 0.0 and math.isfinite(r)):
-            return 0.0
-        half_m = 0.5 * self.m
-        log_ball = (
-            half_m * math.log(math.pi)
-            - math.lgamma(half_m + 1.0)
-            + self.m * math.log(r)
-        )
-        exponent = log_ball - log_vol
-        if exponent >= 30.0:
+        if math.isinf(r):
             return float(self.n)
-        return min(float(self.n), float(self.n) * math.exp(exponent))
+        if not (r > 0.0):
+            return 0.0
+        cached = self._last_hit_est
+        if cached is not None and cached[0] == r:
+            return cached[1]
+        spans, max_s, log_spans, p_box, log_c = self._get_density_summary()
+        active = (spans > 0.0) & ((spans >= 0.1 * max_s) | (spans > 2.0 * r))
+        d_eff = active.sum(axis=0)
+        ex = (
+            log_c[d_eff]
+            + d_eff * math.log(r)
+            - np.where(active, log_spans, 0.0).sum(axis=0)
+        )
+        n_float = float(self.n)
+        est = np.where(
+            ex >= 30.0,
+            n_float,
+            np.minimum(n_float, p_box * np.exp(np.minimum(ex, 30.0))),
+        )
+        result = float(est.mean())
+        self._last_hit_est = (r, result)
+        return result
 
     def _count_device(self, queries, radii, stream, walk):
         """Count radius matches of device queries into a new device array."""
@@ -167,21 +272,18 @@ class RadiusSearchMixin:
         )
 
     def _fill_walk(self, walk, total_matches, n_queries, radii=None):
-        """Return the walk for a radius fill pass using exact mean hits if known."""
+        """Return the walk for a radius fill pass using exact or estimated mean hits."""
         if walk != "auto":
             return _search.select_walk(walk, self.n, self.m, n_queries=n_queries)
-        mean_hits = (
-            float(total_matches) / float(n_queries)
-            if total_matches is not None and n_queries
-            else None
-        )
-        expected = self._estimate_hits(radii) if mean_hits is None else None
+        if total_matches is not None and n_queries:
+            mean_hits = float(total_matches) / float(n_queries)
+        else:
+            mean_hits = self._estimate_hits(radii)
         return _search.select_walk(
             walk,
             self.n,
             self.m,
             n_queries=n_queries,
-            expected_hits=expected,
             mean_hits=mean_hits,
         )
 
