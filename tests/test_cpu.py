@@ -3,9 +3,11 @@
 import copy
 import gc
 import inspect
+import os
 import pickle
 import subprocess
 import sys
+import tempfile
 import unittest
 import warnings
 
@@ -588,6 +590,70 @@ print("OK")
             got = d_offsets.copy_to_host()
             self.assertEqual(got.dtype, np.int64)
             np.testing.assert_array_equal(got, offsets)
+
+    def test_cross_process_cached_specializations(self):
+        """Specializations compiled in separate processes load cleanly together."""
+        with tempfile.TemporaryDirectory() as cache_dir:
+            env = os.environ.copy()
+            env["NUMBA_CACHE_DIR"] = cache_dir
+
+            # Compile three distinct _make_cell_knn_runner specializations in
+            # three separate processes (each starting with LLVM counter $1).
+            for call in (
+                "t.query(q, k=1)",
+                "t.query(q, k=16, return_sorted=True)",
+                "t.query(q, k=16, return_sorted=False)",
+            ):
+                script = (
+                    "import numpy as np\n"
+                    "from gputree import cpuKDTree\n"
+                    "pts = np.random.default_rng(0).random((8000, 3), np.float32)\n"
+                    "q = np.random.default_rng(1).random((5000, 3), np.float32)\n"
+                    "t = cpuKDTree(pts)\n"
+                    f"{call}\n"
+                )
+                proc = subprocess.run(
+                    [sys.executable, "-c", script],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            # Fourth process must load all three warm with 100% cache hits and
+            # exact parity (no LLVM symbol / NRT descriptor collision).
+            verify = """
+import numpy as np
+from gputree import cpuKDTree
+from gputree._cpu_search import _make_cell_knn_runner
+
+pts = np.random.default_rng(0).random((8000, 3), np.float32)
+q = np.random.default_rng(1).random((5000, 3), np.float32)
+t = cpuKDTree(pts)
+d1, i1, c1 = t.query(q, k=1)
+ds, is_, cs = t.query(q, k=16, return_sorted=True)
+du, iu, cu = t.query(q, k=16, return_sorted=False)
+assert d1.shape == (5000, 1) and ds.shape == (5000, 16) and du.shape == (5000, 16)
+assert np.array_equal(c1, np.ones(5000, np.int32))
+assert np.array_equal(cs, np.full(5000, 16, np.int32))
+assert np.array_equal(cu, cs)
+assert np.array_equal(np.sort(du, axis=1), ds)
+for spec in ((3, True, True), (3, False, True), (3, False, False)):
+    fn = _make_cell_knn_runner(*spec)
+    assert sum(fn.stats.cache_hits.values()) >= 1, (spec, fn.stats)
+    assert sum(fn.stats.cache_misses.values()) == 0, (spec, fn.stats)
+print("OK")
+"""
+            proc = subprocess.run(
+                [sys.executable, "-c", verify],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"{proc.stdout}\n{proc.stderr}")
+            self.assertIn("OK", proc.stdout)
 
 
 if __name__ == "__main__":

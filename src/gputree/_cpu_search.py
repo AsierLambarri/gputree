@@ -34,7 +34,7 @@ from numba import get_num_threads, get_thread_id, njit, prange, types
 from numba.extending import overload
 
 from ._box_tree import bucket_depth, leaf_depth, leaf_start
-from ._cpu_build import _f32_bits, _u32_to_f32
+from ._cpu_build import _compile_cached, _f32_bits, _u32_to_f32
 
 _STACK_DEPTH = 32
 # 512-byte per-thread stride eliminates Intel 128B spatial-prefetcher false sharing.
@@ -2534,7 +2534,6 @@ def _count_leaf_6d_boxed(
 def _make_cell_count_runner(dim_tag: int, is_scalar: bool):
     """Return cached 2-level L2-local cell-batched radius-count kernel."""
 
-    @njit(parallel=True, cache=True)
     def _run_cell_count(queries, points, boxes, sa, sv, radii, n_threads, tile_size):
         n_q = queries.shape[0]
         n = points.shape[0]
@@ -2814,7 +2813,9 @@ def _make_cell_count_runner(dim_tag: int, is_scalar: bool):
                     seg_s = seg_e
         return counts
 
-    return _run_cell_count
+    return _compile_cached(
+        _run_cell_count, f"d{dim_tag}_s{int(is_scalar)}", parallel=True
+    )
 
 
 @njit(inline="always")
@@ -3050,7 +3051,6 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
     """Return cached 2-level L2-local candidate-buffered radius-fill kernel."""
     need_local = not write_d2 and order == ORDER_DISTANCE
 
-    @njit(parallel=True, cache=True)
     def _run_cell_fill(
         queries,
         points,
@@ -3104,9 +3104,6 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
         b_hi_all = np.empty((n_threads, 16), dtype=np.float32)
         e_lo_all = np.empty((n_threads, 16), dtype=np.float32)
         e_hi_all = np.empty((n_threads, 16), dtype=np.float32)
-        lp_all = np.empty(
-            (n_threads, dim_tag, 128 if dim_tag == 6 else 1), dtype=np.float32
-        )
         cand_p_all = np.empty(
             (n_threads, dim_tag, 1 if dim_tag == 6 else (_CELL_CAND_CAP + 64)),
             dtype=np.float32,
@@ -3376,14 +3373,17 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
                             p = p_end
                     seg_s = seg_e
 
-    return _run_cell_fill
+    return _compile_cached(
+        _run_cell_fill,
+        f"d{dim_tag}_s{int(is_scalar)}_o{order}_w{int(write_d2)}",
+        parallel=True,
+    )
 
 
 @cache
 def _make_cell_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool):
     """Return cached 2-level L2-local cell-batched exact k-NN kernel."""
 
-    @njit(parallel=True, cache=True)
     def _run_cell_knn(queries, points, ids, boxes, sa, sv, k, n_threads, tile_size):
         n_q = queries.shape[0]
         n = points.shape[0]
@@ -3765,7 +3765,11 @@ def _make_cell_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool):
                     seg_s = seg_e
         return out_dist, out_idx, out_cnt
 
-    return _run_cell_knn
+    return _compile_cached(
+        _run_cell_knn,
+        f"d{dim_tag}_k{int(is_k1)}_s{int(sort_rows)}",
+        parallel=True,
+    )
 
 
 # Scalar-only @functools.cache single-query factories (generic / small / serial) ----
@@ -3774,10 +3778,10 @@ def _make_cell_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool):
 @cache
 def _make_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool, parallel: bool):
     """Return cached k-NN kernel specialized on scalar compile-time flags."""
+    suffix = f"d{dim_tag}_k{int(is_k1)}_s{int(sort_rows)}_p{int(parallel)}"
     if parallel:
         if is_k1:
 
-            @njit(parallel=True, cache=True)
             def _run_par_k1(
                 queries, points, ids, boxes, sa, sv, k, bound, nc, n_threads
             ):
@@ -3819,9 +3823,8 @@ def _make_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool, parallel: bool)
                         )
                 return out_dist, out_idx, out_cnt
 
-            return _run_par_k1
+            return _compile_cached(_run_par_k1, suffix, parallel=True)
 
-        @njit(parallel=True, cache=True)
         def _run_par(queries, points, ids, boxes, sa, sv, k, bound, nc, n_threads):
             n_q, n, m = queries.shape[0], points.shape[0], points.shape[1]
             ld, bd = leaf_depth(n), bucket_depth(n)
@@ -3866,9 +3869,8 @@ def _make_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool, parallel: bool)
                     )
             return out_dist, out_idx, out_cnt
 
-        return _run_par
+        return _compile_cached(_run_par, suffix, parallel=True)
 
-    @njit(cache=True)
     def _run_ser(queries, points, ids, boxes, sa, sv, k, bound, nc, n_threads):
         n_q, n, m = queries.shape[0], points.shape[0], points.shape[1]
         ld, bd = leaf_depth(n), bucket_depth(n)
@@ -3930,15 +3932,15 @@ def _make_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool, parallel: bool)
                 )
         return out_dist, out_idx, out_cnt
 
-    return _run_ser
+    return _compile_cached(_run_ser, suffix)
 
 
 @cache
 def _make_count_runner(dim_tag: int, is_scalar: bool, parallel: bool):
     """Return cached radius-count kernel specialized on scalar compile-time flags."""
+    suffix = f"d{dim_tag}_s{int(is_scalar)}_p{int(parallel)}"
     if parallel:
 
-        @njit(parallel=True, cache=True)
         def _run_par(queries, points, boxes, sa, sv, radii, nc, n_threads):
             n_q, n, m = queries.shape[0], points.shape[0], points.shape[1]
             ld, bd = leaf_depth(n), bucket_depth(n)
@@ -3975,9 +3977,8 @@ def _make_count_runner(dim_tag: int, is_scalar: bool, parallel: bool):
                     )
             return counts
 
-        return _run_par
+        return _compile_cached(_run_par, suffix, parallel=True)
 
-    @njit(cache=True)
     def _run_ser(queries, points, boxes, sa, sv, radii, nc, n_threads):
         n_q, n, m = queries.shape[0], points.shape[0], points.shape[1]
         ld, bd = leaf_depth(n), bucket_depth(n)
@@ -4008,7 +4009,7 @@ def _make_count_runner(dim_tag: int, is_scalar: bool, parallel: bool):
             )
         return counts
 
-    return _run_ser
+    return _compile_cached(_run_ser, suffix)
 
 
 @cache
@@ -4017,9 +4018,9 @@ def _make_fill_runner(
 ):
     """Return cached radius-fill kernel specialized on compile-time flags."""
     need_local = not write_d2 and order == ORDER_DISTANCE
+    suffix = f"d{dim_tag}_s{int(is_scalar)}_o{order}_w{int(write_d2)}_p{int(parallel)}"
     if parallel:
 
-        @njit(parallel=True, cache=True)
         def _run_par(
             queries,
             points,
@@ -4088,9 +4089,8 @@ def _make_fill_runner(
                             dim_tag,
                         )
 
-        return _run_par
+        return _compile_cached(_run_par, suffix, parallel=True)
 
-    @njit(cache=True)
     def _run_ser(
         queries,
         points,
@@ -4152,7 +4152,7 @@ def _make_fill_runner(
                         dim_tag,
                     )
 
-    return _run_ser
+    return _compile_cached(_run_ser, suffix)
 
 
 @cache
@@ -4162,9 +4162,9 @@ def _make_collect_runner(
     """Return cached 1-pass radius collector specialized on compile-time flags."""
     need_local = not write_d2 and order == ORDER_DISTANCE
     ld_cap = _LOCAL_D2_CAP if need_local else 1
+    suffix = f"d{dim_tag}_s{int(is_scalar)}_o{order}_w{int(write_d2)}_p{int(parallel)}"
     if parallel:
 
-        @njit(parallel=True, cache=True)
         def _run_par(
             queries,
             points,
@@ -4254,9 +4254,8 @@ def _make_collect_runner(
                 overflow[c] = np.uint8(1) if ovf else np.uint8(0)
             return overflow
 
-        return _run_par
+        return _compile_cached(_run_par, suffix, parallel=True)
 
-    @njit(cache=True)
     def _run_ser(
         queries,
         points,
@@ -4339,7 +4338,7 @@ def _make_collect_runner(
             overflow[c] = np.uint8(1) if ovf else np.uint8(0)
         return overflow
 
-    return _run_ser
+    return _compile_cached(_run_ser, suffix)
 
 
 # Python-facing entry points --------------------------------------------------------
@@ -5028,7 +5027,6 @@ def njit_knn_kernel(k_mode: int):
     is_k1 = k_mode == 1
     is_kgt1 = k_mode == 2
 
-    @njit(parallel=True, cache=True)
     def _knn(
         points, ids, boxes, split_axes, split_values, queries, k, bound, sort_rows
     ):
@@ -5347,14 +5345,13 @@ def njit_knn_kernel(k_mode: int):
             )
         return out_dist, out_idx, out_cnt
 
-    return _knn
+    return _compile_cached(_knn, f"m{k_mode}", parallel=True)
 
 
 @cache
 def njit_radius_counts_kernel(is_scalar: bool):
     """Return cached nopython radius-count kernel for scalar or array radii."""
 
-    @njit(parallel=True, cache=True)
     def _counts(points, boxes, split_axes, split_values, queries, radii):
         n_q, n, m = queries.shape[0], points.shape[0], points.shape[1]
         if n_q == 0:
@@ -5501,7 +5498,7 @@ def njit_radius_counts_kernel(is_scalar: bool):
             )
         return counts
 
-    return _counts
+    return _compile_cached(_counts, f"s{int(is_scalar)}", parallel=True)
 
 
 @cache
@@ -5513,7 +5510,6 @@ def njit_radius_fill_kernel(is_scalar: bool, order_code: int, write_d2: bool):
     """
     use_const_order = order_code >= 0
 
-    @njit(parallel=True, cache=True)
     def _fill(
         points,
         ids,
@@ -5752,7 +5748,10 @@ def njit_radius_fill_kernel(is_scalar: bool, order_code: int, write_d2: bool):
                     )
         return offsets, out_ids, out_d2
 
-    return _fill
+    tag = "dyn" if order_code < 0 else str(order_code)
+    return _compile_cached(
+        _fill, f"s{int(is_scalar)}_o{tag}_w{int(write_d2)}", parallel=True
+    )
 
 
 __all__ = [

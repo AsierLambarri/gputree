@@ -48,6 +48,24 @@ _BLOCK_STRIDE = 128
 _STACK_CAP = 64
 _SAMPLE_SIZE = 512
 _SAMPLE_RADIUS = 32
+
+
+def _compile_cached(fn, suffix, *, parallel=False, nogil=False):
+    """Compile ``fn`` with a specialization-unique symbol and cache filename.
+
+    Numba mangles closures produced by ``@cache`` factories using the inner
+    function's ``__name__`` and ``__qualname__``. Assigning distinct names per
+    specialization prevents cross-process LLVM symbol collisions when two
+    specializations compiled in separate processes are later loaded into one
+    ``ExecutionEngine``.
+    """
+    unique = f"{fn.__name__}_{suffix}"
+    fn.__name__ = unique
+    prefix, sep, _ = fn.__qualname__.rpartition(".")
+    fn.__qualname__ = f"{prefix}{sep}{unique}" if sep else unique
+    return njit(parallel=parallel, nogil=nogil, cache=True)(fn)
+
+
 _RADIX_BINS = 256
 
 
@@ -1558,9 +1576,9 @@ def _build_subtree_d0(
 @cache
 def _make_subtree_runner(dim_tag: int, parallel: bool):
     """Return cached in-place BlockQuickSelect subtree builder for ``dim_tag``."""
+    suffix = f"d{dim_tag}_p{int(parallel)}"
     if parallel:
 
-        @njit(parallel=True, cache=True)
         def _run_par(
             pts,
             ids,
@@ -1622,9 +1640,8 @@ def _make_subtree_runner(dim_tag: int, parallel: bool):
                         dim_tag,
                     )
 
-        return _run_par
+        return _compile_cached(_run_par, suffix, parallel=True)
 
-    @njit(cache=True)
     def _run_ser(pts, ids, boxes, split_axes, split_values, bdepth, ldepth, n, m):
         st_node = np.empty(_STACK_CAP, dtype=np.int64)
         st_lvl = np.empty(_STACK_CAP, dtype=np.int64)
@@ -1650,7 +1667,7 @@ def _make_subtree_runner(dim_tag: int, parallel: bool):
             dim_tag,
         )
 
-    return _run_ser
+    return _compile_cached(_run_ser, suffix)
 
 
 # Box AoS/SoA packing helpers -------------------------------------------------------
