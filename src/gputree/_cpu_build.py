@@ -1813,7 +1813,7 @@ def _make_subtree_runner(dim_tag: int, parallel: bool):
             dim_tag,
         )
 
-    return _compile_cached(_run_ser, suffix)
+    return _compile_cached(_run_ser, suffix, nogil=True)
 
 
 # Box AoS/SoA packing helpers -------------------------------------------------------

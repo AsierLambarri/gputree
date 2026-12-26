@@ -4479,9 +4479,37 @@ def _make_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool, parallel: bool)
                 out_cnt = np.empty(n_q, dtype=np.int32)
                 s_nodes = np.empty((n_threads, _STACK_STRIDE), dtype=np.int32)
                 s_dists = np.empty((n_threads, _STACK_STRIDE), dtype=np.float32)
+                if nc <= n_threads:
+                    for tid in prange(nc):
+                        sn = s_nodes[tid]
+                        sd = s_dists[tid]
+                        q0 = (np.int64(tid) * n_q) // nc
+                        q1 = ((np.int64(tid) + 1) * n_q) // nc
+                        for q in range(q0, q1):
+                            _closest_one(
+                                queries,
+                                q,
+                                points,
+                                ids,
+                                boxes,
+                                sa,
+                                sv,
+                                n,
+                                m,
+                                boxed,
+                                buckets,
+                                bd,
+                                bound,
+                                sn,
+                                sd,
+                                out_dist,
+                                out_idx,
+                                out_cnt,
+                                dim_tag,
+                            )
+                    return out_dist, out_idx, out_cnt
                 cursor = np.zeros(1, dtype=np.int32)
-                n_workers = n_threads if n_threads < nc else nc
-                for tid in prange(n_workers):
+                for tid in prange(n_threads):
                     sn = s_nodes[tid]
                     sd = s_dists[tid]
                     for _ in range(nc):
@@ -4526,9 +4554,41 @@ def _make_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool, parallel: bool)
             s_nodes = np.empty((n_threads, _STACK_STRIDE), dtype=np.int32)
             s_dists = np.empty((n_threads, _STACK_STRIDE), dtype=np.float32)
             t_keys = np.empty((n_threads, k + _KEY_PAD), dtype=np.int64)
+            if nc <= n_threads:
+                for tid in prange(nc):
+                    sn = s_nodes[tid]
+                    sd = s_dists[tid]
+                    tk = t_keys[tid]
+                    q0 = (np.int64(tid) * n_q) // nc
+                    q1 = ((np.int64(tid) + 1) * n_q) // nc
+                    for q in range(q0, q1):
+                        _knn_one(
+                            queries,
+                            q,
+                            points,
+                            ids,
+                            boxes,
+                            sa,
+                            sv,
+                            n,
+                            m,
+                            boxed,
+                            buckets,
+                            bd,
+                            k,
+                            bound,
+                            sort_rows,
+                            sn,
+                            sd,
+                            tk,
+                            out_dist,
+                            out_idx,
+                            out_cnt,
+                            dim_tag,
+                        )
+                return out_dist, out_idx, out_cnt
             cursor = np.zeros(1, dtype=np.int32)
-            n_workers = n_threads if n_threads < nc else nc
-            for tid in prange(n_workers):
+            for tid in prange(n_threads):
                 sn = s_nodes[tid]
                 sd = s_dists[tid]
                 tk = t_keys[tid]
@@ -4628,7 +4688,7 @@ def _make_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool, parallel: bool)
                 )
         return out_dist, out_idx, out_cnt
 
-    return _compile_cached(_run_ser, suffix)
+    return _compile_cached(_run_ser, suffix, nogil=True)
 
 
 @cache
@@ -4645,9 +4705,35 @@ def _make_count_runner(dim_tag: int, is_scalar: bool, parallel: bool):
             s_nodes = np.empty((n_threads, _STACK_STRIDE), dtype=np.int32)
             s_lvls = np.empty((n_threads, _STACK_STRIDE), dtype=np.int32)
             r32 = np.float32(radii) if is_scalar else np.float32(0.0)
+            if nc <= n_threads:
+                for tid in prange(nc):
+                    sn = s_nodes[tid]
+                    sl = s_lvls[tid]
+                    q0 = (np.int64(tid) * n_q) // nc
+                    q1 = ((np.int64(tid) + 1) * n_q) // nc
+                    for q in range(q0, q1):
+                        rq = r32 if is_scalar else radii[q]
+                        counts[q] = _count_one(
+                            queries,
+                            q,
+                            points,
+                            boxes,
+                            sa,
+                            sv,
+                            n,
+                            m,
+                            boxed,
+                            buckets,
+                            bd,
+                            ld,
+                            rq,
+                            sn,
+                            sl,
+                            dim_tag,
+                        )
+                return counts
             cursor = np.zeros(1, dtype=np.int32)
-            n_workers = n_threads if n_threads < nc else nc
-            for tid in prange(n_workers):
+            for tid in prange(n_threads):
                 sn = s_nodes[tid]
                 sl = s_lvls[tid]
                 for _ in range(nc):
@@ -4710,7 +4796,7 @@ def _make_count_runner(dim_tag: int, is_scalar: bool, parallel: bool):
             )
         return counts
 
-    return _compile_cached(_run_ser, suffix)
+    return _compile_cached(_run_ser, suffix, nogil=True)
 
 
 @cache
@@ -4771,9 +4857,92 @@ def _make_fill_runner(
             hist_all = np.empty((n_threads, 96 if need_pack else 1), dtype=np.int32)
             off_all = np.empty((n_threads, 96 if need_pack else 1), dtype=np.int32)
             r32 = np.float32(radii) if is_scalar else np.float32(0.0)
+            if nc <= n_threads:
+                for tid in prange(nc):
+                    if has_mask and mask[tid] == np.uint8(0):
+                        continue
+                    sn = s_nodes[tid]
+                    sl = s_lvls[tid]
+                    ld2 = t_local[tid]
+                    slo = st_lo_all[tid]
+                    shi = st_hi_all[tid]
+                    sdp = st_dp_all[tid]
+                    kbuf = kbuf_all[tid]
+                    aux = aux_all[tid]
+                    bbuf = bbuf_all[tid]
+                    hist = hist_all[tid]
+                    off = off_all[tid]
+                    q0 = (np.int64(tid) * n_q) // nc
+                    q1 = ((np.int64(tid) + 1) * n_q) // nc
+                    for q in range(q0, q1):
+                        s0 = offsets[q]
+                        s1 = offsets[q + 1]
+                        if s0 < s1:
+                            rq = r32 if is_scalar else radii[q]
+                            _fill_one(
+                                queries,
+                                q,
+                                points,
+                                ids,
+                                boxes,
+                                sa,
+                                sv,
+                                n,
+                                m,
+                                boxed,
+                                buckets,
+                                bd,
+                                ld,
+                                rq,
+                                s0,
+                                s1,
+                                sn,
+                                sl,
+                                ld2,
+                                out_ids,
+                                out_d2,
+                                write_d2,
+                                fill_ord,
+                                dim_tag,
+                            )
+                            if need_pack and s1 - s0 > 1 and rq >= np.float32(0.0):
+                                if write_d2:
+                                    _sort_row_dist_fast(
+                                        out_ids,
+                                        out_d2,
+                                        s0,
+                                        s0,
+                                        s1 - s0,
+                                        True,
+                                        kbuf,
+                                        aux,
+                                        bbuf,
+                                        hist,
+                                        off,
+                                        slo,
+                                        shi,
+                                        sdp,
+                                    )
+                                else:
+                                    _sort_row_dist_fast(
+                                        out_ids,
+                                        ld2,
+                                        s0,
+                                        np.int64(0),
+                                        s1 - s0,
+                                        False,
+                                        kbuf,
+                                        aux,
+                                        bbuf,
+                                        hist,
+                                        off,
+                                        slo,
+                                        shi,
+                                        sdp,
+                                    )
+                return
             cursor = np.zeros(1, dtype=np.int32)
-            n_workers = n_threads if n_threads < nc else nc
-            for tid in prange(n_workers):
+            for tid in prange(n_threads):
                 sn = s_nodes[tid]
                 sl = s_lvls[tid]
                 ld2 = t_local[tid]
@@ -4966,7 +5135,7 @@ def _make_fill_runner(
                                 sdp,
                             )
 
-    return _compile_cached(_run_ser, suffix)
+    return _compile_cached(_run_ser, suffix, nogil=True)
 
 
 @cache
@@ -5267,10 +5436,37 @@ def _make_collect_runner(
             overflow[c] = np.uint8(1) if ovf else np.uint8(0)
         return overflow
 
-    return _compile_cached(_run_ser, suffix)
+    return _compile_cached(_run_ser, suffix, nogil=True)
 
 
 # Python-facing entry points --------------------------------------------------------
+
+
+def _parallel_chunks(n_q, n_threads):
+    """Return chunk count: 1/thread for tiny batches (0 atomics), 4x for large."""
+    if n_q < n_threads * 16:
+        return min(n_q, n_threads)
+    return min(n_q, n_threads * 4)
+
+
+def _knn_parallel_cutoff(k_int, m):
+    """Return query-count threshold above which parallel k-NN beats serial."""
+    if m >= 6:
+        return 32 if k_int == 1 else (16 if k_int >= 8 else 24)
+    if k_int == 1:
+        return 96
+    if k_int >= 32:
+        return 24
+    if k_int >= 8:
+        return 36
+    return 64
+
+
+def _radius_parallel_cutoff(m, *, is_rows=False):
+    """Return query-count threshold above which parallel radius beats serial."""
+    if m >= 6:
+        return 16 if is_rows else 24
+    return 40 if is_rows else 48
 
 
 def _dim_key(m):
@@ -5303,7 +5499,7 @@ def query_cpu(
     k_int = int(k)
     bound_f = float(bound)
     n_threads = max(int(get_num_threads()), 1)
-    parallel = n_q >= _SERIAL_MAX_QUERIES and n_threads > 1
+    parallel = n_q >= _knn_parallel_cutoff(k_int, m) and n_threads > 1
 
     if (
         dk != 0
@@ -5326,7 +5522,7 @@ def query_cpu(
             tile_size,
         )
 
-    nc = min(n_q, n_threads * 16) if parallel else 1
+    nc = _parallel_chunks(n_q, n_threads) if parallel else 1
     runner = _make_knn_runner(dk, k_int == 1, bool(sort), parallel)
     return runner(
         queries,
@@ -5350,7 +5546,7 @@ def radius_counts_cpu(points, boxes, split_axes, split_values, queries, radii):
     n, m = points.shape
     dk = _dim_key(m)
     n_threads = max(int(get_num_threads()), 1)
-    parallel = n_q >= _SERIAL_MAX_QUERIES and n_threads > 1
+    parallel = n_q >= _radius_parallel_cutoff(m, is_rows=False) and n_threads > 1
     is_scalar = isinstance(radii, float)
 
     if dk != 0 and n_q >= _CELL_MIN_QUERIES and leaf_depth(n) >= 6:
@@ -5367,7 +5563,7 @@ def radius_counts_cpu(points, boxes, split_axes, split_values, queries, radii):
             tile_size,
         )
 
-    nc = min(n_q, n_threads * 16) if parallel else 1
+    nc = _parallel_chunks(n_q, n_threads) if parallel else 1
     runner = _make_count_runner(dk, is_scalar, parallel)
     return runner(
         queries, points, boxes, split_axes, split_values, radii, nc, n_threads
@@ -5403,7 +5599,7 @@ def radius_rows_cpu(
     n, m = points.shape
     dk = _dim_key(m)
     n_threads = max(int(get_num_threads()), 1)
-    parallel = n_q >= _SERIAL_MAX_QUERIES and n_threads > 1
+    parallel = n_q >= _radius_parallel_cutoff(m, is_rows=True) and n_threads > 1
     code = _order_code(order)
     wd2 = bool(distances)
     is_scalar = isinstance(radii, float)
@@ -5545,7 +5741,7 @@ def radius_rows_cpu(
     out_ids = np.empty(total_int, dtype=np.int32)
     out_d2 = np.empty(total_int, dtype=np.float32) if wd2 else _EMPTY_F32_1D
     if total_int > 0:
-        nc = min(n_q, n_threads * 16) if parallel else 1
+        nc = _parallel_chunks(n_q, n_threads) if parallel else 1
         max_row = (
             int(_max_row_len(offsets)) if (not wd2 and code == ORDER_DISTANCE) else 1
         )

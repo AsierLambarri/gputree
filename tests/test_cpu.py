@@ -658,6 +658,48 @@ print("OK")
             self.assertEqual(proc.returncode, 0, f"{proc.stdout}\n{proc.stderr}")
             self.assertIn("OK", proc.stdout)
 
+    def test_small_batch_adaptive_cutoff_and_threads(self):
+        """Small-batch serial/parallel cutoffs and nogil threads agree exactly."""
+        import threading
+
+        rng = np.random.default_rng(19)
+        pts = rng.random((4000, 3), dtype=np.float32)
+        qs = rng.random((100, 3), dtype=np.float32)
+        tree = cpuKDTree(pts)
+        ref_d, ref_i, ref_c = tree.query(qs, k=16)
+        ref_rows, ref_cnt = tree.query_radius(qs, 0.12, return_sorted="distance")
+        ref_16_vals = ref_rows.values[: int(ref_rows.offsets[16])]
+
+        for qn in (1, 16, 35, 36, 40, 48, 63, 64, 96):
+            d, idx, cnt = tree.query(qs[:qn], k=16)
+            np.testing.assert_array_equal(idx, ref_i[:qn])
+            np.testing.assert_array_equal(d, ref_d[:qn])
+            np.testing.assert_array_equal(cnt, ref_c[:qn])
+            rows, rcnt = tree.query_radius(qs[:qn], 0.12, return_sorted="distance")
+            np.testing.assert_array_equal(rcnt, ref_cnt[:qn])
+            np.testing.assert_array_equal(
+                rows.values, ref_rows.values[: int(ref_rows.offsets[qn])]
+            )
+
+        errors = []
+
+        def worker():
+            try:
+                for _ in range(10):
+                    _, idx, _ = tree.query(qs[:16], k=16)
+                    np.testing.assert_array_equal(idx, ref_i[:16])
+                    rows, _ = tree.query_radius(qs[:16], 0.12, return_sorted="distance")
+                    np.testing.assert_array_equal(rows.values, ref_16_vals)
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        self.assertEqual(errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()
