@@ -22,12 +22,13 @@ traversal logic and float32 FMA arithmetic.
 | Module | Role |
 | --- | --- |
 | `kd_tree.py`, `sklearn.py` | Public tree classes (`gpuKDTree` / `KDTree`, `cpuKDTree`, and their `gputree.sklearn` counterparts). Validate inputs, dispatch to GPU `Engine` or CPU kernels, and provide zero-rebuild `to_gpu()` / `to_cpu()`. |
-| `_cpu_build.py`, `_cpu_search.py` | Parallel `@numba.njit(parallel=True)` CPU engine: zero-ping-pong in-place parallel builder (sample-bracketed median + L2-balanced BlockQuickSelect subtrees + single-copy AoS boxes), 2-level L2-local cell-batched k-NN/count/radius traversals with SoA candidate buffering (2D/3D) and box-pruned AVX2 leaf scans (6D), hoisted padded scratch, and in-place 1-pass radius compaction. |
+| `_cpu_build.py`, `_cpu_search.py` | Parallel `@numba.njit(parallel=True)` CPU engine: zero-ping-pong in-place parallel builder (row-major root bbox, 256-bin sample-bracketed median + L2-balanced BlockQuickSelect subtrees + single-copy AoS boxes), 2-level L2-local cell-batched k-NN/count/radius traversals (on both `T = 1` and multi-thread, with lock-free work-stealing and OOD cell-pile-up guards), packed bucket sort + block-sliced `d2` distance sorting, `nogil=True` serial kernels with work-adaptive cutoffs, and unique cached factory symbols. |
+| `_object_views.py` | Cached NumPy C-API object-array view builder accelerating `gputree.sklearn.*.query_radius` (~2× faster, loaded lazily only when building `>= 64` object views). |
 | `cuda.py` | Public CUDA API: device-resident batches (`device_query`, `device_query_radius`, `device_query_length`), device functions, `DeviceView`, `build_block`, `build_block_into`, `leaf_count`, `bucket_count`. |
 | `_validation.py` | Input validation, float32 normalization, device-array checks and overlap verification. |
 | `_engine.py` | `Engine`: owns the `BoxTree`, stream readiness, buffer retention, derived device/host caches, k-NN dispatch and pickling. |
-| `_radius_search.py`, `_results.py` | Radius counts, rows and CSR results (`RadiusSearchMixin`), plus segmented GPU row sorting (in-place 32-bit `sort_indices` and 64-bit `sort_keys` with hybrid register + shared-memory warp bitonic networks). |
-| `_pipeline.py` | Splits large host batches into chunks cycled across a 3-stream non-blocking ring (`Pipeline`, `RING_STREAMS = 3`). |
+| `_radius_search.py`, `_results.py` | Radius counts, rows and CSR results (`RadiusSearchMixin`), plus in-place segmented GPU row sorting: 32-bit `sort_indices` and paired `(distances, indices)` `sort_pairs` (zero `int64` key buffers) using hybrid register + shared-memory warp bitonic networks and tiled shared-memory merges for giant CSR rows (`> 4,096` entries). |
+| `_pipeline.py` | Splits large host batches into chunks cycled across a 3-stream non-blocking ring (`Pipeline`, `RING_STREAMS = 3`), paired with `StagingRing` pinned lookahead for pageable D2H transfers. |
 | `_rows.py` | `Rows`, the `(n,)` sequence of variable-length 1-D NumPy views, and its `@njit` extension type. |
 | `_stack_search.py` | One-thread-per-query traversals (stack, stack-free, CCT) and result objects ported from cudaKDTree (Apache-2.0; see `NOTICE`), reused by device functions. |
 | `_warp_search.py` | One-warp-per-query CCT traversal, warp min-reduction (`k = 1`), register bitonic k-NN (`k <= 64`) and ballot radius visitors. |
@@ -36,24 +37,24 @@ traversal logic and float32 FMA arithmetic.
 | `_box_tree.py` | Box-tree layout math, `DeviceView` (dimension-parameterized namedtuple subclasses) and CPU reference builder (`build_tree_host`). |
 | `_build.py` | GPU construction: fused bounding-box/finiteness check, top-level digit selection, block subtrees, warp bucket splits, `build_block` and `build_block_into`. |
 | `_arithmetic.py` | Squared Euclidean distance with matching FMA semantics on CPU and GPU. |
-| `_device.py` | `cuda.core` device/context/stream helpers, stream-ordered allocations, events and host/device copies. |
-| `_pinned.py` | `PinnedPool` allocator backed directly by portable `cuMemHostAlloc` / `cuMemFreeHost` (1/64th size classes, 12.5% slack reuse, LRU proactive eviction, 320 MiB idle cache ceiling) and batched pinned downloads (`download`, `download_many`). |
-| `_launch.py` | Direct `cuda.core` kernel launcher (`launch`, `launch_kernel`), warm direct CUBIN loader (`cuModuleLoadData` + `cuModuleGetFunction`, bypassing MLIR/Linalg compiler imports on cache hits), and pre-packed `LaunchArrays`. |
+| `_device.py` | `cuda.core` device/context/stream helpers, bounded stream-ordered default mempool allocations/trimming, events and host/device copies. |
+| `_pinned.py` | `PinnedPool` allocator backed directly by portable `cuMemHostAlloc` / `cuMemFreeHost` (1/64th size classes, 12.5% slack reuse, LRU proactive eviction, 320 MiB idle cache ceiling, explicit trim on engine teardown), `StagingRing` lookahead D2H staging, and batched pinned downloads (`download`, `download_many`). |
+| `_launch.py` | Direct `cuLaunchKernel` launcher (`launch`, `launch_kernel`), warm direct CUBIN loader (`cuModuleLoadData` + `cuModuleGetFunction`, bypassing MLIR/Linalg compiler imports on cache hits), and pre-packed `LaunchArrays`. |
 | `_primitives.py` | Small GPU array utilities: zeros, fills, contiguous float32 conversion, row scatter and warp-shuffle prefix scans. |
 | `_numba_support.py`, `_cuda_support.py` | `@njit` boxing/overloads for `KDTree` and the `@cuda.jit(extensions=[tree_argument])` launch hook. |
 | `_jit.py`, `_adapter.py`, `_tree.py` | Dual CPU/GPU `@jitable` helper, shared `TreeAdapter` base class, and version-1 pickle compatibility shim. |
 
 Code shared between CPU and GPU (such as the box-tree index helpers in
 `_box_tree.py` and the squared distance in `_arithmetic.py`) is written once as
-plain Python and decorated with `_jit.jitable`, which installs a CPU Numba
-overload immediately and defers `numba-cuda-mlir` overload registration behind
-`_jit.register_cuda_hook` / `_jit.ensure_cuda_registered()`. Combined with
+plain Python and decorated with `_jit.jitable`, which installs CPU and CUDA
+overloads lazily when `numba` or `numba_cuda_mlir` is imported. At top-level
+`import gputree`, a one-shot `sys.meta_path` hook (`_NumbaImportHook`) defers
+importing `_numba_support` until `numba` is actually loaded. Combined with
 direct warm CUBIN loading in `_launch.py` (`cuModuleLoadData` +
-`cuModuleGetFunction`), warm GPU processes skip importing
-`numba_cuda_mlir.extending`, `numba_cuda_mlir.lowering`, and
-`_mlirDialectsLinalg.so` entirely until a cold compile or custom `@cuda.jit`
-device function is needed. `_jit.register_namedtuple` registers MLIR lowering
-for constructing `DeviceView` subclasses inside kernels.
+`cuModuleGetFunction`), warm plain-Python GPU processes never import `numba`,
+`llvmlite`, `numba_cuda_mlir.extending`, or `_mlirDialectsLinalg.so` at all
+(1.8 ms import, ~295 MB warm RSS). `_jit.register_namedtuple` registers MLIR
+lowering for constructing `DeviceView` subclasses inside kernels.
 
 ## The box tree
 
@@ -199,8 +200,9 @@ Batched searches are split cleanly across three internal modules:
     searches, all 6D+ `k = 1`, and 5D `k = 1` when `n >= 2**21` or
     `n_queries <= 16,384`;
   - `"warp"` on light trees for `8 <= k <= 64` in 3D/4D (`16 <= k <= 64` in
-    1D/2D), for radius counts when root-box volume estimates
-    `expected_hits >= 40`, and for radius fills when `mean_hits >= 16` (with
+    1D/2D), for radius counts when local upper-tree (level-10) box volumes
+    estimate `expected_hits >= 32` in 3D (`128` in 1D/2D, `16` in 4D), and for
+    radius fills when `mean_hits >= 20` in 3D (`40` in 1D/2D, `12` in 4D, with
     coarse ~2× warp leaves in `<= 4D` when hits `>= 64`); `"stack"` otherwise.
 
 **Arithmetic.** Every squared distance is computed in float32 using fused
@@ -214,21 +216,21 @@ registers to every search kernel.
 Radius queries run a count pass, a warp-shuffle exclusive prefix sum (`int64`
 offsets), and a fill pass into CSR storage (specializing scalar `r` to avoid
 per-query global loads). Index-sorted fills without distances write `int32`
-indices directly and sort in place via `_results.sort_indices` (zero `int64`
-key buffer). Distance-sorted fills and sorted fills with distances write packed
-64-bit `(index, squared_bits)` or `(squared_bits, index)` keys and
-`_results.sort_keys` sorts and unpacks every CSR row on the GPU without host
-synchronization. Both paths share a three-tier bitonic network with hybrid
-register + shared-memory warp sorting (initial 32-wide sorts and trailing
-5-step merges run in warp registers):
+indices directly and sort in place via `_results.sort_indices`. Distance-sorted
+fills and sorted fills with distances sort `(distances, indices)` directly in
+place via `_results.sort_pairs` (zero temporary `int64` key buffer, cutting
+dense device CSR peak VRAM nearly in half). Both paths share a three-tier
+bitonic network with hybrid register + shared-memory warp sorting (initial
+32-wide sorts and trailing 5-step merges run in warp registers):
 
 - `<= 64` entries per row: sorted entirely in warp registers (1–2 entries per
   lane);
-- `<= 512` (`int32`) or `<= 256` (`int64`) entries: sorted by one warp in 8 KB
-  shared memory with register-accelerated 32-element stages;
+- `<= 512` (`int32`) or `<= 256` (`(d2, idx)` pair) entries: sorted by one warp
+  in 8 KB shared memory with register-accelerated 32-element stages;
 - longer rows: queued via an atomic counter for a fixed-grid block pass (in
-  32 KB shared memory up to 8,192 `int32` / 4,096 `int64` entries, in-place
-  global bitonic sort beyond), skipped when total matches fit in the warp tier.
+  32 KB shared memory up to 8,192 `int32` / 4,096 pairs, and tiled
+  shared-memory bitonic merges for strides `< 4,096` on giant rows beyond),
+  skipped when total matches fit in the warp tier.
 
 ## Device functions
 
@@ -339,9 +341,9 @@ flowchart LR
   `query_radius`, and `query_length` **100% natively in nopython mode** (zero
   `objmode`). Overloads use `prefer_literal=True` and `inline="always"` to
   validate constant `p`, `eps`, `walk`, and `return_sorted` at compile time
-  (avoiding UTF-8 runtime string compilation) and route to scalar-only `@cache`
-  specialized factories (`njit_knn_kernel`, `njit_radius_counts_kernel`,
-  `njit_radius_fill_kernel`) with shared out-of-line range workers.
+  (avoiding UTF-8 runtime string compilation) and dispatch out-of-line via
+  external C symbols (`_ReloadKernel`) into pre-cached specialized kernels
+  (17.5× smaller caller LLVM IR, ~0.8 s warm `@njit` compile).
 - **`gpuKDTree` (`KDTree`)** boxes an NRT-managed struct holding a reference to
   the Python tree and its integer `size`. `size` is read natively; construction,
   `data`, `idx`, `query`, `query_radius`, and `query_length` run through Numba

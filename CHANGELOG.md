@@ -1,5 +1,105 @@
 # Changelog
 
+## 0.13.0 (2026-12-27)
+
+Profiling-driven CPU, GPU, memory, startup, and stability release (100% public
+API invariant; verified across 502 `scipy.spatial.cKDTree` parity checks and 12
+diverse real-world/synthetic datasets).
+
+### Stability
+
+- **Unique cached `@njit` factory symbols (`_cpu_search.py`):** Gave every
+  cached factory specialization a distinct `__name__` / `__qualname__` via
+  `_compile_cached`, fixing a deterministic `RuntimeError`/`SystemError` when
+  switching `return_sorted=True → False` across cached CPU searches while
+  preserving 100% cross-process disk cache hits.
+
+### Performance & Memory — GPU (`gpuKDTree`, `gputree.cuda`)
+
+- **Lookahead pageable D2H via `StagingRing` & `PinnedPool` hygiene
+  (`_pinned.py`, `_pipeline.py`, `_radius_search.py`, `_engine.py`):** Replaced
+  blocking pageable D2H stalls on dense `return_distance=True` host queries
+  with a small pinned `StagingRing` lookahead pipeline and fixed `PinnedPool`
+  eviction/trimming on tree destruction:
+  - Dense `500k × 3D` (~150 hits) `dist+d2` host query: **110.3 → 73.7 ms**
+    (**1.50× faster**) with pool reserved VRAM **576 → 320 MB** (**1.80×
+    lower**).
+  - Varying-size multi-query workflow RSS: **-98 MB active** (`732 → 633 MB`)
+    and **-195 MB** after `del tree` (`732 → 536 MB`).
+- **In-place paired GPU sort (`sort_pairs`) & bounded CUDA default mempool
+  (`_results.py`, `_radius_search.py`, `_device.py`, `_engine.py`):** Replaced
+  the temporary `int64` key buffer on distance-sorted and `return_distance=True`
+  radius queries with in-place `(distances, indices)` paired warp/block bitonic
+  networks (`<= 40` regs, `0 B` spill) plus shared-memory tiling for giant CSR
+  rows (`> 4,096` matches), and capped idle CUDA mempool retention + trimmed on
+  `Engine.__del__`:
+  - Device dense `500k × 3D` `dist+d2` peak VRAM: **1,115 → 565.5 MB**
+    (**1.97× smaller**).
+  - Giant-row OOD (`max_hits = 29,367`) `dev_rad_dist_retd`: **48.6 → 24.5 ms**
+    (**1.98× faster**).
+  - `10M × 3D` idle VRAM after `del tree`: **384 → 256 MB** (**-128 MB**).
+- **Local upper-tree box-density `walk="auto"` & pre-allocated radius fill
+  (`_search.py`, `_radius_search.py`):** Estimated expected radius hits from
+  actual level-10 subtree box volumes (instead of global root bounding volume)
+  with dimension-scaled thresholds (`32` in 3D, `128` in 1D/2D, `16` in 4D) and
+  reused that estimate for pre-allocated `device_query_radius`:
+  - Eliminated clustered/multimodal `walk="auto"` misselections across all 12
+    diverse datasets (walk-selection gap within `[-1.7%, +1.0%]` of oracle;
+    `blobs40` `+281.7% → +0.6%`, up to **3.9× faster**).
+  - Pre-allocated async `device_query_radius` (`1M × 3D`): **29.9 → 26.3 ms**
+    (**1.14× faster**).
+- **Direct `cuLaunchKernel` dispatch & chunked host finite validation
+  (`_launch.py`, `_validation.py`):** Bypassed Python wrapper overhead on hot
+  kernel launches and validated host arrays in 64 KiB chunks:
+  - Single-query (`q = 1`) GPU latency: device **~0.04 ms** (`36–39 µs`),
+    NumPy **~0.07 ms** (`67–76 µs`).
+  - `1M × 3D` `as_queries` finite-check temp RAM: **2,930 → 64.5 KiB**
+    (**45.4× lower**).
+
+### Performance & Memory — CPU (`cpuKDTree`)
+
+- **L2-local cell-batched traversal on `T = 1` (`_cpu_search.py`):** Removed
+  the single-thread bypass that skipped cell batching when `n_threads == 1`:
+  - `1M × 3D` pinned P-core `T = 1`: `query_length` **1,189 → 479 ms**
+    (**2.48×**), `k = 16` **1,723 → 1,103 ms** (**1.56×**), `radius`
+    **1,601 → 1,262 ms** (**1.27×**).
+- **Packed bucket sort & block-sliced `d2` for distance-sorted radius
+  (`_cpu_search.py`):** Replaced generic sorting and full-array temporary
+  distance buffers with a packed bucket sort and per-block `d2` slices:
+  - Dense `500k × 3D` `return_sorted="distance"` (`return_distance=False`):
+    **355 → 192 ms** (**1.85× faster**; **1.5×–4.56× faster** on diverse
+    clustered/6D datasets).
+- **256-bin pivot selection, row-major bbox, lock-free work-stealing & OOD
+  guards (`_cpu_build.py`, `_cpu_search.py`):** Improved CPU build scaling
+  (`10M × 3D` `275 → 240 ms`, `5M × 3D` `103.6 → 94.3 ms` and `-61 MB` RSS,
+  `T = 8` `1M × 3D` `36.6 → 25.1 ms` = **1.46×**), heterogeneous P+E thread
+  scaling (**1.07×–1.13×** across `T = 12..24`), and added cell-pile-up guards
+  for out-of-distribution queries (`shifted_ood` `24T` `query_length`
+  **10.9×**, `k = 16` **5.79×**).
+- **`nogil=True` serial kernels & work-adaptive parallel cutoffs
+  (`_cpu_search.py`):** Eliminated the `q = 63` latency cliff (`k = 16`
+  **56.5 → 23.8 µs**, **2.37×**; `radius` **115.1 → 45.2 µs**, **2.55×**) and
+  cut GIL occupancy at `q = 16` by **6.5×** (`100% → 15.4%`).
+
+### Performance — `gputree.sklearn`, Startup & `@njit`
+
+- **Cached NumPy C-API object-view builder (`_object_views.py`,
+  `sklearn.py`):** Replaced Python per-row view loops in `query_radius` with a
+  cached Numba C-API helper:
+  - `100k × 3D` `query_radius`: GPU **18.5 / 34.6 → 9.9 / 17.8 ms**
+    (**1.86×–1.94×**), CPU **28.0 / 44.2 → 18.7 / 26.7 ms** (**1.50×–1.66×**;
+    up to **3.22×** on diverse datasets).
+- **Deferred CPU Numba imports & out-of-line `@njit` dispatch (`__init__.py`,
+  `kd_tree.py`, `_numba_support.py`):** Deferred `numba` / `llvmlite` loading
+  behind a one-shot `_NumbaImportHook` so plain-Python GPU users never import
+  `numba` or `llvmlite`, and dispatched `@njit` CPU kernels out-of-line via
+  external symbols (`_ReloadKernel`):
+  - `import gputree`: **107 → 1.84 ms** (**58× faster**, `27.6 MB` HWM).
+  - Plain-Python GPU warm start: **0.414 → 0.351 s**, warm RSS **-50 to -76 MB**
+    (`371 → 295 MB` on `gpu_dev`, `642 → 588 MB` on dense host radius).
+  - `@njit` end-to-end warm compile: **3.30 → 0.84 s** (**3.93× faster**,
+    LLVM IR per caller reduced **17.5×**).
+
 ## 0.12.0 (2026-12-23)
 
 Compile-time, compile-RSS, warm GPU RSS, and multi-call pinned-memory hygiene

@@ -1,5 +1,103 @@
 # Benchmark results
 
+## 0.13.0
+
+NVIDIA GeForce RTX 4060 (driver 580.196.07, CUDA 13.5 runtime, 8 GiB), 24-thread
+Intel Core i7-13700 (8 P-cores + 8 E-cores), Python 3.15.2, NumPy 2.5.5, Numba
+0.68.1, `numba-cuda-mlir` 0.6.1 (`lto=True`), `cuda-core` 1.3.1, uniform
+float32 points, warmed medians in ms.
+
+### Against CPU libraries and cudaKDTree (1,048,576 queries, k = 16, ~32 radius matches)
+
+Reproduced with `NUMBA_NUM_THREADS=24 OMP_NUM_THREADS=24 python benchmarks/compare.py`
+(`cudaKDTree` GPU-resident reference timings are from the same RTX 4060 host):
+
+| Points | Library | Build | k-NN, k = 16 | Radius | Total |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 100,000 × 3D | **gpuKDTree (NumPy)** | **0.86** | **16.5** | **30.2** | **47.6** |
+|  | **gpuKDTree (device)** | **0.75** | **14.7** | **25.1** | **40.5** |
+|  | cudaKDTree (device) | 3.5 | 14.6 | 29.7 | 47.8 (1.2×) |
+|  | **cpuKDTree (24T)** | **3.27** | **87.2** | **85.2** | **176 (3.7×)** |
+|  | numba-kdtree (24T) | 9.80 | 203 | 428 | 641 (13×) |
+|  | scipy cKDTree (24T) | 16.8 | 153 | 1,237 | 1,407 (30×) |
+| 1,048,576 × 3D | **gpuKDTree (NumPy)** | **5.32** | **18.1** | **34.6** | **58.1** |
+|  | **gpuKDTree (device)** | **4.19** | **15.9** | **29.0** | **49.1** |
+|  | cudaKDTree (device) | 52.9 | 15.4 | 32.2 | 101 (2.0×) |
+|  | **cpuKDTree (24T)** | **22.6** | **91.4** | **107** | **221 (3.8×)** |
+|  | numba-kdtree (24T) | 134 | 279 | 530 | 944 (16×) |
+|  | scipy cKDTree (24T) | 235 | 271 | 1,423 | 1,929 (33×) |
+| 10,000,000 × 3D | **gpuKDTree (NumPy)** | **60.6** | **20.6** | **41.9** | **123** |
+|  | **gpuKDTree (device)** | **50.3** | **18.3** | **35.0** | **104** |
+|  | cudaKDTree (device) | 671 | 52.4 | 106 | 829 (8.0×) |
+|  | **cpuKDTree (24T)** | **240** | **148** | **268** | **657 (5.3×)** |
+|  | numba-kdtree (24T) | 1,627 | 473 | 839 | 2,939 (24×) |
+|  | scipy cKDTree (24T) | 3,929 | 471 | 1,588 | 5,988 (49×) |
+| 1,048,576 × 6D | **gpuKDTree (NumPy)** | **9.07** | **100** | **194** | **303** |
+|  | **gpuKDTree (device)** | **6.68** | **94.0** | **190** | **291** |
+|  | cudaKDTree (device) | 225 | 371 | 665 | 1,261 (4.3×) |
+|  | **cpuKDTree (24T)** | **24.0** | **722** | **964** | **1,710 (5.6×)** |
+|  | numba-kdtree (24T) | 138 | 2,216 | 4,369 | 6,724 (22×) |
+|  | scipy cKDTree (24T) | 289 | 2,634 | 4,468 | 7,390 (24×) |
+
+### `cpuKDTree` speedups vs `numba-kdtree` and `scipy` (24 threads)
+
+| Points | Build vs nk / scipy | k-NN vs nk / scipy | Radius vs nk / scipy | Total vs nk / scipy |
+| --- | --- | --- | --- | --- |
+| 100,000 × 3D | **3.00×** / 5.14× | **2.33×** / 1.75× | **5.02×** / 14.5× | **3.65×** / 8.01× |
+| 1,048,576 × 3D | **5.95×** / 10.4× | **3.06×** / 2.96× | **4.95×** / 13.3× | **4.27×** / 8.72× |
+| 10,000,000 × 3D | **6.77×** / 16.3× | **3.19×** / 3.18× | **3.13×** / 5.92× | **4.47×** / 9.12× |
+| 1,048,576 × 6D | **5.76×** / 12.0× | **3.07×** / 3.65× | **4.53×** / 4.63× | **3.93×** / 4.32× |
+
+### Startup, compile times, compile RSS & warm/multi-call RSS (`0.11.0 → 0.12.0 → 0.13.0`)
+
+Measured in isolated subprocesses with a clean temporary `NUMBA_CACHE_DIR`:
+
+| Metric | `0.11.0` | `0.12.0` | `0.13.0` | Gain vs `0.12.0` (vs `0.11.0`) |
+| --- | ---: | ---: | ---: | --- |
+| `import gputree` (warm) | 107 ms | 107 ms | **1.84 ms** | **58× faster** (`27.6 MB` HWM; zero `numba`/`llvmlite`) |
+| `gpuKDTree` cold build / total | 22.34 / 28.54 s | 7.17 / 12.23 s | **7.34 / 11.15 s** | **1.10× total** (2.56× vs `0.11.0`) |
+| `gpuKDTree` cold compile RSS (`VmHWM`) | 1,702 MB | 630 MB | **582 MB** | **-48 MB** (**2.92× smaller** vs `0.11.0`) |
+| `gpuKDTree` warm start (`import` + build + k-NN + radius) | 0.542 s | 0.414 s | **0.351 s** | **1.18× faster** (1.54× vs `0.11.0`) |
+| `gpuKDTree` warm plain-Python RSS (`gpu_dev` 1M / `gpu` 500k×150) | 413 / 692 MB | 371 / 642 MB | **295 / 588 MB** | **-76 / -54 MB** (-118 / -104 MB vs `0.11.0`) |
+| `gpuKDTree` multi-call pinned RSS (`VmHWM`) | 917 MB | 669 MB | **618 MB** | **-51 MB** (**-299 MB** vs `0.11.0`) |
+| `@njit` end-to-end cold compile / RSS | 44.44 s / 611 MB | 15.68 s / 379 MB | **13.0 s / 364 MB** | **1.21× faster / -15 MB** (3.42× vs `0.11.0`) |
+| `@njit` end-to-end warm compile (`compile+call` / `total`) | 7.51 s | 3.30 s | **0.74 s / 0.84 s** | **3.93× faster** (**8.9× vs `0.11.0`**) |
+
+### Isolated speed, peak RSS (`VmHWM`) and peak GPU pool VRAM (`0.12.0 → 0.13.0`)
+
+Each case measured in a fresh isolated subprocess (`VmHWM` for host RSS,
+`CU_MEMPOOL_ATTR_USED_MEM_HIGH` for GPU pool peak VRAM):
+
+| Case | `0.12.0` ms | `0.13.0` ms | `0.12.0` HWM / VRAM | `0.13.0` HWM / VRAM | Notes |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `cpu:build:1M×3D` | 18.87 | **17.77** | 207.4 MB RSS | **198.3 MB RSS** | 256-bin pivots + row-major bbox |
+| `cpu:build:1M×6D` | 23.94 | 24.60 | 242.8 MB RSS | **224.0 MB RSS** | -19 MB RSS |
+| `cpu:build:5M×3D` | 103.64 | **94.29** | 374.1 MB RSS | **313.5 MB RSS** | **1.10× faster**, -61 MB RSS |
+| `cpu:knn:1M×3D k=1` | 24.36 | **23.48** | 223.0 MB RSS | 224.6 MB RSS | Lock-free work-stealing |
+| `cpu:knn:1M×3D k=16` | 92.88 | **86.81** | 338.0 MB RSS | 344.9 MB RSS | **1.07× faster** |
+| `cpu:radius:500k×3D hits=150 dist` | 355.40 | **192.26** | 470 MB RSS | 471.1 MB RSS | **1.85× faster** (packed bucket sort; up to **4.56×** diverse) |
+| `gpu:build:1M×3D` | 4.49 | 5.32 | 371 RSS / 36.3 VRAM | **306 RSS** / 39.7 VRAM | **-65 MB RSS** (zero Numba) |
+| `gpu:build:5M×3D` | 29.07 | **29.04** | 462 RSS / 187 VRAM | **352 RSS** / 187 VRAM | **-110 MB RSS** |
+| `gpu:knn:1M×3D k=16` | 16.68 | 17.80 | 499 RSS / 36.3 VRAM | **450 RSS** / 39.7 VRAM | **-49 MB RSS** |
+| `gpu:knn:1M×6D k=16` | 89.26 | 99.45 | 522 RSS / 60.0 VRAM | **475 RSS** / 65.3 VRAM | **-47 MB RSS** |
+| `gpu:radius:500k×3D hits=150 index` | 35.22 | 35.26 | 642 RSS / 57.5 VRAM | **588 RSS** / 57.6 VRAM | **-54 MB RSS** |
+| `gpu:radius:500k×3D hits=150 dist+d2` | 110.31 | **73.73** | 921 RSS / 576 res | **869 RSS / 320 res** | **1.50× faster**, **1.80× lower VRAM reserved** (`StagingRing`) |
+| `gpu_dev:build:1M×3D` | 3.51 | 4.22 | 371 RSS / 36.3 VRAM | **295 RSS** / 39.7 VRAM | **-76 MB RSS** |
+| `gpu_dev:knn:1M×3D k=16` | 14.76 | 15.94 | 372 RSS / 143 VRAM | **295 RSS** / 151.5 VRAM | **-77 MB RSS** |
+| `gpu_dev:radius:500k×3D hits=150 none` | 20.01 | **20.00** | 354 RSS / 289 VRAM | **295 RSS** / 289 VRAM | **-59 MB RSS** |
+| `gpu_dev:radius:500k×3D hits=150 index` | 25.45 | **25.45** | 354 RSS / 291 VRAM | **295 RSS** / 291 VRAM | **-59 MB RSS** |
+| `gpu_dev:radius:500k×3D hits=150 dist+d2` | 31.2 | **29.32** | 441 RSS / 1,115 VRAM | **295 RSS / 565.5 VRAM** | **1.97× lower peak VRAM** (`sort_pairs` in-place) |
+
+### Additional `0.13.0` highlights (diverse datasets, single-thread CPU, `sklearn`, small batches)
+
+- **12 diverse datasets** (`hdbscan` multi-density, `sklearn` moons/swiss-roll/blobs40/s-curve/classification-6D/blobs16-8D, anisotropic filaments, heavy-tailed Student-t, quantized ties, OOD shifted queries, dense blobs):
+  - GPU `walk="auto"` local upper-tree box density brought `query_length` walk-selection gaps within **`[-1.7%, +1.0%]`** of oracle best across all 12 datasets (eliminating `+281.7%` on `blobs40` and `+53.5%` on dense blobs; up to **3.9× faster**).
+  - GPU giant-row tiled bitonic merge cut `shifted_ood` (`max_hits = 29,367`) `dev_rad_dist_retd` from **48.6 → 24.5 ms** (**1.98× faster**) at half the VRAM.
+  - CPU distance-sorted radius improved **1.5×–4.56×** across diverse datasets (`blobs40` `1,010.5 → 221.5 ms`, `hdbscan` `23.8 → 5.5 ms`, `classification_6d` `856.5 → 237.0 ms`), and OOD cell-pile-up guards accelerated `shifted_ood` CPU `k = 16` **5.79×** (`363.9 → 62.9 ms`) and `query_length` **10.9×** (`108.8 → 10.0 ms`).
+- **Single-threaded (`T = 1`) `cpuKDTree` (`1M × 3D`, pinned P-core):** `query_length` **1,189 → 479 ms** (**2.48×**), `k = 16` **1,723 → 1,103 ms** (**1.56×**), `radius` **1,601 → 1,262 ms** (**1.27×**).
+- **`gputree.sklearn` `query_radius` (`100k × 3D`, cached NumPy C-API object views):** GPU `18.5 / 34.6 → 9.9 / 17.8 ms` (**1.86×–1.94×**), CPU `28.0 / 44.2 → 18.7 / 26.7 ms` (**1.50×–1.66×**; up to **3.22×** on diverse datasets).
+- **Small batches (`q = 1`):** GPU device k-NN **36–39 µs**, NumPy k-NN **67–76 µs**, NumPy radius **109 µs**; CPU `q = 63` cliff eliminated (`k = 16` **56.5 → 23.8 µs**, **2.37×**; `radius` **115.1 → 45.2 µs**, **2.55×**) with `nogil=True` serial kernels (**6.5×** lower GIL occupancy at `q = 16`).
+
 ## 0.12.0
 
 NVIDIA GeForce RTX 4060 (driver 580.178.04, CUDA 13.5 runtime, 8 GiB), 24-thread
