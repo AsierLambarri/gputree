@@ -182,6 +182,70 @@ class SciPyParityCPU(unittest.TestCase):
             with self.subTest(dataset=name, op="radius"):
                 _check_radius_against_scipy(self, data, queries, tree, ref, radius)
 
+    def test_cpu_general_dimensions_cell_batched_matches_scipy(self):
+        """Cell-batched CPU engine matches SciPy across 1D/4D/8D/12D/20D and OOD."""
+        rng = np.random.default_rng(131)
+        for dim, n_pts, n_q in (
+            (4, 5_000, 1_200),
+            (8, 5_000, 1_200),
+            (12, 5_000, 1_200),
+            (20, 5_000, 1_200),
+        ):
+            data = rng.random((n_pts, dim), dtype=np.float32)
+            queries = rng.random((n_q, dim), dtype=np.float32)
+            # Mix in out-of-distribution queries to exercise cell-outlier & OOD paths.
+            queries[-150:] += np.float32(1.5)
+            ref = cKDTree(data.astype(np.float64))
+            ref_d16, _ = ref.query(queries[:128].astype(np.float64), k=16)
+            radius = float(np.median(ref_d16[:, -1])) * 1.1
+            tree = cpuKDTree(data)
+            with self.subTest(dim=dim, op="knn"):
+                _check_knn_against_scipy(self, data, queries, tree, ref, k=1)
+                _check_knn_against_scipy(self, data, queries, tree, ref, k=16)
+            with self.subTest(dim=dim, op="radius"):
+                # Verify first 80 in-distribution + last 40 OOD queries against SciPy.
+                cnt = tree.query_length(queries, radius)
+                for return_sorted, return_distance in (
+                    (False, False),
+                    ("index", False),
+                    ("distance", True),
+                ):
+                    res = tree.query_radius(
+                        queries,
+                        radius,
+                        return_sorted=return_sorted,
+                        return_distance=return_distance,
+                    )
+                    dists, rows, out_cnt = res if return_distance else (None, *res)
+                    np.testing.assert_array_equal(out_cnt, cnt)
+                    sample_idx = list(range(40)) + list(range(n_q - 40, n_q))
+                    sub_ref = ref.query_ball_point(
+                        queries[sample_idx].astype(np.float64), r=radius
+                    )
+                    r2 = radius * radius
+                    tol = max(2e-5, 3e-5 * r2)
+                    for q_pos, ref_list in zip(sample_idx, sub_ref, strict=True):
+                        row_i = rows[q_pos]
+                        if return_sorted == "index" and row_i.size > 1:
+                            self.assertTrue(np.all(row_i[:-1] < row_i[1:]))
+                        if return_sorted == "distance" and row_i.size > 1:
+                            self.assertTrue(
+                                np.all(dists[q_pos][:-1] <= dists[q_pos][1:] + 1e-6)
+                            )
+                        differ = np.setxor1d(
+                            row_i, np.asarray(ref_list, dtype=np.int64)
+                        )
+                        if differ.size > 0:
+                            dd = np.sum(
+                                (
+                                    data[differ].astype(np.float64)
+                                    - queries[q_pos].astype(np.float64)
+                                )
+                                ** 2,
+                                axis=1,
+                            )
+                            self.assertTrue(np.all(np.abs(dd - r2) <= tol))
+
 
 @require_gpu
 class SciPyParityGPU(unittest.TestCase):

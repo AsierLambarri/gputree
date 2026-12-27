@@ -8,18 +8,19 @@ Key design choices for CPU speed, memory efficiency, disk caching, and safety
 * **Zero per-query / in-``prange`` heap allocations**: per-thread traversal
   stacks, sort stacks, and L1/L2 candidate buffers are hoisted once before
   ``prange`` with 512-byte strides and indexed by :func:`numba.get_thread_id`.
-* **2-level L2-local cell-batched traversal** (2D, 3D, 6D parallel batches):
+* **2-level L2-local cell-batched traversal** (all dimensions up to 128):
   queries are routed in bounded macro-tiles through the tree's top levels into
   leaf-sized spatial cells so every core operates on L1/L2-hot subtrees,
-  amortizing tree walks across up to 64 co-located queries with AVX2-vectorized
-  SoA distance loops and L1 candidate buffering for sequential CSR writes.
-  Outlier or heterogeneous-radius cells fall back automatically per block to
-  single-query traversal.
+  amortizing tree walks across up to 64 co-located queries with SIMD-vectorized
+  SoA leaf scans (register-unrolled candidate buffering in 2D/3D and unified
+  4-axis-blocked box-pruned SoA scans for 1D and 4D+). Outlier or
+  heterogeneous-radius cells fall back automatically per block to single-query
+  traversal.
 * **Scalar-only ``@functools.cache`` kernel factories**: compile-time
-  specialization across dimension (``2``, ``3``, ``6``, generic ``0``),
-  ``k == 1`` vs general ``k``, radius scalar/array, sort order, and distance
-  output eliminates dead branches and achieves 100% warm disk-cache hit rates
-  with zero ``NumbaWarning``.
+  specialization across dimension (``2``, ``3``, generic ``0``), ``k == 1`` vs
+  general ``k``, radius scalar/array, sort order, and distance output eliminates
+  dead branches and achieves 100% warm disk-cache hit rates with zero
+  ``NumbaWarning``.
 * **Exact 1.0x output RSS** on cell-batched 2-pass radius searches and
   in-place 1-pass compaction + ``resize`` (``mremap``) on generic dimensions.
 * **Automatic serial fast path** for tiny batches (``< 64`` queries) or single
@@ -47,6 +48,9 @@ _F32_PAD = 128
 _SORT_STACK_CAP = 64
 _SERIAL_MAX_QUERIES = 64
 _CELL_MIN_QUERIES = 4096
+_CELL_MIN_QUERIES_HIGH_D = 1024
+_CELL_MAX_DIM = 128
+_LEAF_SOA_STRIDE = 64
 _CELL_TILE_COUNT = 524_288
 _CELL_TILE_FILL = 1_048_576
 _CELL_MAX_TOP_CAP = 4096
@@ -59,6 +63,8 @@ _ONEPASS_MAX_ESTIMATE = 48_000_000
 _LOCAL_D2_CAP = 4096
 _PACK_SORT_CAP = 4096
 _CELL_BLK_D2_CAP = 16384
+_CELL_BLK_STAGE_CAP = 16384
+_CELL_1PASS_TILE_EDGES = 8_000_000
 _OFFSET_MAX = np.int64(9_223_372_036_854_775_807)
 
 ORDER_NONE = 0
@@ -1317,6 +1323,16 @@ def _q_box_min_d2(boxes, node, b_q, j, dim_tag):
     raise NotImplementedError
 
 
+def _q_box_min_d2_block(boxes, node, b_q, m_blk, qb_d2, dim_tag):
+    """Vectorized squared distances from ``m_blk`` block queries to ``boxes[node]``."""
+    raise NotImplementedError
+
+
+def _count_leaf_query_avx2(lp, llen, b_q, j, rq2, d2t, dim_tag):
+    """Return radius match count for query ``j`` against SoA leaf ``lp``."""
+    raise NotImplementedError
+
+
 def _count_leaf_soa(
     points, s0, s1, b_q, b_r2, is_scalar, r2, e_lo, e_hi, m_blk, cnt_b, dim_tag
 ):
@@ -1376,15 +1392,6 @@ def _ol_load_q(queries, q, dim_tag):
         )
     if d == 2:
         return lambda queries, q, dim_tag: (queries[q, 0], queries[q, 1])
-    if d == 6:
-        return lambda queries, q, dim_tag: (
-            queries[q, 0],
-            queries[q, 1],
-            queries[q, 2],
-            queries[q, 3],
-            queries[q, 4],
-            queries[q, 5],
-        )
     return lambda queries, q, dim_tag: np.int32(0)
 
 
@@ -1403,22 +1410,6 @@ def _ol_get_coord(qp, queries, q, ax, dim_tag):
         return impl3
     if d == 2:
         return lambda qp, queries, q, ax, dim_tag: qp[0] if ax == 0 else qp[1]
-    if d == 6:
-
-        def impl6(qp, queries, q, ax, dim_tag):
-            if ax == 0:
-                return qp[0]
-            if ax == 1:
-                return qp[1]
-            if ax == 2:
-                return qp[2]
-            if ax == 3:
-                return qp[3]
-            if ax == 4:
-                return qp[4]
-            return qp[5]
-
-        return impl6
     return lambda qp, queries, q, ax, dim_tag: queries[q, ax]
 
 
@@ -1442,18 +1433,16 @@ def _ol_point_d2(points, row, qp, queries, q, m, dim_tag):
             return d0 * d0 + d1 * d1
 
         return impl2
-    if d == 6:
+    if d > 0:
 
-        def impl6(points, row, qp, queries, q, m, dim_tag):
-            d0 = points[row, 0] - qp[0]
-            d1 = points[row, 1] - qp[1]
-            d2 = points[row, 2] - qp[2]
-            d3 = points[row, 3] - qp[3]
-            d4 = points[row, 4] - qp[4]
-            d5 = points[row, 5] - qp[5]
-            return d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5
+        def impl_d(points, row, qp, queries, q, m, dim_tag):
+            total = np.float32(0.0)
+            for ax in range(d):
+                diff = points[row, ax] - queries[q, ax]
+                total = np.float32(total + diff * diff)
+            return total
 
-        return impl6
+        return impl_d
 
     def implg(points, row, qp, queries, q, m, dim_tag):
         total = np.float32(0.0)
@@ -1487,30 +1476,26 @@ def _ol_box_min_d2(boxes, node, qp, queries, q, m, dim_tag):
             return g0 * g0 + g1 * g1
 
         return impl2
-    if d == 6:
+    if d > 0:
 
-        def impl6(boxes, node, qp, queries, q, m, dim_tag):
+        def impl_d(boxes, node, qp, queries, q, m, dim_tag):
             z = np.float32(0.0)
-            g0 = max(z, max(boxes[node, 0, 0] - qp[0], qp[0] - boxes[node, 1, 0]))
-            g1 = max(z, max(boxes[node, 0, 1] - qp[1], qp[1] - boxes[node, 1, 1]))
-            g2 = max(z, max(boxes[node, 0, 2] - qp[2], qp[2] - boxes[node, 1, 2]))
-            g3 = max(z, max(boxes[node, 0, 3] - qp[3], qp[3] - boxes[node, 1, 3]))
-            g4 = max(z, max(boxes[node, 0, 4] - qp[4], qp[4] - boxes[node, 1, 4]))
-            g5 = max(z, max(boxes[node, 0, 5] - qp[5], qp[5] - boxes[node, 1, 5]))
-            return g0 * g0 + g1 * g1 + g2 * g2 + g3 * g3 + g4 * g4 + g5 * g5
+            total = z
+            for ax in range(d):
+                qd = queries[q, ax]
+                g = max(z, max(boxes[node, 0, ax] - qd, qd - boxes[node, 1, ax]))
+                total = np.float32(total + g * g)
+            return total
 
-        return impl6
+        return impl_d
 
     def implg(boxes, node, qp, queries, q, m, dim_tag):
-        total = np.float32(0.0)
         z = np.float32(0.0)
+        total = z
         for ax in range(m):
             qd = queries[q, ax]
-            lo = boxes[node, 0, ax] - qd
-            hi = qd - boxes[node, 1, ax]
-            gap = lo if lo > hi else hi
-            if gap > z:
-                total = np.float32(total + gap * gap)
+            g = max(z, max(boxes[node, 0, ax] - qd, qd - boxes[node, 1, ax]))
+            total = np.float32(total + g * g)
         return total
 
     return implg
@@ -1576,34 +1561,6 @@ def _ol_route_steps(node, queries, q, sa, sv, steps, dim_tag):
             return node
 
         return impl2
-    if d == 6:
-
-        def impl6(node, queries, q, sa, sv, steps, dim_tag):
-            q0 = queries[q, 0]
-            q1 = queries[q, 1]
-            q2 = queries[q, 2]
-            q3 = queries[q, 3]
-            q4 = queries[q, 4]
-            q5 = queries[q, 5]
-            for _ in range(steps):
-                ax = sa[node]
-                if ax == 0:
-                    qv = q0
-                elif ax == 1:
-                    qv = q1
-                elif ax == 2:
-                    qv = q2
-                elif ax == 3:
-                    qv = q3
-                elif ax == 4:
-                    qv = q4
-                else:
-                    qv = q5
-                left = node << np.int32(1)
-                node = left if qv < sv[node] else left + np.int32(1)
-            return node
-
-        return impl6
 
     def implg(node, queries, q, sa, sv, steps, dim_tag):
         for _ in range(steps):
@@ -1618,37 +1575,34 @@ def _ol_route_steps(node, queries, q, sa, sv, steps, dim_tag):
 @overload(_box_cell_min_d2, prefer_literal=True)
 def _ol_box_cell_min_d2(boxes, node, b_lo, b_hi, dim_tag):
     d = dim_tag.literal_value if isinstance(dim_tag, types.IntegerLiteral) else 0
-    if d == 3:
+    if d > 0:
 
-        def impl3(boxes, node, b_lo, b_hi, dim_tag):
+        def impl_d(boxes, node, b_lo, b_hi, dim_tag):
             z = np.float32(0.0)
-            g0 = max(z, max(boxes[node, 0, 0] - b_hi[0], b_lo[0] - boxes[node, 1, 0]))
-            g1 = max(z, max(boxes[node, 0, 1] - b_hi[1], b_lo[1] - boxes[node, 1, 1]))
-            g2 = max(z, max(boxes[node, 0, 2] - b_hi[2], b_lo[2] - boxes[node, 1, 2]))
-            return g0 * g0 + g1 * g1 + g2 * g2
+            total = z
+            for ax in range(d):
+                g = max(
+                    z,
+                    max(boxes[node, 0, ax] - b_hi[ax], b_lo[ax] - boxes[node, 1, ax]),
+                )
+                total = np.float32(total + g * g)
+            return total
 
-        return impl3
-    if d == 2:
+        return impl_d
 
-        def impl2(boxes, node, b_lo, b_hi, dim_tag):
-            z = np.float32(0.0)
-            g0 = max(z, max(boxes[node, 0, 0] - b_hi[0], b_lo[0] - boxes[node, 1, 0]))
-            g1 = max(z, max(boxes[node, 0, 1] - b_hi[1], b_lo[1] - boxes[node, 1, 1]))
-            return g0 * g0 + g1 * g1
-
-        return impl2
-
-    def impl6(boxes, node, b_lo, b_hi, dim_tag):
+    def implg(boxes, node, b_lo, b_hi, dim_tag):
+        m = boxes.shape[2]
         z = np.float32(0.0)
-        g0 = max(z, max(boxes[node, 0, 0] - b_hi[0], b_lo[0] - boxes[node, 1, 0]))
-        g1 = max(z, max(boxes[node, 0, 1] - b_hi[1], b_lo[1] - boxes[node, 1, 1]))
-        g2 = max(z, max(boxes[node, 0, 2] - b_hi[2], b_lo[2] - boxes[node, 1, 2]))
-        g3 = max(z, max(boxes[node, 0, 3] - b_hi[3], b_lo[3] - boxes[node, 1, 3]))
-        g4 = max(z, max(boxes[node, 0, 4] - b_hi[4], b_lo[4] - boxes[node, 1, 4]))
-        g5 = max(z, max(boxes[node, 0, 5] - b_hi[5], b_lo[5] - boxes[node, 1, 5]))
-        return g0 * g0 + g1 * g1 + g2 * g2 + g3 * g3 + g4 * g4 + g5 * g5
+        total = z
+        for ax in range(m):
+            g = max(
+                z,
+                max(boxes[node, 0, ax] - b_hi[ax], b_lo[ax] - boxes[node, 1, ax]),
+            )
+            total = np.float32(total + g * g)
+        return total
 
-    return impl6
+    return implg
 
 
 @overload(_box_cell_max_d2, prefer_literal=True)
@@ -1677,48 +1631,77 @@ def _ol_box_cell_max_d2(boxes, node, b_lo, b_hi, dim_tag):
 @overload(_q_box_min_d2, prefer_literal=True)
 def _ol_q_box_min_d2(boxes, node, b_q, j, dim_tag):
     d = dim_tag.literal_value if isinstance(dim_tag, types.IntegerLiteral) else 0
-    if d == 3:
+    if d > 0:
 
-        def impl3(boxes, node, b_q, j, dim_tag):
+        def impl_d(boxes, node, b_q, j, dim_tag):
             z = np.float32(0.0)
-            q0 = b_q[0, j]
-            q1 = b_q[1, j]
-            q2 = b_q[2, j]
-            g0 = max(z, max(boxes[node, 0, 0] - q0, q0 - boxes[node, 1, 0]))
-            g1 = max(z, max(boxes[node, 0, 1] - q1, q1 - boxes[node, 1, 1]))
-            g2 = max(z, max(boxes[node, 0, 2] - q2, q2 - boxes[node, 1, 2]))
-            return g0 * g0 + g1 * g1 + g2 * g2
+            total = z
+            for ax in range(d):
+                qv = b_q[ax, j]
+                g = max(z, max(boxes[node, 0, ax] - qv, qv - boxes[node, 1, ax]))
+                total = np.float32(total + g * g)
+            return total
 
-        return impl3
-    if d == 2:
+        return impl_d
 
-        def impl2(boxes, node, b_q, j, dim_tag):
-            z = np.float32(0.0)
-            q0 = b_q[0, j]
-            q1 = b_q[1, j]
-            g0 = max(z, max(boxes[node, 0, 0] - q0, q0 - boxes[node, 1, 0]))
-            g1 = max(z, max(boxes[node, 0, 1] - q1, q1 - boxes[node, 1, 1]))
-            return g0 * g0 + g1 * g1
-
-        return impl2
-
-    def impl6(boxes, node, b_q, j, dim_tag):
+    def implg(boxes, node, b_q, j, dim_tag):
+        m = boxes.shape[2]
         z = np.float32(0.0)
-        q0 = b_q[0, j]
-        q1 = b_q[1, j]
-        q2 = b_q[2, j]
-        q3 = b_q[3, j]
-        q4 = b_q[4, j]
-        q5 = b_q[5, j]
-        g0 = max(z, max(boxes[node, 0, 0] - q0, q0 - boxes[node, 1, 0]))
-        g1 = max(z, max(boxes[node, 0, 1] - q1, q1 - boxes[node, 1, 1]))
-        g2 = max(z, max(boxes[node, 0, 2] - q2, q2 - boxes[node, 1, 2]))
-        g3 = max(z, max(boxes[node, 0, 3] - q3, q3 - boxes[node, 1, 3]))
-        g4 = max(z, max(boxes[node, 0, 4] - q4, q4 - boxes[node, 1, 4]))
-        g5 = max(z, max(boxes[node, 0, 5] - q5, q5 - boxes[node, 1, 5]))
-        return g0 * g0 + g1 * g1 + g2 * g2 + g3 * g3 + g4 * g4 + g5 * g5
+        total = z
+        for ax in range(m):
+            qv = b_q[ax, j]
+            g = max(z, max(boxes[node, 0, ax] - qv, qv - boxes[node, 1, ax]))
+            total = np.float32(total + g * g)
+        return total
 
-    return impl6
+    return implg
+
+
+@overload(_q_box_min_d2_block, prefer_literal=True)
+def _ol_q_box_min_d2_block(boxes, node, b_q, m_blk, qb_d2, dim_tag):
+    d = dim_tag.literal_value if isinstance(dim_tag, types.IntegerLiteral) else 0
+    if d > 0:
+
+        def impl_d(boxes, node, b_q, m_blk, qb_d2, dim_tag):
+            z = np.float32(0.0)
+            lo0 = boxes[node, 0, 0]
+            hi0 = boxes[node, 1, 0]
+            q0 = b_q[0]
+            for j in range(m_blk):
+                qv = q0[j]
+                g = max(z, max(lo0 - qv, qv - hi0))
+                qb_d2[j] = g * g
+            for ax in range(1, d):
+                loa = boxes[node, 0, ax]
+                hia = boxes[node, 1, ax]
+                qa = b_q[ax]
+                for j in range(m_blk):
+                    qv = qa[j]
+                    g = max(z, max(loa - qv, qv - hia))
+                    qb_d2[j] = qb_d2[j] + g * g
+
+        return impl_d
+
+    def implg(boxes, node, b_q, m_blk, qb_d2, dim_tag):
+        m = boxes.shape[2]
+        z = np.float32(0.0)
+        lo0 = boxes[node, 0, 0]
+        hi0 = boxes[node, 1, 0]
+        q0 = b_q[0]
+        for j in range(m_blk):
+            qv = q0[j]
+            g = max(z, max(lo0 - qv, qv - hi0))
+            qb_d2[j] = g * g
+        for ax in range(1, m):
+            loa = boxes[node, 0, ax]
+            hia = boxes[node, 1, ax]
+            qa = b_q[ax]
+            for j in range(m_blk):
+                qv = qa[j]
+                g = max(z, max(loa - qv, qv - hia))
+                qb_d2[j] = qb_d2[j] + g * g
+
+    return implg
 
 
 @overload(_count_leaf_soa, prefer_literal=True)
@@ -1796,74 +1779,28 @@ def _ol_count_leaf_soa(
 
         return impl2
 
-    def impl6(
+    def implg(
         points, s0, s1, b_q, b_r2, is_scalar, r2, e_lo, e_hi, m_blk, cnt_b, dim_tag
     ):
-        elo0 = e_lo[0]
-        ehi0 = e_hi[0]
-        elo1 = e_lo[1]
-        ehi1 = e_hi[1]
-        elo2 = e_lo[2]
-        ehi2 = e_hi[2]
-        elo3 = e_lo[3]
-        ehi3 = e_hi[3]
-        elo4 = e_lo[4]
-        ehi4 = e_hi[4]
-        elo5 = e_lo[5]
-        ehi5 = e_hi[5]
-        q0b = b_q[0]
-        q1b = b_q[1]
-        q2b = b_q[2]
-        q3b = b_q[3]
-        q4b = b_q[4]
-        q5b = b_q[5]
+        m = points.shape[1]
         for row in range(s0, s1):
-            p0 = points[row, 0]
-            p1 = points[row, 1]
-            p2 = points[row, 2]
-            p3 = points[row, 3]
-            p4 = points[row, 4]
-            p5 = points[row, 5]
-            if (
-                p0 < elo0
-                or p0 > ehi0
-                or p1 < elo1
-                or p1 > ehi1
-                or p2 < elo2
-                or p2 > ehi2
-                or p3 < elo3
-                or p3 > ehi3
-                or p4 < elo4
-                or p4 > ehi4
-                or p5 < elo5
-                or p5 > ehi5
-            ):
+            inside = True
+            for ax in range(m):
+                v = points[row, ax]
+                if v < e_lo[ax] or v > e_hi[ax]:
+                    inside = False
+                    break
+            if not inside:
                 continue
-            if is_scalar:
-                for j in range(m_blk):
-                    d0 = p0 - q0b[j]
-                    d1 = p1 - q1b[j]
-                    d2 = p2 - q2b[j]
-                    d3 = p3 - q3b[j]
-                    d4 = p4 - q4b[j]
-                    d5 = p5 - q5b[j]
-                    cnt_b[j] += np.int32(
-                        d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5 <= r2
-                    )
-            else:
-                for j in range(m_blk):
-                    d0 = p0 - q0b[j]
-                    d1 = p1 - q1b[j]
-                    d2 = p2 - q2b[j]
-                    d3 = p3 - q3b[j]
-                    d4 = p4 - q4b[j]
-                    d5 = p5 - q5b[j]
-                    cnt_b[j] += np.int32(
-                        d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5
-                        <= b_r2[j]
-                    )
+            for j in range(m_blk):
+                rq2 = r2 if is_scalar else b_r2[j]
+                acc = np.float32(0.0)
+                for ax in range(m):
+                    da = points[row, ax] - b_q[ax, j]
+                    acc = np.float32(acc + da * da)
+                cnt_b[j] += np.int32(acc <= rq2)
 
-    return impl6
+    return implg
 
 
 @overload(_append_leaf_cand, prefer_literal=True)
@@ -1912,45 +1849,23 @@ def _ol_append_leaf_cand(
 
         return impl2
 
-    def impl6(points, ids, s0, s1, e_lo, e_hi, cand_p, cand_id, n_cand, dim_tag):
-        elo0 = e_lo[0]
-        ehi0 = e_hi[0]
-        elo1 = e_lo[1]
-        ehi1 = e_hi[1]
-        elo2 = e_lo[2]
-        ehi2 = e_hi[2]
-        elo3 = e_lo[3]
-        ehi3 = e_hi[3]
-        elo4 = e_lo[4]
-        ehi4 = e_hi[4]
-        elo5 = e_lo[5]
-        ehi5 = e_hi[5]
+    def implg(points, ids, s0, s1, e_lo, e_hi, cand_p, cand_id, n_cand, dim_tag):
+        m = points.shape[1]
         for row in range(s0, s1):
-            p0 = points[row, 0]
-            p1 = points[row, 1]
-            p2 = points[row, 2]
-            p3 = points[row, 3]
-            p4 = points[row, 4]
-            p5 = points[row, 5]
-            if (
-                elo0 <= p0 <= ehi0
-                and elo1 <= p1 <= ehi1
-                and elo2 <= p2 <= ehi2
-                and elo3 <= p3 <= ehi3
-                and elo4 <= p4 <= ehi4
-                and elo5 <= p5 <= ehi5
-            ):
-                cand_p[0, n_cand] = p0
-                cand_p[1, n_cand] = p1
-                cand_p[2, n_cand] = p2
-                cand_p[3, n_cand] = p3
-                cand_p[4, n_cand] = p4
-                cand_p[5, n_cand] = p5
+            inside = True
+            for ax in range(m):
+                v = points[row, ax]
+                if v < e_lo[ax] or v > e_hi[ax]:
+                    inside = False
+                    break
+            if inside:
+                for ax in range(m):
+                    cand_p[ax, n_cand] = points[row, ax]
                 cand_id[n_cand] = ids[row]
                 n_cand += np.int32(1)
         return n_cand
 
-    return impl6
+    return implg
 
 
 @overload(_flush_cand_block, prefer_literal=True)
@@ -2079,7 +1994,7 @@ def _ol_flush_cand_block(
 
         return impl2
 
-    def impl6(
+    def implg(
         m_blk,
         b_q,
         b_r2,
@@ -2099,34 +2014,20 @@ def _ol_flush_cand_block(
         need_local,
         dim_tag,
     ):
-        c0 = cand_p[0]
-        c1 = cand_p[1]
-        c2 = cand_p[2]
-        c3 = cand_p[3]
-        c4 = cand_p[4]
-        c5 = cand_p[5]
+        m = b_q.shape[0]
         for j in range(m_blk):
             cur = cur_b[j]
             e_j = end_b[j]
             if cur >= e_j:
                 continue
-            q0 = b_q[0, j]
-            q1 = b_q[1, j]
-            q2 = b_q[2, j]
-            q3 = b_q[3, j]
-            q4 = b_q[4, j]
-            q5 = b_q[5, j]
             rq2 = r2 if is_scalar else b_r2[j]
             r0 = row_off_b[j]
             l0 = loff_b[j]
             for k in range(n_cand):
-                d0 = c0[k] - q0
-                d1 = c1[k] - q1
-                d2 = c2[k] - q2
-                d3 = c3[k] - q3
-                d4 = c4[k] - q4
-                d5 = c5[k] - q5
-                dv = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5
+                dv = np.float32(0.0)
+                for ax in range(m):
+                    da = cand_p[ax, k] - b_q[ax, j]
+                    dv = np.float32(dv + da * da)
                 if dv <= rq2:
                     out_ids[cur] = cand_id[k]
                     if write_d2:
@@ -2138,110 +2039,130 @@ def _ol_flush_cand_block(
                         break
             cur_b[j] = cur
 
-    return impl6
+    return implg
 
 
 @overload(_load_leaf_soa, prefer_literal=True)
 def _ol_load_leaf_soa(points, s0, llen, lp, dim_tag):
     d = dim_tag.literal_value if isinstance(dim_tag, types.IntegerLiteral) else 0
-    if d == 3:
+    if d > 0:
 
-        def impl3(points, s0, llen, lp, dim_tag):
+        def impl_d(points, s0, llen, lp, dim_tag):
             for u in range(llen):
-                lp[0, u] = points[s0 + u, 0]
-                lp[1, u] = points[s0 + u, 1]
-                lp[2, u] = points[s0 + u, 2]
+                row = s0 + u
+                for ax in range(d):
+                    lp[ax, u] = points[row, ax]
 
-        return impl3
-    if d == 2:
+        return impl_d
 
-        def impl2(points, s0, llen, lp, dim_tag):
-            for u in range(llen):
-                lp[0, u] = points[s0 + u, 0]
-                lp[1, u] = points[s0 + u, 1]
-
-        return impl2
-
-    def impl6(points, s0, llen, lp, dim_tag):
+    def implg(points, s0, llen, lp, dim_tag):
+        m = points.shape[1]
         for u in range(llen):
-            lp[0, u] = points[s0 + u, 0]
-            lp[1, u] = points[s0 + u, 1]
-            lp[2, u] = points[s0 + u, 2]
-            lp[3, u] = points[s0 + u, 3]
-            lp[4, u] = points[s0 + u, 4]
-            lp[5, u] = points[s0 + u, 5]
+            row = s0 + u
+            for ax in range(m):
+                lp[ax, u] = points[row, ax]
 
-    return impl6
+    return implg
 
 
 @overload(_eval_leaf_d2_avx2, prefer_literal=True)
 def _ol_eval_leaf_d2_avx2(lp, llen, b_q, j, cull, d2t, dim_tag):
     d = dim_tag.literal_value if isinstance(dim_tag, types.IntegerLiteral) else 0
-    if d == 3:
+    if 1 <= d <= 7:
 
-        def impl3(lp, llen, b_q, j, cull, d2t, dim_tag):
-            q0 = b_q[0, j]
-            q1 = b_q[1, j]
-            q2 = b_q[2, j]
-            l0 = lp[0]
-            l1 = lp[1]
-            l2 = lp[2]
+        def impl_small(lp, llen, b_q, j, cull, d2t, dim_tag):
             any_h = np.int32(0)
             for u in range(llen):
-                d0 = l0[u] - q0
-                d1 = l1[u] - q1
-                d2 = l2[u] - q2
-                dv = d0 * d0 + d1 * d1 + d2 * d2
+                dv = np.float32(0.0)
+                for ax in range(d):
+                    da = lp[ax, u] - b_q[ax, j]
+                    dv = np.float32(dv + da * da)
                 d2t[u] = dv
                 any_h |= np.int32(dv <= cull)
             return any_h
 
-        return impl3
-    if d == 2:
+        return impl_small
+    if d > 0:
 
-        def impl2(lp, llen, b_q, j, cull, d2t, dim_tag):
+        def impl_d(lp, llen, b_q, j, cull, d2t, dim_tag):
             q0 = b_q[0, j]
-            q1 = b_q[1, j]
             l0 = lp[0]
-            l1 = lp[1]
+            for u in range(llen):
+                da = l0[u] - q0
+                d2t[u] = da * da
+            for ax in range(1, d):
+                qa = b_q[ax, j]
+                la = lp[ax]
+                for u in range(llen):
+                    da = la[u] - qa
+                    d2t[u] = d2t[u] + da * da
+                if (ax & 3) == 3 and ax + 1 < d:
+                    alive = np.int32(0)
+                    for u in range(llen):
+                        alive |= np.int32(d2t[u] <= cull)
+                    if alive == 0:
+                        return np.int32(0)
             any_h = np.int32(0)
             for u in range(llen):
-                d0 = l0[u] - q0
-                d1 = l1[u] - q1
-                dv = d0 * d0 + d1 * d1
-                d2t[u] = dv
-                any_h |= np.int32(dv <= cull)
+                any_h |= np.int32(d2t[u] <= cull)
             return any_h
 
-        return impl2
+        return impl_d
 
-    def impl6(lp, llen, b_q, j, cull, d2t, dim_tag):
+    def implg(lp, llen, b_q, j, cull, d2t, dim_tag):
+        m = b_q.shape[0]
         q0 = b_q[0, j]
-        q1 = b_q[1, j]
-        q2 = b_q[2, j]
-        q3 = b_q[3, j]
-        q4 = b_q[4, j]
-        q5 = b_q[5, j]
         l0 = lp[0]
-        l1 = lp[1]
-        l2 = lp[2]
-        l3 = lp[3]
-        l4 = lp[4]
-        l5 = lp[5]
+        for u in range(llen):
+            da = l0[u] - q0
+            d2t[u] = da * da
+        for ax in range(1, m):
+            qa = b_q[ax, j]
+            la = lp[ax]
+            for u in range(llen):
+                da = la[u] - qa
+                d2t[u] = d2t[u] + da * da
+            if (ax & 3) == 3 and ax + 1 < m:
+                alive = np.int32(0)
+                for u in range(llen):
+                    alive |= np.int32(d2t[u] <= cull)
+                if alive == 0:
+                    return np.int32(0)
         any_h = np.int32(0)
         for u in range(llen):
-            d0 = l0[u] - q0
-            d1 = l1[u] - q1
-            d2 = l2[u] - q2
-            d3 = l3[u] - q3
-            d4 = l4[u] - q4
-            d5 = l5[u] - q5
-            dv = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5
-            d2t[u] = dv
-            any_h |= np.int32(dv <= cull)
+            any_h |= np.int32(d2t[u] <= cull)
         return any_h
 
-    return impl6
+    return implg
+
+
+@overload(_count_leaf_query_avx2, prefer_literal=True)
+def _ol_count_leaf_query_avx2(lp, llen, b_q, j, rq2, d2t, dim_tag):
+    d = dim_tag.literal_value if isinstance(dim_tag, types.IntegerLiteral) else 0
+    if 1 <= d <= 7:
+
+        def impl_small(lp, llen, b_q, j, rq2, d2t, dim_tag):
+            acc = np.int32(0)
+            for u in range(llen):
+                dv = np.float32(0.0)
+                for ax in range(d):
+                    da = lp[ax, u] - b_q[ax, j]
+                    dv = np.float32(dv + da * da)
+                acc += np.int32(dv <= rq2)
+            return acc
+
+        return impl_small
+
+    def impl_wide(lp, llen, b_q, j, rq2, d2t, dim_tag):
+        any_h = _eval_leaf_d2_avx2(lp, llen, b_q, j, rq2, d2t, dim_tag)
+        if any_h == 0:
+            return np.int32(0)
+        acc = np.int32(0)
+        for u in range(llen):
+            acc += np.int32(d2t[u] <= rq2)
+        return acc
+
+    return impl_wide
 
 
 # Module-level single-query traversals (uncached; zero internal allocations) --------
@@ -2943,7 +2864,7 @@ def _max_row_len(offsets):
     return best
 
 
-# 2-Level L2-Local Cell-Batched Factories (2D / 3D / 6D parallel fast paths) --------
+# 2-Level L2-Local Cell-Batched Factories (2D / 3D / general 1D & 4D+) --------------
 
 
 @njit(inline="always")
@@ -2981,52 +2902,47 @@ def _cell_is_outlier(boxes, own_node, b_lo, b_hi, r_lim, d):
 
 
 @njit(inline="always")
-def _count_leaf_6d_boxed(
-    boxes, node, points, s0, s1, b_q, b_r2, is_scalar, r2_s, m_blk, cnt_b, lp
+def _count_leaf_boxed(
+    boxes,
+    node,
+    points,
+    s0,
+    s1,
+    b_q,
+    b_r2,
+    is_scalar,
+    r2_s,
+    m_blk,
+    cnt_b,
+    lp,
+    d2t,
+    qb_d2,
+    dim_tag,
 ):
-    """Per-query box-pruned AVX2 leaf count for 6D (avoids 8x wasted scans)."""
+    """Per-query box-pruned SIMD leaf count for non-2D/3D dimensions."""
     llen = int(s1 - s0)
+    _q_box_min_d2_block(boxes, node, b_q, m_blk, qb_d2, dim_tag)
     loaded = False
     for j in range(m_blk):
         rq2 = r2_s if is_scalar else b_r2[j]
-        if _q_box_min_d2(boxes, node, b_q, j, 6) > rq2:
+        if qb_d2[j] > rq2:
             continue
         if not loaded:
-            _load_leaf_soa(points, s0, llen, lp, 6)
+            _load_leaf_soa(points, s0, llen, lp, dim_tag)
             loaded = True
-        q0 = b_q[0, j]
-        q1 = b_q[1, j]
-        q2 = b_q[2, j]
-        q3 = b_q[3, j]
-        q4 = b_q[4, j]
-        q5 = b_q[5, j]
-        l0 = lp[0]
-        l1 = lp[1]
-        l2 = lp[2]
-        l3 = lp[3]
-        l4 = lp[4]
-        l5 = lp[5]
-        acc = np.int32(0)
-        for u in range(llen):
-            d0 = l0[u] - q0
-            d1 = l1[u] - q1
-            d2 = l2[u] - q2
-            d3 = l3[u] - q3
-            d4 = l4[u] - q4
-            d5 = l5[u] - q5
-            acc += np.int32(
-                d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5 <= rq2
-            )
-        cnt_b[j] += acc
+        cnt_b[j] += _count_leaf_query_avx2(lp, llen, b_q, j, rq2, d2t, dim_tag)
 
 
 @cache
 def _make_cell_count_runner(dim_tag: int, is_scalar: bool):
     """Return cached 2-level L2-local cell-batched radius-count kernel."""
+    use_cand = dim_tag in (2, 3)
 
     def _run_cell_count(queries, points, boxes, sa, sv, radii, n_threads, tile_size):
         n_q = queries.shape[0]
         n = points.shape[0]
+        d = dim_tag if dim_tag != 0 else points.shape[1]
+        pad_m = (d + 15) & ~15
         ld = leaf_depth(n)
         bd = bucket_depth(n)
         boxed = np.int32(2 << ld)
@@ -3055,18 +2971,23 @@ def _make_cell_count_runner(dim_tag: int, is_scalar: bool):
         loc_sub = np.empty((n_threads, _CELL_MAX_TOP_CAP), dtype=np.uint8)
         loc_ord = np.empty((n_threads, _CELL_MAX_TOP_CAP), dtype=np.int32)
 
-        b_q_all = np.empty((n_threads, dim_tag, _CELL_BLOCK_RAD + 64), dtype=np.float32)
+        b_q_all = np.empty((n_threads, d, _CELL_BLOCK_RAD + 64), dtype=np.float32)
         b_r2_all = np.empty((n_threads, _CELL_BLOCK_RAD + 64), dtype=np.float32)
         b_cnt_all = np.empty((n_threads, _CELL_BLOCK_RAD + 64), dtype=np.int32)
-        b_lo_all = np.empty((n_threads, 16), dtype=np.float32)
-        b_hi_all = np.empty((n_threads, 16), dtype=np.float32)
-        e_lo_all = np.empty((n_threads, 16), dtype=np.float32)
-        e_hi_all = np.empty((n_threads, 16), dtype=np.float32)
+        b_lo_all = np.empty((n_threads, pad_m), dtype=np.float32)
+        b_hi_all = np.empty((n_threads, pad_m), dtype=np.float32)
+        e_lo_all = np.empty((n_threads, pad_m), dtype=np.float32)
+        e_hi_all = np.empty((n_threads, pad_m), dtype=np.float32)
         lp_all = np.empty(
-            (n_threads, dim_tag, 128 if dim_tag == 6 else 1), dtype=np.float32
+            (n_threads, d, 1 if use_cand else _LEAF_SOA_STRIDE), dtype=np.float32
+        )
+        d2t_all = np.empty((n_threads, 1 if use_cand else 128), dtype=np.float32)
+        qb_d2_all = np.empty(
+            (n_threads, 1 if use_cand else (_CELL_BLOCK_RAD + 64)), dtype=np.float32
         )
 
-        tc_cursor = np.zeros(1, dtype=np.int32)
+        tc_cursor = np.empty(1, dtype=np.int32)
+        tc_cursor[0] = np.int32(0)
         for tile_start in range(0, n_q, tile_size):
             t_len = min(tile_size, n_q - tile_start)
             chunk = (t_len + n_threads - 1) // n_threads
@@ -3125,7 +3046,7 @@ def _make_cell_count_runner(dim_tag: int, is_scalar: bool):
                                 sa,
                                 sv,
                                 n,
-                                dim_tag,
+                                d,
                                 boxed,
                                 buckets,
                                 bd,
@@ -3160,6 +3081,8 @@ def _make_cell_count_runner(dim_tag: int, is_scalar: bool):
                 e_lo = e_lo_all[tid]
                 e_hi = e_hi_all[tid]
                 lp = lp_all[tid]
+                d2t = d2t_all[tid]
+                qb_d2 = qb_d2_all[tid]
                 sh = sub_hist[tid]
                 so = sub_off[tid]
                 ls = loc_sub[tid]
@@ -3213,7 +3136,7 @@ def _make_cell_count_runner(dim_tag: int, is_scalar: bool):
                             while p < c1:
                                 p_end = min(p + _CELL_BLOCK_RAD, c1)
                                 m_blk = p_end - p
-                                for ax in range(dim_tag):
+                                for ax in range(d):
                                     b_lo[ax] = np.float32(np.inf)
                                     b_hi[ax] = np.float32(-np.inf)
                                 r_max = r32_s if is_scalar else np.float32(0.0)
@@ -3221,7 +3144,7 @@ def _make_cell_count_runner(dim_tag: int, is_scalar: bool):
                                 for j in range(m_blk):
                                     q = lo[p + j]
                                     cnt_b[j] = np.int32(0)
-                                    for ax in range(dim_tag):
+                                    for ax in range(d):
                                         v = queries[q, ax]
                                         b_q[ax, j] = v
                                         if v < b_lo[ax]:
@@ -3240,7 +3163,7 @@ def _make_cell_count_runner(dim_tag: int, is_scalar: bool):
                                 if (
                                     not is_scalar and r_max > np.float32(2.0) * r_min
                                 ) or _cell_is_outlier(
-                                    boxes, own_node, b_lo, b_hi, r_max, dim_tag
+                                    boxes, own_node, b_lo, b_hi, r_max, d
                                 ):
                                     for j in range(m_blk):
                                         q = lo[p + j]
@@ -3253,7 +3176,7 @@ def _make_cell_count_runner(dim_tag: int, is_scalar: bool):
                                             sa,
                                             sv,
                                             n,
-                                            dim_tag,
+                                            d,
                                             boxed,
                                             buckets,
                                             bd,
@@ -3268,7 +3191,7 @@ def _make_cell_count_runner(dim_tag: int, is_scalar: bool):
 
                                 r2_max = r2_s if is_scalar else (r_max * r_max)
                                 r2_min = r2_s if is_scalar else (r_min * r_min)
-                                for ax in range(dim_tag):
+                                for ax in range(d):
                                     e_lo[ax] = b_lo[ax] - r_max
                                     e_hi[ax] = b_hi[ax] + r_max
 
@@ -3310,8 +3233,8 @@ def _make_cell_count_runner(dim_tag: int, is_scalar: bool):
                                         leaf = np.int64(node - leaves)
                                         s0 = leaf_start(leaf, n, ld)
                                         s1 = leaf_start(leaf + np.int64(1), n, ld)
-                                        if dim_tag == 6:
-                                            _count_leaf_6d_boxed(
+                                        if not use_cand:
+                                            _count_leaf_boxed(
                                                 boxes,
                                                 node,
                                                 points,
@@ -3324,6 +3247,9 @@ def _make_cell_count_runner(dim_tag: int, is_scalar: bool):
                                                 m_blk,
                                                 cnt_b,
                                                 lp,
+                                                d2t,
+                                                qb_d2,
+                                                dim_tag,
                                             )
                                         else:
                                             _count_leaf_soa(
@@ -3433,7 +3359,7 @@ def _cell_fill_sort_rows(
 
 
 @njit
-def _cell_fill_block_leaf6d(
+def _cell_fill_block_leaf(
     m_blk,
     b_q,
     b_r2,
@@ -3455,6 +3381,7 @@ def _cell_fill_block_leaf6d(
     sn,
     lp,
     d2t,
+    qb_d2,
     out_ids,
     out_d2,
     ld2,
@@ -3471,7 +3398,7 @@ def _cell_fill_block_leaf6d(
     need_local,
     dim_tag,
 ):
-    """Fill a 6D query block via per-leaf box pruning + AVX2 ``any_hit`` scan."""
+    """Fill a general-dimension query block via per-leaf box pruning + SIMD scan."""
     sn[0] = np.int32(1)
     top = 1
     while top > 0:
@@ -3484,6 +3411,7 @@ def _cell_fill_block_leaf6d(
             s0 = leaf_start(leaf, n, ld)
             s1 = leaf_start(leaf + np.int64(1), n, ld)
             llen = int(s1 - s0)
+            _q_box_min_d2_block(boxes, node, b_q, m_blk, qb_d2, dim_tag)
             loaded = False
             for j in range(m_blk):
                 cur = cur_b[j]
@@ -3491,7 +3419,7 @@ def _cell_fill_block_leaf6d(
                 if cur >= e_j:
                     continue
                 rq2 = r2_s if is_scalar else b_r2[j]
-                if _q_box_min_d2(boxes, node, b_q, j, dim_tag) > rq2:
+                if qb_d2[j] > rq2:
                     continue
                 if not loaded:
                     _load_leaf_soa(points, s0, llen, lp, dim_tag)
@@ -3691,6 +3619,7 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
     """Return cached 2-level L2-local candidate-buffered radius-fill kernel."""
     need_local = not write_d2 and order == ORDER_DISTANCE
     need_pack = order == ORDER_DISTANCE
+    use_cand = dim_tag in (2, 3)
 
     def _run_cell_fill(
         queries,
@@ -3709,6 +3638,8 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
     ):
         n_q = queries.shape[0]
         n = points.shape[0]
+        d = dim_tag if dim_tag != 0 else points.shape[1]
+        pad_m = (d + 15) & ~15
         ld = leaf_depth(n)
         bd = bucket_depth(n)
         boxed = np.int32(2 << ld)
@@ -3736,27 +3667,30 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
         loc_sub = np.empty((n_threads, _CELL_MAX_TOP_CAP), dtype=np.uint8)
         loc_ord = np.empty((n_threads, _CELL_MAX_TOP_CAP), dtype=np.int32)
 
-        b_q_all = np.empty((n_threads, dim_tag, _CELL_BLOCK_RAD + 64), dtype=np.float32)
+        b_q_all = np.empty((n_threads, d, _CELL_BLOCK_RAD + 64), dtype=np.float32)
         b_r2_all = np.empty((n_threads, _CELL_BLOCK_RAD + 64), dtype=np.float32)
         b_cur_all = np.empty((n_threads, _CELL_BLOCK_RAD + 64), dtype=np.int64)
         b_end_all = np.empty((n_threads, _CELL_BLOCK_RAD + 64), dtype=np.int64)
         b_roff_all = np.empty((n_threads, _CELL_BLOCK_RAD + 64), dtype=np.int64)
         b_loff_all = np.empty((n_threads, _CELL_BLOCK_RAD + 64), dtype=np.int64)
-        b_lo_all = np.empty((n_threads, 16), dtype=np.float32)
-        b_hi_all = np.empty((n_threads, 16), dtype=np.float32)
-        e_lo_all = np.empty((n_threads, 16), dtype=np.float32)
-        e_hi_all = np.empty((n_threads, 16), dtype=np.float32)
+        b_lo_all = np.empty((n_threads, pad_m), dtype=np.float32)
+        b_hi_all = np.empty((n_threads, pad_m), dtype=np.float32)
+        e_lo_all = np.empty((n_threads, pad_m), dtype=np.float32)
+        e_hi_all = np.empty((n_threads, pad_m), dtype=np.float32)
         cand_p_all = np.empty(
-            (n_threads, dim_tag, 1 if dim_tag == 6 else (_CELL_CAND_CAP + 64)),
+            (n_threads, d, (_CELL_CAND_CAP + 64) if use_cand else 1),
             dtype=np.float32,
         )
         cand_id_all = np.empty(
-            (n_threads, 1 if dim_tag == 6 else (_CELL_CAND_CAP + 64)), dtype=np.int32
+            (n_threads, (_CELL_CAND_CAP + 64) if use_cand else 1), dtype=np.int32
         )
         lp_all = np.empty(
-            (n_threads, dim_tag, 128 if dim_tag == 6 else 1), dtype=np.float32
+            (n_threads, d, 1 if use_cand else _LEAF_SOA_STRIDE), dtype=np.float32
         )
-        d2t_all = np.empty((n_threads, 128 if dim_tag == 6 else 1), dtype=np.float32)
+        d2t_all = np.empty((n_threads, 1 if use_cand else 128), dtype=np.float32)
+        qb_d2_all = np.empty(
+            (n_threads, 1 if use_cand else (_CELL_BLOCK_RAD + 64)), dtype=np.float32
+        )
         st_lo_all = np.empty((n_threads, _SORT_STACK_CAP), dtype=np.int64)
         st_hi_all = np.empty((n_threads, _SORT_STACK_CAP), dtype=np.int64)
         st_dp_all = np.empty((n_threads, _STACK_STRIDE), dtype=np.int32)
@@ -3777,7 +3711,8 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
             dtype=np.float32,
         )
 
-        tc_cursor = np.zeros(1, dtype=np.int32)
+        tc_cursor = np.empty(1, dtype=np.int32)
+        tc_cursor[0] = np.int32(0)
         for tile_start in range(0, n_q, tile_size):
             t_len = min(tile_size, n_q - tile_start)
             chunk = (t_len + n_threads - 1) // n_threads
@@ -3834,6 +3769,7 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
                 cand_id = cand_id_all[tid]
                 lp = lp_all[tid]
                 d2t = d2t_all[tid]
+                qb_d2 = qb_d2_all[tid]
                 slo = st_lo_all[tid]
                 shi = st_hi_all[tid]
                 sdp = st_dp_all[tid]
@@ -3895,7 +3831,7 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
                             p = c0
                             while p < c1:
                                 max_m = min(_CELL_BLOCK_RAD, c1 - p)
-                                for ax in range(dim_tag):
+                                for ax in range(d):
                                     b_lo[ax] = np.float32(np.inf)
                                     b_hi[ax] = np.float32(-np.inf)
                                 r_max = r32_s if is_scalar else np.float32(0.0)
@@ -3919,7 +3855,7 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
                                     loff_b[j] = blk_edges
                                     blk_edges += row_len
                                     m_blk += 1
-                                    for ax in range(dim_tag):
+                                    for ax in range(d):
                                         v = queries[q, ax]
                                         b_q[ax, j] = v
                                         if v < b_lo[ax]:
@@ -3938,12 +3874,12 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
                                 fallback = (
                                     not is_scalar and r_max > np.float32(2.0) * r_min
                                 ) or _cell_is_outlier(
-                                    boxes, own_node, b_lo, b_hi, r_max, dim_tag
+                                    boxes, own_node, b_lo, b_hi, r_max, d
                                 )
                                 r2_max = r2_s if is_scalar else (r_max * r_max)
                                 if not fallback:
-                                    if dim_tag == 6:
-                                        _cell_fill_block_leaf6d(
+                                    if not use_cand:
+                                        _cell_fill_block_leaf(
                                             m_blk,
                                             b_q,
                                             b_r2,
@@ -3965,6 +3901,7 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
                                             sn,
                                             lp,
                                             d2t,
+                                            qb_d2,
                                             out_ids,
                                             out_d2,
                                             ld2,
@@ -4045,7 +3982,7 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
                                             sa,
                                             sv,
                                             n,
-                                            dim_tag,
+                                            d,
                                             boxed,
                                             buckets,
                                             bd,
@@ -4111,6 +4048,792 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
     )
 
 
+@njit(cache=True)
+def _prefix_sum_tile_offsets(counts, offsets, tile_start, t_len, base_total):
+    """Extend CSR ``offsets`` over ``[tile_start, tile_start + t_len)``."""
+    total = np.int64(base_total)
+    for i in range(t_len):
+        q = tile_start + i
+        c = np.int64(counts[q])
+        if c > _OFFSET_MAX - total:
+            return np.int64(-1)
+        total += c
+        offsets[q + 1] = total
+    return total
+
+
+@njit(parallel=True, cache=True)
+def _copy_tile_collected_par(
+    tile_start,
+    t_len,
+    counts,
+    offsets,
+    q_tid,
+    q_off,
+    t_buf_ids,
+    t_buf_d2,
+    out_ids,
+    out_d2,
+    write_d2,
+):
+    """Scatter non-overflowed collected rows of one tile into final CSR outputs."""
+    for i in prange(t_len):
+        tid = int(q_tid[i])
+        if tid < 0:
+            continue
+        q = tile_start + i
+        c = int(counts[q])
+        if c <= 0:
+            continue
+        src = q_off[i]
+        dst = offsets[q]
+        if write_d2:
+            for k in range(c):
+                out_ids[dst + k] = t_buf_ids[tid, src + k]
+                out_d2[dst + k] = t_buf_d2[tid, src + k]
+        else:
+            for k in range(c):
+                out_ids[dst + k] = t_buf_ids[tid, src + k]
+
+
+@cache
+def _make_cell_overflow_refill_runner(
+    dim_tag: int, is_scalar: bool, order: int, write_d2: bool
+):
+    """Return cached lazy refill kernel for queries that overflowed 1-pass staging."""
+    need_local = not write_d2 and order == ORDER_DISTANCE
+    need_pack = order == ORDER_DISTANCE
+
+    def _run_cell_ovf_refill(
+        queries,
+        points,
+        ids,
+        boxes,
+        sa,
+        sv,
+        radii,
+        offsets,
+        overflow_q,
+        out_ids,
+        out_d2,
+        n_threads,
+        max_row,
+    ):
+        n_q = queries.shape[0]
+        n = points.shape[0]
+        d = dim_tag if dim_tag != 0 else points.shape[1]
+        ld = leaf_depth(n)
+        bd = bucket_depth(n)
+        boxed = np.int32(2 << ld)
+        buckets = np.int32(1 << bd)
+        r32_s = np.float32(radii) if is_scalar else np.float32(0.0)
+        fill_ord = ORDER_DISTANCE_UNSORTED if order == ORDER_DISTANCE else order
+
+        s_nodes = np.empty((n_threads, _STACK_STRIDE), dtype=np.int32)
+        s_lvls = np.empty((n_threads, _STACK_STRIDE), dtype=np.int32)
+        st_lo_all = np.empty((n_threads, _SORT_STACK_CAP), dtype=np.int64)
+        st_hi_all = np.empty((n_threads, _SORT_STACK_CAP), dtype=np.int64)
+        st_dp_all = np.empty((n_threads, _STACK_STRIDE), dtype=np.int32)
+        kbuf_all = np.empty(
+            (n_threads, _PACK_SORT_CAP + 64 if need_pack else 1), dtype=np.int64
+        )
+        aux_all = np.empty(
+            (n_threads, _PACK_SORT_CAP + 64 if need_pack else 1), dtype=np.int64
+        )
+        bbuf_all = np.empty(
+            (n_threads, _PACK_SORT_CAP + 64 if need_pack else 1), dtype=np.uint8
+        )
+        hist_all = np.empty((n_threads, 96 if need_pack else 1), dtype=np.int32)
+        off_all = np.empty((n_threads, 96 if need_pack else 1), dtype=np.int32)
+        t_local = np.empty(
+            (n_threads, max_row + _F32_PAD if need_local else _F32_PAD),
+            dtype=np.float32,
+        )
+
+        n_blk = (n_q + _CELL_BLOCK_RAD - 1) // _CELL_BLOCK_RAD
+        cursor = np.empty(1, dtype=np.int32)
+        cursor[0] = np.int32(0)
+        for tid in prange(n_threads):
+            sn = s_nodes[tid]
+            sl = s_lvls[tid]
+            slo = st_lo_all[tid]
+            shi = st_hi_all[tid]
+            sdp = st_dp_all[tid]
+            kbuf = kbuf_all[tid]
+            aux = aux_all[tid]
+            bbuf = bbuf_all[tid]
+            hist = hist_all[tid]
+            off = off_all[tid]
+            ld2 = t_local[tid]
+            for _ in range(n_blk):
+                b = _atomic_add_i32(cursor, np.int32(1))
+                if b >= n_blk:
+                    break
+                b0 = b * _CELL_BLOCK_RAD
+                b1 = min(b0 + _CELL_BLOCK_RAD, n_q)
+                for q in range(b0, b1):
+                    if overflow_q[q] == np.uint8(0):
+                        continue
+                    rq = r32_s if is_scalar else radii[q]
+                    s0 = offsets[q]
+                    s1 = offsets[q + 1]
+                    _fill_one(
+                        queries,
+                        q,
+                        points,
+                        ids,
+                        boxes,
+                        sa,
+                        sv,
+                        n,
+                        d,
+                        boxed,
+                        buckets,
+                        bd,
+                        ld,
+                        rq,
+                        s0,
+                        s1,
+                        sn,
+                        sl,
+                        ld2,
+                        out_ids,
+                        out_d2,
+                        write_d2,
+                        fill_ord,
+                        dim_tag,
+                    )
+                    if (
+                        order == ORDER_DISTANCE
+                        and s1 - s0 > 1
+                        and rq >= np.float32(0.0)
+                    ):
+                        if write_d2:
+                            _sort_row_dist_fast(
+                                out_ids,
+                                out_d2,
+                                s0,
+                                s0,
+                                s1 - s0,
+                                True,
+                                kbuf,
+                                aux,
+                                bbuf,
+                                hist,
+                                off,
+                                slo,
+                                shi,
+                                sdp,
+                            )
+                        else:
+                            _sort_row_dist_fast(
+                                out_ids,
+                                ld2,
+                                s0,
+                                np.int64(0),
+                                s1 - s0,
+                                False,
+                                kbuf,
+                                aux,
+                                bbuf,
+                                hist,
+                                off,
+                                slo,
+                                shi,
+                                sdp,
+                            )
+
+    return _compile_cached(
+        _run_cell_ovf_refill,
+        f"d{dim_tag}_s{int(is_scalar)}_o{order}_w{int(write_d2)}",
+        parallel=True,
+    )
+
+
+@cache
+def _make_cell_collect_tile_runner(
+    dim_tag: int, is_scalar: bool, order: int, write_d2: bool
+):
+    """Return cached 1-pass cell-batched radius collector for one query tile."""
+    need_local = not write_d2 and order == ORDER_DISTANCE
+    need_d2 = write_d2 or need_local
+    need_pack = order == ORDER_DISTANCE
+
+    def _run_cell_collect_tile(
+        queries,
+        points,
+        ids,
+        boxes,
+        sa,
+        sv,
+        radii,
+        tile_start,
+        t_len,
+        counts,
+        q_tid,
+        q_off,
+        overflow_q,
+        t_buf_ids,
+        t_buf_d2,
+        n_threads,
+    ):
+        n = points.shape[0]
+        d = dim_tag if dim_tag != 0 else points.shape[1]
+        pad_m = (d + 15) & ~15
+        ld = leaf_depth(n)
+        bd = bucket_depth(n)
+        boxed = np.int32(2 << ld)
+        leaves = np.int32(1 << ld)
+        buckets = np.int32(1 << bd)
+        top_d, sub_d = _choose_cell_depths(ld)
+        n_top = np.int32(1 << top_d)
+        n_sub = np.int32(1 << sub_d)
+        t_cap = np.int64(t_buf_ids.shape[1])
+
+        if is_scalar and not (radii >= np.float32(0.0)):
+            for i in range(t_len):
+                counts[tile_start + i] = np.int32(0)
+                q_tid[i] = np.int16(-1)
+            return
+        r32_s = np.float32(radii) if is_scalar else np.float32(0.0)
+        r2_s = r32_s * r32_s
+        fill_ord = ORDER_DISTANCE_UNSORTED if order == ORDER_DISTANCE else order
+
+        t_order = np.empty(t_len, dtype=np.int32)
+        t_hist = np.empty((n_threads, n_top + 32), dtype=np.int32)
+        top_off = np.empty(n_top + 1, dtype=np.int32)
+        t_write = np.empty((n_threads, n_top + 32), dtype=np.int32)
+
+        s_nodes = np.empty((n_threads, _STACK_STRIDE), dtype=np.int32)
+        s_lvls = np.empty((n_threads, _STACK_STRIDE), dtype=np.int32)
+        sub_hist = np.empty((n_threads, n_sub + 32), dtype=np.int32)
+        sub_off = np.empty((n_threads, n_sub + 33), dtype=np.int32)
+        loc_sub = np.empty((n_threads, _CELL_MAX_TOP_CAP), dtype=np.uint8)
+        loc_ord = np.empty((n_threads, _CELL_MAX_TOP_CAP), dtype=np.int32)
+
+        b_q_all = np.empty((n_threads, d, _CELL_BLOCK_RAD + 64), dtype=np.float32)
+        b_r2_all = np.empty((n_threads, _CELL_BLOCK_RAD + 64), dtype=np.float32)
+        b_cnt_all = np.empty((n_threads, _CELL_BLOCK_RAD + 64), dtype=np.int32)
+        b_roff_all = np.empty((n_threads, _CELL_BLOCK_RAD + 64), dtype=np.int64)
+        b_cur_all = np.empty((n_threads, _CELL_BLOCK_RAD + 64), dtype=np.int64)
+        b_loff_all = np.empty((n_threads, _CELL_BLOCK_RAD + 64), dtype=np.int64)
+        b_lo_all = np.empty((n_threads, pad_m), dtype=np.float32)
+        b_hi_all = np.empty((n_threads, pad_m), dtype=np.float32)
+        lp_all = np.empty((n_threads, d, _LEAF_SOA_STRIDE), dtype=np.float32)
+        d2t_all = np.empty((n_threads, 128), dtype=np.float32)
+        qb_d2_all = np.empty((n_threads, _CELL_BLOCK_RAD + 64), dtype=np.float32)
+        blk_j_all = np.empty((n_threads, _CELL_BLK_STAGE_CAP), dtype=np.uint8)
+        blk_id_all = np.empty((n_threads, _CELL_BLK_STAGE_CAP), dtype=np.int32)
+        blk_d2_all = np.empty(
+            (n_threads, _CELL_BLK_STAGE_CAP if need_d2 else 1), dtype=np.float32
+        )
+        t_local = np.empty(
+            (n_threads, _CELL_BLK_STAGE_CAP + _F32_PAD if need_local else _F32_PAD),
+            dtype=np.float32,
+        )
+        st_lo_all = np.empty((n_threads, _SORT_STACK_CAP), dtype=np.int64)
+        st_hi_all = np.empty((n_threads, _SORT_STACK_CAP), dtype=np.int64)
+        st_dp_all = np.empty((n_threads, _STACK_STRIDE), dtype=np.int32)
+        kbuf_all = np.empty(
+            (n_threads, _PACK_SORT_CAP + 64 if need_pack else 1), dtype=np.int64
+        )
+        aux_all = np.empty(
+            (n_threads, _PACK_SORT_CAP + 64 if need_pack else 1), dtype=np.int64
+        )
+        bbuf_all = np.empty(
+            (n_threads, _PACK_SORT_CAP + 64 if need_pack else 1), dtype=np.uint8
+        )
+        hist_all = np.empty((n_threads, 96 if need_pack else 1), dtype=np.int32)
+        off_all = np.empty((n_threads, 96 if need_pack else 1), dtype=np.int32)
+
+        chunk = (t_len + n_threads - 1) // n_threads
+        for t in prange(n_threads):
+            for c in range(n_top):
+                t_hist[t, c] = np.int32(0)
+            s = t * chunk
+            e = min(s + chunk, t_len)
+            for i in range(s, e):
+                q = tile_start + i
+                q_tid[i] = np.int16(-1)
+                if not is_scalar and not (radii[q] >= np.float32(0.0)):
+                    counts[q] = np.int32(-1)
+                    continue
+                cid = (
+                    _route_steps(np.int32(1), queries, q, sa, sv, top_d, dim_tag)
+                    - n_top
+                )
+                counts[q] = cid
+                t_hist[t, cid] += np.int32(1)
+
+        acc = np.int32(0)
+        top_off[0] = np.int32(0)
+        max_tc = np.int32(0)
+        for c in range(n_top):
+            c_start = acc
+            for t in range(n_threads):
+                t_write[t, c] = acc
+                acc += t_hist[t, c]
+            top_off[c + 1] = acc
+            c_len = acc - c_start
+            if c_len > max_tc:
+                max_tc = c_len
+
+        tc_cursor = np.empty(1, dtype=np.int32)
+        tc_cursor[0] = np.int32(0)
+        if max_tc > (t_len >> 3):
+            # Severe OOD / border-cell pile-up: direct per-query work-stealing.
+            n_blk = (t_len + _CELL_BLOCK_RAD - 1) // _CELL_BLOCK_RAD
+            for tid in prange(n_threads):
+                sn = s_nodes[tid]
+                sl = s_lvls[tid]
+                t_ids = t_buf_ids[tid]
+                t_d2 = t_buf_d2[tid] if write_d2 else t_buf_d2[0]
+                ld2 = t_local[tid]
+                slo = st_lo_all[tid]
+                shi = st_hi_all[tid]
+                sdp = st_dp_all[tid]
+                kbuf = kbuf_all[tid]
+                aux = aux_all[tid]
+                bbuf = bbuf_all[tid]
+                hist = hist_all[tid]
+                off = off_all[tid]
+                w = np.int64(0)
+                for _ in range(n_blk):
+                    b = _atomic_add_i32(tc_cursor, np.int32(1))
+                    if b >= n_blk:
+                        break
+                    b0 = b * _CELL_BLOCK_RAD
+                    b1 = min(b0 + _CELL_BLOCK_RAD, t_len)
+                    for i in range(b0, b1):
+                        q = tile_start + i
+                        if counts[q] < 0:
+                            counts[q] = np.int32(0)
+                            continue
+                        rq = r32_s if is_scalar else radii[q]
+                        cnt_q = _count_one(
+                            queries,
+                            q,
+                            points,
+                            boxes,
+                            sa,
+                            sv,
+                            n,
+                            d,
+                            boxed,
+                            buckets,
+                            bd,
+                            ld,
+                            rq,
+                            sn,
+                            sl,
+                            dim_tag,
+                        )
+                        counts[q] = cnt_q
+                        c64 = np.int64(cnt_q)
+                        if c64 <= 0:
+                            continue
+                        if w + c64 > t_cap or (
+                            need_local and c64 > _CELL_BLK_STAGE_CAP
+                        ):
+                            overflow_q[q] = np.uint8(1)
+                            continue
+                        _fill_one(
+                            queries,
+                            q,
+                            points,
+                            ids,
+                            boxes,
+                            sa,
+                            sv,
+                            n,
+                            d,
+                            boxed,
+                            buckets,
+                            bd,
+                            ld,
+                            rq,
+                            w,
+                            w + c64,
+                            sn,
+                            sl,
+                            ld2,
+                            t_ids,
+                            t_d2,
+                            write_d2,
+                            fill_ord,
+                            dim_tag,
+                        )
+                        if order == ORDER_DISTANCE and c64 > 1:
+                            if write_d2:
+                                _sort_row_dist_fast(
+                                    t_ids,
+                                    t_d2,
+                                    w,
+                                    w,
+                                    c64,
+                                    True,
+                                    kbuf,
+                                    aux,
+                                    bbuf,
+                                    hist,
+                                    off,
+                                    slo,
+                                    shi,
+                                    sdp,
+                                )
+                            else:
+                                _sort_row_dist_fast(
+                                    t_ids,
+                                    ld2,
+                                    w,
+                                    np.int64(0),
+                                    c64,
+                                    False,
+                                    kbuf,
+                                    aux,
+                                    bbuf,
+                                    hist,
+                                    off,
+                                    slo,
+                                    shi,
+                                    sdp,
+                                )
+                        q_tid[i] = np.int16(tid)
+                        q_off[i] = w
+                        w += c64
+            return
+
+        for t in prange(n_threads):
+            s = t * chunk
+            e = min(s + chunk, t_len)
+            for i in range(s, e):
+                q = tile_start + i
+                cid = counts[q]
+                if cid >= 0:
+                    pos = t_write[t, cid]
+                    t_write[t, cid] = pos + np.int32(1)
+                    t_order[pos] = np.int32(q)
+                counts[q] = np.int32(0)
+
+        for tid in prange(n_threads):
+            sn = s_nodes[tid]
+            sl = s_lvls[tid]
+            b_q = b_q_all[tid]
+            b_r2 = b_r2_all[tid]
+            cnt_b = b_cnt_all[tid]
+            roff_b = b_roff_all[tid]
+            cur_b = b_cur_all[tid]
+            loff_b = b_loff_all[tid]
+            b_lo = b_lo_all[tid]
+            b_hi = b_hi_all[tid]
+            lp = lp_all[tid]
+            d2t = d2t_all[tid]
+            qb_d2 = qb_d2_all[tid]
+            blk_j = blk_j_all[tid]
+            blk_id = blk_id_all[tid]
+            blk_d2 = blk_d2_all[tid]
+            ld2 = t_local[tid]
+            slo = st_lo_all[tid]
+            shi = st_hi_all[tid]
+            sdp = st_dp_all[tid]
+            kbuf = kbuf_all[tid]
+            aux = aux_all[tid]
+            bbuf = bbuf_all[tid]
+            hist = hist_all[tid]
+            off = off_all[tid]
+            sh = sub_hist[tid]
+            so = sub_off[tid]
+            ls = loc_sub[tid]
+            lo = loc_ord[tid]
+            t_ids = t_buf_ids[tid]
+            t_d2 = t_buf_d2[tid] if write_d2 else t_buf_d2[0]
+            w = np.int64(0)
+
+            for _ in range(n_top):
+                tc = _atomic_add_i32(tc_cursor, np.int32(1))
+                if tc >= n_top:
+                    break
+                tc0 = top_off[tc]
+                tc1 = top_off[tc + 1]
+                if tc0 >= tc1:
+                    continue
+                base_node = n_top + np.int32(tc)
+                seg_s = tc0
+                while seg_s < tc1:
+                    seg_e = min(seg_s + _CELL_MAX_TOP_CAP, tc1)
+                    seg_len = seg_e - seg_s
+                    for sc in range(n_sub):
+                        sh[sc] = np.int32(0)
+                    sub_base = base_node << np.int32(sub_d)
+                    for i in range(seg_len):
+                        q = t_order[seg_s + i]
+                        sc = (
+                            _route_steps(base_node, queries, q, sa, sv, sub_d, dim_tag)
+                            - sub_base
+                        )
+                        ls[i] = np.uint8(sc)
+                        sh[sc] += np.int32(1)
+                    sacc = np.int32(0)
+                    so[0] = np.int32(0)
+                    for sc in range(n_sub):
+                        cnt_sc = sh[sc]
+                        sh[sc] = sacc
+                        sacc += cnt_sc
+                        so[sc + 1] = sacc
+                    for i in range(seg_len):
+                        sc = int(ls[i])
+                        pos = sh[sc]
+                        sh[sc] = pos + np.int32(1)
+                        lo[pos] = t_order[seg_s + i]
+
+                    for sc in range(n_sub):
+                        c0 = so[sc]
+                        c1 = so[sc + 1]
+                        if c0 >= c1:
+                            continue
+                        own_node = sub_base + np.int32(sc)
+                        p = c0
+                        while p < c1:
+                            p_end = min(p + _CELL_BLOCK_RAD, c1)
+                            m_blk = p_end - p
+                            for ax in range(d):
+                                b_lo[ax] = np.float32(np.inf)
+                                b_hi[ax] = np.float32(-np.inf)
+                            r_max = r32_s if is_scalar else np.float32(0.0)
+                            r_min = r32_s if is_scalar else np.float32(np.inf)
+                            for j in range(m_blk):
+                                q = lo[p + j]
+                                cnt_b[j] = np.int32(0)
+                                for ax in range(d):
+                                    v = queries[q, ax]
+                                    b_q[ax, j] = v
+                                    if v < b_lo[ax]:
+                                        b_lo[ax] = v
+                                    if v > b_hi[ax]:
+                                        b_hi[ax] = v
+                                if not is_scalar:
+                                    rq = np.float32(radii[q])
+                                    b_r2[j] = rq * rq
+                                    if rq > r_max:
+                                        r_max = rq
+                                    if rq < r_min:
+                                        r_min = rq
+
+                            if (
+                                not is_scalar and r_max > np.float32(2.0) * r_min
+                            ) or _cell_is_outlier(
+                                boxes, own_node, b_lo, b_hi, r_max, d
+                            ):
+                                for j in range(m_blk):
+                                    q = lo[p + j]
+                                    rq = r32_s if is_scalar else radii[q]
+                                    cnt_q = _count_one(
+                                        queries,
+                                        q,
+                                        points,
+                                        boxes,
+                                        sa,
+                                        sv,
+                                        n,
+                                        d,
+                                        boxed,
+                                        buckets,
+                                        bd,
+                                        ld,
+                                        rq,
+                                        sn,
+                                        sl,
+                                        dim_tag,
+                                    )
+                                    counts[q] = cnt_q
+                                    c64 = np.int64(cnt_q)
+                                    if c64 <= 0:
+                                        continue
+                                    if w + c64 > t_cap or (
+                                        need_local and c64 > _CELL_BLK_STAGE_CAP
+                                    ):
+                                        overflow_q[q] = np.uint8(1)
+                                        continue
+                                    _fill_one(
+                                        queries,
+                                        q,
+                                        points,
+                                        ids,
+                                        boxes,
+                                        sa,
+                                        sv,
+                                        n,
+                                        d,
+                                        boxed,
+                                        buckets,
+                                        bd,
+                                        ld,
+                                        rq,
+                                        w,
+                                        w + c64,
+                                        sn,
+                                        sl,
+                                        ld2,
+                                        t_ids,
+                                        t_d2,
+                                        write_d2,
+                                        fill_ord,
+                                        dim_tag,
+                                    )
+                                    if order == ORDER_DISTANCE and c64 > 1:
+                                        if write_d2:
+                                            _sort_row_dist_fast(
+                                                t_ids,
+                                                t_d2,
+                                                w,
+                                                w,
+                                                c64,
+                                                True,
+                                                kbuf,
+                                                aux,
+                                                bbuf,
+                                                hist,
+                                                off,
+                                                slo,
+                                                shi,
+                                                sdp,
+                                            )
+                                        else:
+                                            _sort_row_dist_fast(
+                                                t_ids,
+                                                ld2,
+                                                w,
+                                                np.int64(0),
+                                                c64,
+                                                False,
+                                                kbuf,
+                                                aux,
+                                                bbuf,
+                                                hist,
+                                                off,
+                                                slo,
+                                                shi,
+                                                sdp,
+                                            )
+                                    q_tid[q - tile_start] = np.int16(tid)
+                                    q_off[q - tile_start] = w
+                                    w += c64
+                                p = p_end
+                                continue
+
+                            r2_max = r2_s if is_scalar else (r_max * r_max)
+                            b_len = np.int32(0)
+                            blk_ovf = False
+                            sn[0] = np.int32(1)
+                            top = 1
+                            while top > 0:
+                                top -= 1
+                                node = sn[top]
+                                if (
+                                    _box_cell_min_d2(boxes, node, b_lo, b_hi, dim_tag)
+                                    > r2_max
+                                ):
+                                    continue
+                                if node >= leaves:
+                                    leaf = np.int64(node - leaves)
+                                    s0 = leaf_start(leaf, n, ld)
+                                    s1 = leaf_start(leaf + np.int64(1), n, ld)
+                                    llen = int(s1 - s0)
+                                    _q_box_min_d2_block(
+                                        boxes, node, b_q, m_blk, qb_d2, dim_tag
+                                    )
+                                    loaded = False
+                                    for j in range(m_blk):
+                                        rq2 = r2_s if is_scalar else b_r2[j]
+                                        if qb_d2[j] > rq2:
+                                            continue
+                                        if not loaded:
+                                            _load_leaf_soa(
+                                                points, s0, llen, lp, dim_tag
+                                            )
+                                            loaded = True
+                                        any_h = _eval_leaf_d2_avx2(
+                                            lp, llen, b_q, j, rq2, d2t, dim_tag
+                                        )
+                                        if any_h != 0:
+                                            for u in range(llen):
+                                                dv = d2t[u]
+                                                if dv <= rq2:
+                                                    cnt_b[j] += np.int32(1)
+                                                    if not blk_ovf:
+                                                        if b_len < _CELL_BLK_STAGE_CAP:
+                                                            blk_j[b_len] = np.uint8(j)
+                                                            blk_id[b_len] = ids[s0 + u]
+                                                            if need_d2:
+                                                                blk_d2[b_len] = dv
+                                                            b_len += np.int32(1)
+                                                        else:
+                                                            blk_ovf = True
+                                else:
+                                    left = node << np.int32(1)
+                                    sn[top] = left + np.int32(1)
+                                    top += 1
+                                    sn[top] = left
+                                    top += 1
+
+                            b64 = np.int64(b_len)
+                            for j in range(m_blk):
+                                counts[lo[p + j]] = cnt_b[j]
+                            if blk_ovf or w + b64 > t_cap:
+                                for j in range(m_blk):
+                                    if cnt_b[j] > 0:
+                                        overflow_q[lo[p + j]] = np.uint8(1)
+                            elif b64 > 0:
+                                loc_acc = np.int64(0)
+                                for j in range(m_blk):
+                                    loff_b[j] = loc_acc
+                                    roff_b[j] = w + loc_acc
+                                    cur_b[j] = w + loc_acc
+                                    loc_acc += np.int64(cnt_b[j])
+                                for idx in range(b_len):
+                                    jj = int(blk_j[idx])
+                                    pos = cur_b[jj]
+                                    cur_b[jj] = pos + np.int64(1)
+                                    t_ids[pos] = blk_id[idx]
+                                    if write_d2:
+                                        t_d2[pos] = blk_d2[idx]
+                                    elif need_local:
+                                        ld2[pos - w] = blk_d2[idx]
+                                _cell_fill_sort_rows(
+                                    m_blk,
+                                    roff_b,
+                                    cur_b,
+                                    loff_b,
+                                    t_ids,
+                                    t_d2,
+                                    ld2,
+                                    kbuf,
+                                    aux,
+                                    bbuf,
+                                    hist,
+                                    off,
+                                    slo,
+                                    shi,
+                                    sdp,
+                                    order,
+                                    write_d2,
+                                )
+                                for j in range(m_blk):
+                                    if cnt_b[j] > 0:
+                                        qi = lo[p + j] - tile_start
+                                        q_tid[qi] = np.int16(tid)
+                                        q_off[qi] = roff_b[j]
+                                w += b64
+                            p = p_end
+                    seg_s = seg_e
+
+    return _compile_cached(
+        _run_cell_collect_tile,
+        f"d{dim_tag}_s{int(is_scalar)}_o{order}_w{int(write_d2)}",
+        parallel=True,
+    )
+
+
 @cache
 def _make_cell_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool):
     """Return cached 2-level L2-local cell-batched exact k-NN kernel."""
@@ -4118,6 +4841,8 @@ def _make_cell_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool):
     def _run_cell_knn(queries, points, ids, boxes, sa, sv, k, n_threads, tile_size):
         n_q = queries.shape[0]
         n = points.shape[0]
+        d = dim_tag if dim_tag != 0 else points.shape[1]
+        pad_m = (d + 15) & ~15
         ld = leaf_depth(n)
         bd = bucket_depth(n)
         boxed = np.int32(2 << ld)
@@ -4145,22 +4870,24 @@ def _make_cell_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool):
         loc_ord = np.empty((n_threads, _CELL_MAX_TOP_CAP), dtype=np.int32)
 
         blk_sz = _CELL_BLOCK_RAD if is_k1 else _CELL_BLOCK_KNN
-        b_q_all = np.empty((n_threads, dim_tag, blk_sz + 64), dtype=np.float32)
+        b_q_all = np.empty((n_threads, d, blk_sz + 64), dtype=np.float32)
         b_cull_all = np.empty((n_threads, blk_sz + 64), dtype=np.float32)
         b_row_all = np.empty((n_threads, blk_sz + 64), dtype=np.int32)
         b_keys_all = np.empty(
             (n_threads, 1 if is_k1 else blk_sz, 1 if is_k1 else k), dtype=np.int64
         )
-        b_lo_all = np.empty((n_threads, 16), dtype=np.float32)
-        b_hi_all = np.empty((n_threads, 16), dtype=np.float32)
-        lp_all = np.empty((n_threads, dim_tag, 128), dtype=np.float32)
+        b_lo_all = np.empty((n_threads, pad_m), dtype=np.float32)
+        b_hi_all = np.empty((n_threads, pad_m), dtype=np.float32)
+        lp_all = np.empty((n_threads, d, _LEAF_SOA_STRIDE), dtype=np.float32)
         d2t_all = np.empty((n_threads, 128), dtype=np.float32)
+        qb_d2_all = np.empty((n_threads, blk_sz + 64), dtype=np.float32)
 
         k64 = np.int64(k)
         empty = _encode_key(np.float32(math.inf), np.int32(-1))
         z0 = np.float32(0.0)
 
-        tc_cursor = np.zeros(1, dtype=np.int32)
+        tc_cursor = np.empty(1, dtype=np.int32)
+        tc_cursor[0] = np.int32(0)
         for tile_start in range(0, n_q, tile_size):
             t_len = min(tile_size, n_q - tile_start)
             chunk = (t_len + n_threads - 1) // n_threads
@@ -4215,7 +4942,7 @@ def _make_cell_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool):
                                     sa,
                                     sv,
                                     n,
-                                    dim_tag,
+                                    d,
                                     boxed,
                                     buckets,
                                     bd,
@@ -4237,7 +4964,7 @@ def _make_cell_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool):
                                     sa,
                                     sv,
                                     n,
-                                    dim_tag,
+                                    d,
                                     boxed,
                                     buckets,
                                     bd,
@@ -4275,6 +5002,7 @@ def _make_cell_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool):
                 b_hi = b_hi_all[tid]
                 lp = lp_all[tid]
                 d2t = d2t_all[tid]
+                qb_d2 = qb_d2_all[tid]
                 sh = sub_hist[tid]
                 so = sub_off[tid]
                 ls = loc_sub[tid]
@@ -4333,12 +5061,12 @@ def _make_cell_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool):
                             while p < c1:
                                 p_end = min(p + blk_sz, c1)
                                 m_blk = p_end - p
-                                for ax in range(dim_tag):
+                                for ax in range(d):
                                     b_lo[ax] = np.float32(np.inf)
                                     b_hi[ax] = np.float32(-np.inf)
                                 for j in range(m_blk):
                                     q = lo[p + j]
-                                    for ax in range(dim_tag):
+                                    for ax in range(d):
                                         v = queries[q, ax]
                                         b_q[ax, j] = v
                                         if v < b_lo[ax]:
@@ -4347,9 +5075,7 @@ def _make_cell_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool):
                                             b_hi[ax] = v
 
                                 # Guard against far outlier queries stretching B_C.
-                                if _cell_is_outlier(
-                                    boxes, own_node, b_lo, b_hi, z0, dim_tag
-                                ):
+                                if _cell_is_outlier(boxes, own_node, b_lo, b_hi, z0, d):
                                     for j in range(m_blk):
                                         q = lo[p + j]
                                         if is_k1:
@@ -4362,7 +5088,7 @@ def _make_cell_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool):
                                                 sa,
                                                 sv,
                                                 n,
-                                                dim_tag,
+                                                d,
                                                 boxed,
                                                 buckets,
                                                 bd,
@@ -4384,7 +5110,7 @@ def _make_cell_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool):
                                                 sa,
                                                 sv,
                                                 n,
-                                                dim_tag,
+                                                d,
                                                 boxed,
                                                 buckets,
                                                 bd,
@@ -4495,14 +5221,14 @@ def _make_cell_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool):
                                     ls0 = leaf_start(leaf, n, ld)
                                     ls1 = leaf_start(leaf + np.int64(1), n, ld)
                                     llen = int(ls1 - ls0)
+                                    _q_box_min_d2_block(
+                                        boxes, node, b_q, m_blk, qb_d2, dim_tag
+                                    )
                                     loaded = False
                                     new_cc = z0
                                     for j in range(m_blk):
                                         cull = cull_b[j]
-                                        if (
-                                            _q_box_min_d2(boxes, node, b_q, j, dim_tag)
-                                            <= cull
-                                        ):
+                                        if qb_d2[j] <= cull:
                                             if not loaded:
                                                 _load_leaf_soa(
                                                     points, ls0, llen, lp, dim_tag
@@ -4630,7 +5356,8 @@ def _make_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool, parallel: bool)
                                 dim_tag,
                             )
                     return out_dist, out_idx, out_cnt
-                cursor = np.zeros(1, dtype=np.int32)
+                cursor = np.empty(1, dtype=np.int32)
+                cursor[0] = np.int32(0)
                 for tid in prange(n_threads):
                     sn = s_nodes[tid]
                     sd = s_dists[tid]
@@ -4709,7 +5436,8 @@ def _make_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool, parallel: bool)
                             dim_tag,
                         )
                 return out_dist, out_idx, out_cnt
-            cursor = np.zeros(1, dtype=np.int32)
+            cursor = np.empty(1, dtype=np.int32)
+            cursor[0] = np.int32(0)
             for tid in prange(n_threads):
                 sn = s_nodes[tid]
                 sd = s_dists[tid]
@@ -4854,7 +5582,8 @@ def _make_count_runner(dim_tag: int, is_scalar: bool, parallel: bool):
                             dim_tag,
                         )
                 return counts
-            cursor = np.zeros(1, dtype=np.int32)
+            cursor = np.empty(1, dtype=np.int32)
+            cursor[0] = np.int32(0)
             for tid in prange(n_threads):
                 sn = s_nodes[tid]
                 sl = s_lvls[tid]
@@ -5063,7 +5792,8 @@ def _make_fill_runner(
                                         sdp,
                                     )
                 return
-            cursor = np.zeros(1, dtype=np.int32)
+            cursor = np.empty(1, dtype=np.int32)
+            cursor[0] = np.int32(0)
             for tid in prange(n_threads):
                 sn = s_nodes[tid]
                 sl = s_lvls[tid]
@@ -5318,7 +6048,8 @@ def _make_collect_runner(
             hist_all = np.empty((n_threads, 96 if need_pack else 1), dtype=np.int32)
             off_all = np.empty((n_threads, 96 if need_pack else 1), dtype=np.int32)
             r32 = np.float32(radii) if is_scalar else np.float32(0.0)
-            cursor = np.zeros(1, dtype=np.int32)
+            cursor = np.empty(1, dtype=np.int32)
+            cursor[0] = np.int32(0)
             n_workers = n_threads if n_threads < nc else nc
             for tid in prange(n_workers):
                 sn = s_nodes[tid]
@@ -5592,8 +6323,13 @@ def _radius_parallel_cutoff(m, *, is_rows=False):
 
 
 def _dim_key(m):
-    """Return specialized dimension key (2, 3, 6) or 0 for generic."""
-    return m if m in (2, 3, 6) else 0
+    """Return compile-time dimension key for ``m <= 8``, or ``0`` for generic."""
+    return m if 1 <= m <= 8 else 0
+
+
+def _cell_min_queries(m):
+    """Return query-count threshold above which cell-batched traversal runs."""
+    return _CELL_MIN_QUERIES if m <= 3 else _CELL_MIN_QUERIES_HIGH_D
 
 
 def _order_code(order):
@@ -5624,8 +6360,8 @@ def query_cpu(
     parallel = n_q >= _knn_parallel_cutoff(k_int, m) and n_threads > 1
 
     if (
-        dk != 0
-        and n_q >= _CELL_MIN_QUERIES
+        m <= _CELL_MAX_DIM
+        and n_q >= _cell_min_queries(m)
         and 1 <= k_int <= _CELL_KNN_MAX_K
         and bound_f == math.inf
         and leaf_depth(n) >= 6
@@ -5671,7 +6407,7 @@ def radius_counts_cpu(points, boxes, split_axes, split_values, queries, radii):
     parallel = n_q >= _radius_parallel_cutoff(m, is_rows=False) and n_threads > 1
     is_scalar = isinstance(radii, float)
 
-    if dk != 0 and n_q >= _CELL_MIN_QUERIES and leaf_depth(n) >= 6:
+    if m <= _CELL_MAX_DIM and n_q >= _cell_min_queries(m) and leaf_depth(n) >= 6:
         tile_size = min(n_q, _CELL_TILE_COUNT)
         runner = _make_cell_count_runner(dk, is_scalar)
         return runner(
@@ -5705,10 +6441,10 @@ def radius_rows_cpu(
 ):
     """Run radius search on CPU and return CSR ``(offsets, ids, d2, counts)``.
 
-    For 2D/3D/6D parallel batches (``n_q >= 4096``), uses 2-pass L2-local
-    cell-batched count + candidate-buffered fill for both maximum throughput
-    and exact ``1.0x`` output RSS. For generic high dimensions or smaller
-    batches, uses the sample-sized 1-pass in-place compaction path.
+    For batches above :func:`_cell_min_queries` (``m <= 128``), uses 2-pass
+    L2-local cell-batched count + SIMD leaf fill for both maximum throughput
+    and exact ``1.0x`` output RSS. For very high dimensions (``m > 128``) or
+    smaller batches, uses the sample-sized 1-pass in-place compaction path.
     """
     n_q = queries.shape[0]
     if n_q == 0:
@@ -5726,8 +6462,132 @@ def radius_rows_cpu(
     wd2 = bool(distances)
     is_scalar = isinstance(radii, float)
 
-    # 2-pass L2-local cell-batched path (faster AND exact 1.0x output RSS!)
-    if dk != 0 and n_q >= _CELL_MIN_QUERIES and leaf_depth(n) >= 6:
+    # Cell-batched path for all dimensions m <= 128
+    if m <= _CELL_MAX_DIM and n_q >= _cell_min_queries(m) and leaf_depth(n) >= 6:
+        # For non-2D/3D (where tree traversal dominates), try tiled 1-pass
+        # cell-batched collection so we walk the high-D tree once instead of twice.
+        if dk not in (2, 3):
+            step = max(1, n_q // 128)
+            sample_q = np.ascontiguousarray(queries[::step])
+            sample_r = radii if is_scalar else np.ascontiguousarray(radii[::step])
+            cnt_ser = _make_count_runner(dk, is_scalar, False)
+            sample_cnt = cnt_ser(
+                sample_q, points, boxes, split_axes, split_values, sample_r, 1, 1
+            )
+            mean_hits = float(sample_cnt.sum()) / float(sample_cnt.shape[0])
+            max_est = _ONEPASS_MAX_ESTIMATE // 2 if wd2 else _ONEPASS_MAX_ESTIMATE
+            if mean_hits <= 256.0 and mean_hits * n_q <= max_est:
+                tile_edge_cap = _CELL_1PASS_TILE_EDGES // (2 if wd2 else 1)
+                est_tile = int(tile_edge_cap / max(mean_hits, 1.0))
+                tile_size = min(n_q, max(65_536, min(262_144, est_tile)))
+                out_cap = max(4096, int(mean_hits * n_q * 1.15 + 4.0 * n_q))
+                out_ids = np.empty(out_cap, dtype=np.int32)
+                out_d2 = np.empty(out_cap, dtype=np.float32) if wd2 else _EMPTY_F32_1D
+                t_cap = max(
+                    4096,
+                    int((tile_size / n_threads) * max(mean_hits * 1.8 + 16.0, 32.0)),
+                )
+                t_buf_ids = np.empty((n_threads, t_cap), dtype=np.int32)
+                t_buf_d2 = (
+                    np.empty((n_threads, t_cap), dtype=np.float32)
+                    if wd2
+                    else _EMPTY_F32_2D
+                )
+                q_tid = np.empty(tile_size, dtype=np.int16)
+                q_off = np.empty(tile_size, dtype=np.int64)
+                counts = np.zeros(n_q, dtype=np.int32)
+                offsets = np.zeros(n_q + 1, dtype=np.int64)
+                overflow_q = np.zeros(n_q, dtype=np.uint8)
+                collector = _make_cell_collect_tile_runner(dk, is_scalar, code, wd2)
+                total = 0
+                for tile_start in range(0, n_q, tile_size):
+                    t_len = min(tile_size, n_q - tile_start)
+                    collector(
+                        queries,
+                        points,
+                        ids,
+                        boxes,
+                        split_axes,
+                        split_values,
+                        radii,
+                        tile_start,
+                        t_len,
+                        counts,
+                        q_tid,
+                        q_off,
+                        overflow_q,
+                        t_buf_ids,
+                        t_buf_d2,
+                        n_threads,
+                    )
+                    new_total = int(
+                        _prefix_sum_tile_offsets(
+                            counts, offsets, tile_start, t_len, total
+                        )
+                    )
+                    if new_total < 0:
+                        msg = (
+                            f"radius search returned more than "
+                            f"{_OFFSET_MAX - 1} matches"
+                        )
+                        raise OverflowError(msg)
+                    if new_total > out_ids.shape[0]:
+                        new_cap = max(new_total, int(out_ids.shape[0] * 1.5) + 4096)
+                        grown_ids = np.empty(new_cap, dtype=np.int32)
+                        if total > 0:
+                            grown_ids[:total] = out_ids[:total]
+                        out_ids = grown_ids
+                        if wd2:
+                            grown_d2 = np.empty(new_cap, dtype=np.float32)
+                            if total > 0:
+                                grown_d2[:total] = out_d2[:total]
+                            out_d2 = grown_d2
+                    if new_total > total:
+                        _copy_tile_collected_par(
+                            tile_start,
+                            t_len,
+                            counts,
+                            offsets,
+                            q_tid,
+                            q_off,
+                            t_buf_ids,
+                            t_buf_d2,
+                            out_ids,
+                            out_d2,
+                            wd2,
+                        )
+                    total = new_total
+                del t_buf_ids, t_buf_d2, q_tid, q_off
+                out_ids.resize(total, refcheck=False)
+                if wd2:
+                    out_d2.resize(total, refcheck=False)
+                if total > 0 and _any_overflow(overflow_q):
+                    max_row = (
+                        int(_max_row_len(offsets))
+                        if (not wd2 and code == ORDER_DISTANCE)
+                        else 1
+                    )
+                    refiller = _make_cell_overflow_refill_runner(
+                        dk, is_scalar, code, wd2
+                    )
+                    refiller(
+                        queries,
+                        points,
+                        ids,
+                        boxes,
+                        split_axes,
+                        split_values,
+                        radii,
+                        offsets,
+                        overflow_q,
+                        out_ids,
+                        out_d2,
+                        n_threads,
+                        max_row,
+                    )
+                return offsets, out_ids, (out_d2 if wd2 else None), counts
+
+        # 2-pass L2-local cell-batched path (2D/3D and dense high-D exact 1.0x RSS)
         tile_cnt = min(n_q, _CELL_TILE_FILL)
         cnt_runner = _make_cell_count_runner(dk, is_scalar)
         counts = cnt_runner(

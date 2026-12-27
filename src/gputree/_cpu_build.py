@@ -151,63 +151,18 @@ def _widest_axis_inplace(pts, start, stop, m, dim_tag):
 @overload(_swap_row, prefer_literal=True)
 def _ol_swap_row(pts, ids, i, j, m, dim_tag):
     d = dim_tag.literal_value if isinstance(dim_tag, types.IntegerLiteral) else 0
-    if d == 3:
+    if d > 0:
 
-        def impl3(pts, ids, i, j, m, dim_tag):
+        def impl_d(pts, ids, i, j, m, dim_tag):
             ti = ids[i]
             ids[i] = ids[j]
             ids[j] = ti
-            p0 = pts[i, 0]
-            p1 = pts[i, 1]
-            p2 = pts[i, 2]
-            pts[i, 0] = pts[j, 0]
-            pts[i, 1] = pts[j, 1]
-            pts[i, 2] = pts[j, 2]
-            pts[j, 0] = p0
-            pts[j, 1] = p1
-            pts[j, 2] = p2
+            for ax in range(d):
+                tv = pts[i, ax]
+                pts[i, ax] = pts[j, ax]
+                pts[j, ax] = tv
 
-        return impl3
-    if d == 2:
-
-        def impl2(pts, ids, i, j, m, dim_tag):
-            ti = ids[i]
-            ids[i] = ids[j]
-            ids[j] = ti
-            p0 = pts[i, 0]
-            p1 = pts[i, 1]
-            pts[i, 0] = pts[j, 0]
-            pts[i, 1] = pts[j, 1]
-            pts[j, 0] = p0
-            pts[j, 1] = p1
-
-        return impl2
-    if d == 6:
-
-        def impl6(pts, ids, i, j, m, dim_tag):
-            ti = ids[i]
-            ids[i] = ids[j]
-            ids[j] = ti
-            p0 = pts[i, 0]
-            p1 = pts[i, 1]
-            p2 = pts[i, 2]
-            p3 = pts[i, 3]
-            p4 = pts[i, 4]
-            p5 = pts[i, 5]
-            pts[i, 0] = pts[j, 0]
-            pts[i, 1] = pts[j, 1]
-            pts[i, 2] = pts[j, 2]
-            pts[i, 3] = pts[j, 3]
-            pts[i, 4] = pts[j, 4]
-            pts[i, 5] = pts[j, 5]
-            pts[j, 0] = p0
-            pts[j, 1] = p1
-            pts[j, 2] = p2
-            pts[j, 3] = p3
-            pts[j, 4] = p4
-            pts[j, 5] = p5
-
-        return impl6
+        return impl_d
 
     def implg(pts, ids, i, j, m, dim_tag):
         ti = ids[i]
@@ -270,77 +225,39 @@ def _ol_compute_bbox_inplace(pts, start, stop, m, boxes, node, dim_tag):
             boxes[node, 1, 1] = hi1
 
         return impl2
-    if d == 6:
+    if d > 0:
 
-        def impl6(pts, start, stop, m, boxes, node, dim_tag):
+        def impl_d(pts, start, stop, m, boxes, node, dim_tag):
             if start >= stop:
                 return
-            lo0 = hi0 = pts[start, 0]
-            lo1 = hi1 = pts[start, 1]
-            lo2 = hi2 = pts[start, 2]
-            lo3 = hi3 = pts[start, 3]
-            lo4 = hi4 = pts[start, 4]
-            lo5 = hi5 = pts[start, 5]
+            for ax in range(d):
+                v = pts[start, ax]
+                boxes[node, 0, ax] = v
+                boxes[node, 1, ax] = v
             for i in range(start + 1, stop):
-                v0 = pts[i, 0]
-                v1 = pts[i, 1]
-                v2 = pts[i, 2]
-                v3 = pts[i, 3]
-                v4 = pts[i, 4]
-                v5 = pts[i, 5]
-                if v0 < lo0:
-                    lo0 = v0
-                elif v0 > hi0:
-                    hi0 = v0
-                if v1 < lo1:
-                    lo1 = v1
-                elif v1 > hi1:
-                    hi1 = v1
-                if v2 < lo2:
-                    lo2 = v2
-                elif v2 > hi2:
-                    hi2 = v2
-                if v3 < lo3:
-                    lo3 = v3
-                elif v3 > hi3:
-                    hi3 = v3
-                if v4 < lo4:
-                    lo4 = v4
-                elif v4 > hi4:
-                    hi4 = v4
-                if v5 < lo5:
-                    lo5 = v5
-                elif v5 > hi5:
-                    hi5 = v5
-            boxes[node, 0, 0] = lo0
-            boxes[node, 1, 0] = hi0
-            boxes[node, 0, 1] = lo1
-            boxes[node, 1, 1] = hi1
-            boxes[node, 0, 2] = lo2
-            boxes[node, 1, 2] = hi2
-            boxes[node, 0, 3] = lo3
-            boxes[node, 1, 3] = hi3
-            boxes[node, 0, 4] = lo4
-            boxes[node, 1, 4] = hi4
-            boxes[node, 0, 5] = lo5
-            boxes[node, 1, 5] = hi5
+                for ax in range(d):
+                    v = pts[i, ax]
+                    lo = boxes[node, 0, ax]
+                    hi = boxes[node, 1, ax]
+                    boxes[node, 0, ax] = v if v < lo else lo
+                    boxes[node, 1, ax] = v if v > hi else hi
 
-        return impl6
+        return impl_d
 
     def implg(pts, start, stop, m, boxes, node, dim_tag):
         if start >= stop:
             return
         for ax in range(m):
-            lo = pts[start, ax]
-            hi = lo
-            for i in range(start + 1, stop):
+            v = pts[start, ax]
+            boxes[node, 0, ax] = v
+            boxes[node, 1, ax] = v
+        for i in range(start + 1, stop):
+            for ax in range(m):
                 v = pts[i, ax]
-                if v < lo:
-                    lo = v
-                if v > hi:
-                    hi = v
-            boxes[node, 0, ax] = lo
-            boxes[node, 1, ax] = hi
+                lo = boxes[node, 0, ax]
+                hi = boxes[node, 1, ax]
+                boxes[node, 0, ax] = v if v < lo else lo
+                boxes[node, 1, ax] = v if v > hi else hi
 
     return implg
 
@@ -1748,7 +1665,8 @@ def _make_subtree_runner(dim_tag: int, parallel: bool):
                 target_depth = 8
 
             n_passes = (target_depth - top_depth) + 1
-            cursor = np.zeros(1, dtype=np.int32)
+            cursor = np.empty(1, dtype=np.int32)
+            cursor[0] = np.int32(0)
             for pass_idx in range(n_passes):
                 cur_level = top_depth + pass_idx
                 stop_level = (
@@ -1890,8 +1808,8 @@ def unpack_boxes(boxes):
 
 
 def _dim_key(m):
-    """Return specialized dimension key (2, 3, 6) or 0 for generic."""
-    return m if m in (2, 3, 6) else 0
+    """Return compile-time dimension key for ``m <= 8``, or ``0`` for generic."""
+    return m if 1 <= m <= 8 else 0
 
 
 def build_tree_cpu(points):
