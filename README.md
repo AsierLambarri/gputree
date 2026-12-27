@@ -20,8 +20,8 @@
   and as device functions inside your own `@cuda.jit` kernels.
 - **Fast and memory-lean on GPU and CPU**: on an RTX 4060 + 24-thread CPU, with
   a million 3D points and a million queries (NumPy in and out):
-  - **`gpuKDTree`**: build **5.3 ms**, 16-NN **18.1 ms**, radius (~32 matches)
-    **34.6 ms** — **33× faster than scipy** and **16× faster than
+  - **`gpuKDTree`**: build **5.3 ms**, 16-NN **17.9 ms**, radius (~32 matches)
+    **34.3 ms** — **34× faster than scipy** and **20× faster than
     numba-kdtree** end to end (up to **49× faster than scipy** at 10M points),
     with a **1.8 ms** zero-Numba import, direct `cuLaunchKernel` dispatch,
     3-stream ring + `StagingRing` lookahead D2H pipelining, in-place 32-bit and
@@ -29,12 +29,12 @@
     dense distance-sorted CSR), and bounded CUDA/pinned memory pools keeping
     warm plain-Python GPU RSS down to **295–306 MB** (**-50 to -76 MB** vs
     `0.12.0`).
-  - **`cpuKDTree`**: build **22.6 ms** (**17.8 ms** isolated; **6.0× faster
-    than numba-kdtree**, up to **6.8×** at 10M points), 16-NN **91.4 ms**
-    (**3.1× faster**), radius **107 ms** (**5.0× faster**) — **4.3× faster than
-    numba-kdtree** and **8.7× faster than scipy** end to end on CPU alone, with
-    **1.3×–2.0× lower peak RSS** and **1.9×–4.6× faster** dense distance-sorted
-    radius ([details](#performance)).
+  - **`cpuKDTree`**: build **17.6 ms** (**7.4× faster than numba-kdtree**,
+    **14.0× faster than scipy**), 16-NN **86.3 ms** (**4.2× faster**), radius
+    **109 ms** (**6.3× faster**) — **5.5× faster than numba-kdtree** and
+    **9.1× faster than scipy** end to end on 3D (and **5.6× / 6.4×** on 6D,
+    scaling cleanly across general dimensions up to 20D+ with zero hardcoded
+    high-D paths; [details](#performance)).
 
 ## Contents
 
@@ -95,9 +95,9 @@ cpu_tree = tree.to_cpu()                                # zero-rebuild RAM <-> V
 
 ## Performance
 
-![gputree 0.13.0 benchmark comparison on RTX 4060 and 24-thread CPU](https://raw.githubusercontent.com/AsierLambarri/gputree/main/docs/assets/benchmark.png)
+![gputree 0.13.1 benchmark comparison on RTX 4060 and 24-thread CPU](https://raw.githubusercontent.com/AsierLambarri/gputree/main/docs/assets/benchmark.png)
 
-Warm medians on an NVIDIA GeForce RTX 4060 with a 24-thread CPU (`0.13.0`,
+Warm medians on an NVIDIA GeForce RTX 4060 with a 24-thread CPU (`0.13.1`,
 `numba-cuda-mlir 0.6.1` + CUDA 13); uniform float32 points, 1,048,576 random
 queries, `k = 16` and a radius holding about 32 matches per query. Build times
 include copying points to the GPU for `gpuKDTree`; query times include copying
@@ -111,31 +111,31 @@ methods). The ratio after a total is how many times longer it takes than
 
 | Points | Library | Build | k-NN, k = 16 | Radius | Total |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 100,000 × 3D | **gpuKDTree** | **0.86 ms** | **16.5 ms** | **30.2 ms** | **47.6 ms** |
-|  | **cpuKDTree (24T)** | **3.27 ms** | **87.2 ms** | **85.2 ms** | **176 ms (3.7×)** |
-|  | numba-kdtree (24T) | 9.80 ms | 203 ms | 428 ms | 641 ms (13×) |
-|  | scipy cKDTree (24T) | 16.8 ms | 153 ms | 1.24 s | 1.41 s (30×) |
-| 1,048,576 × 3D | **gpuKDTree** | **5.32 ms** | **18.1 ms** | **34.6 ms** | **58.1 ms** |
-|  | **cpuKDTree (24T)** | **22.6 ms** | **91.4 ms** | **107 ms** | **221 ms (3.8×)** |
-|  | numba-kdtree (24T) | 134 ms | 279 ms | 530 ms | 944 ms (16×) |
-|  | scipy cKDTree (24T) | 235 ms | 271 ms | 1.42 s | 1.93 s (33×) |
-| 10,000,000 × 3D | **gpuKDTree** | **60.6 ms** | **20.6 ms** | **41.9 ms** | **123 ms** |
-|  | **cpuKDTree (24T)** | **240 ms** | **148 ms** | **268 ms** | **657 ms (5.3×)** |
-|  | numba-kdtree (24T) | 1.63 s | 473 ms | 839 ms | 2.94 s (24×) |
-|  | scipy cKDTree (24T) | 3.93 s | 471 ms | 1.59 s | 5.99 s (49×) |
-| 1,048,576 × 6D | **gpuKDTree** | **9.07 ms** | **100 ms** | **194 ms** | **303 ms** |
-|  | **cpuKDTree (24T)** | **24.0 ms** | **722 ms** | **964 ms** | **1.71 s (5.6×)** |
-|  | numba-kdtree (24T) | 138 ms | 2.22 s | 4.37 s | 6.72 s (22×) |
-|  | scipy cKDTree (24T) | 289 ms | 2.63 s | 4.47 s | 7.39 s (24×) |
+| 100,000 × 3D | **gpuKDTree** | **0.86 ms** | **16.5 ms** | **30.1 ms** | **47.5 ms** |
+|  | **cpuKDTree (24T)** | **3.33 ms** | **88.2 ms** | **85.3 ms** | **177 ms (3.7×)** |
+|  | numba-kdtree (24T) | 9.97 ms | 199 ms | 385 ms | 595 ms (13×) |
+|  | scipy cKDTree (24T) | 17.0 ms | 156 ms | 1.24 s | 1.42 s (30×) |
+| 1,048,576 × 3D | **gpuKDTree** | **5.29 ms** | **17.9 ms** | **34.3 ms** | **57.5 ms** |
+|  | **cpuKDTree (24T)** | **17.6 ms** | **86.3 ms** | **109 ms** | **213 ms (3.7×)** |
+|  | numba-kdtree (24T) | 131 ms | 362 ms | 684 ms | 1.18 s (20×) |
+|  | scipy cKDTree (24T) | 247 ms | 267 ms | 1.42 s | 1.93 s (34×) |
+| 10,000,000 × 3D | **gpuKDTree** | **61.0 ms** | **21.4 ms** | **42.3 ms** | **125 ms** |
+|  | **cpuKDTree (24T)** | **245 ms** | **157 ms** | **275 ms** | **677 ms (5.4×)** |
+|  | numba-kdtree (24T) | 1.62 s | 474 ms | 786 ms | 2.88 s (23×) |
+|  | scipy cKDTree (24T) | 3.90 s | 469 ms | 1.72 s | 6.08 s (49×) |
+| 1,048,576 × 6D | **gpuKDTree** | **9.03 ms** | **98.7 ms** | **196 ms** | **304 ms** |
+|  | **cpuKDTree (24T)** | **23.3 ms** | **553 ms** | **550 ms** | **1.13 s (3.7×)** |
+|  | numba-kdtree (24T) | 137 ms | 2.15 s | 4.06 s | 6.35 s (21×) |
+|  | scipy cKDTree (24T) | 288 ms | 2.55 s | 4.37 s | 7.21 s (24×) |
 
 ### CPU-only comparison (`cpuKDTree` vs `numba-kdtree` and `scipy`)
 
-![gputree 0.13.0 cpuKDTree vs numba-kdtree and scipy cKDTree on 24 threads](https://raw.githubusercontent.com/AsierLambarri/gputree/main/docs/assets/benchmark_cpu.png)
+![gputree 0.13.1 cpuKDTree vs numba-kdtree and scipy cKDTree on 24 threads](https://raw.githubusercontent.com/AsierLambarri/gputree/main/docs/assets/benchmark_cpu.png)
 
 `cpuKDTree` beats both `numba-kdtree` and `scipy cKDTree` on every single
-operation across all four workloads (**3.0×–6.8×** faster builds, **2.3×–3.2×**
-faster k-NN, and **3.1×–5.0×** faster radius search than `numba-kdtree`;
-**4.3×–9.1×** faster end to end than `scipy`). Control parallelism globally
+operation across all four workloads (**3.0×–7.4×** faster builds, **2.3×–4.2×**
+faster k-NN, and **2.9×–7.4×** faster radius search than `numba-kdtree`;
+**6.4×–9.1×** faster end to end than `scipy`). Control parallelism globally
 with `numba.set_num_threads(n)` or `NUMBA_NUM_THREADS`.
 
 ### Against cudaKDTree (data on the GPU)
@@ -150,13 +150,13 @@ that a CSR result needs.
 
 | Points | Library | Build | k-NN, k = 16 | Radius | Total |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 100,000 × 3D | **gpuKDTree (device)** | **0.75 ms** | **14.7 ms** | **25.1 ms** | **40.5 ms** |
+| 100,000 × 3D | **gpuKDTree (device)** | **0.75 ms** | **14.6 ms** | **24.9 ms** | **40.3 ms** |
 |  | cudaKDTree | 3.5 ms | 14.6 ms | 29.7 ms | 47.8 ms (1.2×) |
-| 1,048,576 × 3D | **gpuKDTree (device)** | **4.19 ms** | **15.9 ms** | **29.0 ms** | **49.1 ms** |
-|  | cudaKDTree | 52.9 ms | 15.4 ms | 32.2 ms | 101 ms (2.0×) |
-| 10,000,000 × 3D | **gpuKDTree (device)** | **50.3 ms** | **18.3 ms** | **35.0 ms** | **104 ms** |
+| 1,048,576 × 3D | **gpuKDTree (device)** | **4.20 ms** | **15.9 ms** | **27.9 ms** | **48.0 ms** |
+|  | cudaKDTree | 52.9 ms | 15.4 ms | 32.2 ms | 101 ms (2.1×) |
+| 10,000,000 × 3D | **gpuKDTree (device)** | **50.0 ms** | **18.5 ms** | **35.0 ms** | **103 ms** |
 |  | cudaKDTree | 671 ms | 52.4 ms | 106 ms | 829 ms (8.0×) |
-| 1,048,576 × 6D | **gpuKDTree (device)** | **6.68 ms** | **94.0 ms** | **190 ms** | **291 ms** |
+| 1,048,576 × 6D | **gpuKDTree (device)** | **6.54 ms** | **94.6 ms** | **190 ms** | **291 ms** |
 |  | cudaKDTree | 225 ms | 371 ms | 665 ms | 1.26 s (4.3×) |
 
 ### Memory footprint, compile times & startup

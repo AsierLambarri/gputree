@@ -1,5 +1,70 @@
 # Benchmark results
 
+## 0.13.1
+
+NVIDIA GeForce RTX 4060 (driver 580.196.07, CUDA 13.5 runtime, 8 GiB), 24-thread
+Intel Core i7-13700 (8 P-cores + 8 E-cores), Python 3.15.2, NumPy 2.5.5, Numba
+0.68.1, `numba-cuda-mlir` 0.6.1 (`lto=True`), `cuda-core` 1.3.1, uniform
+float32 points, warmed medians in ms.
+
+### Against CPU libraries and cudaKDTree (1,048,576 queries, k = 16, ~32 radius matches)
+
+Reproduced with `NUMBA_NUM_THREADS=24 OMP_NUM_THREADS=24 python benchmarks/compare.py`:
+
+| Points | Library | Build | k-NN, k = 16 | Radius | Total |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 100,000 × 3D | **gpuKDTree (NumPy)** | **0.86** | **16.5** | **30.1** | **47.5** |
+|  | **gpuKDTree (device)** | **0.75** | **14.6** | **24.9** | **40.3** |
+|  | cudaKDTree (device) | 3.5 | 14.6 | 29.7 | 47.8 (1.2×) |
+|  | **cpuKDTree (24T)** | **3.33** | **88.2** | **85.3** | **177 (3.7×)** |
+|  | numba-kdtree (24T) | 9.97 | 199 | 385 | 595 (13×) |
+|  | scipy cKDTree (24T) | 17.0 | 156 | 1,244 | 1,417 (30×) |
+| 1,048,576 × 3D | **gpuKDTree (NumPy)** | **5.29** | **17.9** | **34.3** | **57.5** |
+|  | **gpuKDTree (device)** | **4.20** | **15.9** | **27.9** | **48.0** |
+|  | cudaKDTree (device) | 52.9 | 15.4 | 32.2 | 101 (2.1×) |
+|  | **cpuKDTree (24T)** | **17.6** | **86.3** | **109** | **213 (3.7×)** |
+|  | numba-kdtree (24T) | 131 | 362 | 684 | 1,177 (20×) |
+|  | scipy cKDTree (24T) | 247 | 267 | 1,420 | 1,935 (34×) |
+| 10,000,000 × 3D | **gpuKDTree (NumPy)** | **61.0** | **21.4** | **42.3** | **125** |
+|  | **gpuKDTree (device)** | **50.0** | **18.5** | **35.0** | **103** |
+|  | cudaKDTree (device) | 671 | 52.4 | 106 | 829 (8.0×) |
+|  | **cpuKDTree (24T)** | **245** | **157** | **275** | **677 (5.4×)** |
+|  | numba-kdtree (24T) | 1,620 | 474 | 786 | 2,879 (23×) |
+|  | scipy cKDTree (24T) | 3,896 | 469 | 1,716 | 6,081 (49×) |
+| 1,048,576 × 6D | **gpuKDTree (NumPy)** | **9.03** | **98.7** | **196** | **304** |
+|  | **gpuKDTree (device)** | **6.54** | **94.6** | **190** | **291** |
+|  | cudaKDTree (device) | 225 | 371 | 665 | 1,261 (4.3×) |
+|  | **cpuKDTree (24T)** | **23.3** | **553** | **550** | **1,126 (3.7×)** |
+|  | numba-kdtree (24T) | 137 | 2,149 | 4,063 | 6,348 (21×) |
+|  | scipy cKDTree (24T) | 288 | 2,551 | 4,371 | 7,210 (24×) |
+
+### `cpuKDTree` speedups vs `numba-kdtree` and `scipy` (24 threads)
+
+| Points | Build vs nk / scipy | k-NN vs nk / scipy | Radius vs nk / scipy | Total vs nk / scipy |
+| --- | ---: | ---: | ---: | ---: |
+| 100,000 × 3D | **3.00×** / 5.12× | **2.26×** / 1.77× | **4.52×** / 14.6× | **3.36×** / 8.02× |
+| 1,048,576 × 3D | **7.45×** / 14.0× | **4.19×** / 3.10× | **6.28×** / 13.0× | **5.53×** / 9.09× |
+| 10,000,000 × 3D | **6.62×** / 15.9× | **3.02×** / 2.98× | **2.85×** / 6.23× | **4.25×** / 8.98× |
+| 1,048,576 × 6D | **5.87×** / 12.3× | **3.88×** / 4.61× | **7.39×** / 7.95× | **5.64×** / 6.40× |
+
+### General-dimension CPU scaling (`3D–20D`, `n = 100,000`, `k = 16`, empirical ~32–60 radius hits)
+
+Zero hardcoded `6D` special cases — unified compile-time `d <= 8` + generic AVX2 `m >= 9` cell-batched engine with vectorized `_q_box_min_d2_block` and tiled 1-pass radius collection (`0.13.0 → 0.13.1`, 24 threads, ms):
+
+| Workload (`q`) | `cpuKDTree` `0.13.0 → 0.13.1` (B / k-NN / Rad / **Tot**) | Gain vs `0.13.0` | vs `numba-kdtree` | vs `scipy` |
+| --- | --- | ---: | ---: | ---: |
+| `uniform 4D` (`20k`) | **3.65 / 3.47 / 2.94 / 10.1** | — | **2.71×** (`4.05×` rad) | — |
+| `uniform 5D` (`20k`) | **3.71 / 5.69 / 6.02 / 15.4** | — | **2.73×** (`3.84×` rad) | — |
+| `uniform 6D` (`50k`) | `42.9 →` **37.2** (`rad 23.2 → 16.2`) | **1.15×** (`1.43×` rad) | **3.91×** (`5.84×` rad) | **4.72×** |
+| `uniform 8D` (`20k`) | `83.0 →` **69.4** (`k16 34.5 → 29.4`, `rad 44.3 → 36.0`) | **1.20×** | **2.51×** (`3.32×` rad) | **2.43×** |
+| `uniform 12D` (`5k`) | `175.1 →` **155.6** (`rad 106.5 → 88.3`) | **1.13×** | **1.94×** (`2.46×` rad) | **1.78×** |
+| `uniform 20D` (`2k`) | `419.1 →` **361.5** (`rad 273.0 → 222.2`) | **1.16×** | **2.25×** | **1.96×** |
+| `clustered 8D` (`20k`) | `49.8 →` **35.7** (`k16 21.0 → 13.0`, `rad 24.4 → 17.4`) | **1.39×** | **5.23×** (`7.48×` rad) | **3.91×** |
+| `clustered 12D` (`20k`) | `154.9 →` **54.6** (`k16 68.7 → 22.7`, `rad 81.5 → 26.3`) | **2.84×** | **7.64×** (`10.6×` rad) | **5.15×** |
+| `clustered 20D` (`20k`) | `238.4 →` **79.4** (`k16 103.7 → 35.4`, `rad 129.1 → 38.4`) | **3.00×** | **8.19×** (`11.6×` rad) | **6.07×** |
+
+Isolated `1M × 6D` (`1M` queries) peak `VmHWM` RSS across build + 16-NN + 1-pass radius: **446 MB** (`1,062 ms` isolated total; **1.61× smaller RSS** than `0.10.1`).
+
 ## 0.13.0
 
 NVIDIA GeForce RTX 4060 (driver 580.196.07, CUDA 13.5 runtime, 8 GiB), 24-thread

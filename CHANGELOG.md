@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.13.1 (2026-12-27)
+
+General-dimension CPU cell-batched engine release: replaces all hardcoded `6D`
+CPU paths with a unified dimension-general engine matching `gpuKDTree`'s
+architecture, accelerating `4D–20D+` (including `1M × 6D` by **1.52×** and
+clustered `12D–20D` by up to **3.0×**) with zero public API changes.
+
+### Performance & Generality — CPU (`cpuKDTree`)
+
+- **Unified general-dimension CPU engine (`_cpu_build.py`, `_cpu_search.py`):**
+  Removed every hardcoded `6D` branch (`impl6`, `_count_leaf_6d_boxed`,
+  `_cell_fill_block_leaf6d`) and generalized `_dim_key(m)` to compile-time
+  `1 <= m <= 8` (matching `gpuKDTree`'s register cutoff) plus one generic AVX2
+  kernel for `m >= 9` (`m <= 128`), with row-major generic bbox construction in
+  `_cpu_build.py` and exact monotonic 4-axis early-exit leaf pruning for
+  `m >= 8`.
+- **Vectorized query-block box pruning (`_q_box_min_d2_block`):** Flipped the
+  per-leaf query-to-box lower-bound loop to broadcast box bounds across all
+  `m_blk` SoA queries per axis (**6.6× faster** than strided generic loops and
+  **2.3× faster** than the previous hand-unrolled `6D` loop) for every
+  dimension.
+- **Tiled 1-pass cell-batched radius collector (`_make_cell_collect_tile_runner`):**
+  For non-2D/3D dimensions (`1D` and `m >= 4`) within the sample-estimated edge
+  budget (`<= 48M` ids / `24M` ids+d2), walks the high-D tree once per tile
+  instead of twice while keeping temporary tile staging RAM bounded and falling
+  back automatically to exact `1.0×`-RSS 2-pass cell-batched search on dense
+  graphs:
+  - `1M × 6D` (`compare.py`, `1M` queries): k-NN **722 → 553 ms** (**1.31×**),
+    radius **964 → 550 ms** (**1.75×**), total **1.71 → 1.13 s** (**1.52×
+    faster** than `0.13.0`, **5.64×** vs `numba-kdtree`, **6.40×** vs `scipy`;
+    `446 MB` peak RSS).
+  - Uniform `4D–20D` (`n = 100k`): strict speedups across every dimension
+    (`6D` **1.15×**, `8D` **1.20×**, `12D` **1.13×**, `20D` **1.16×** vs
+    `0.13.0`; `4D/5D` **2.7×** faster than `numba-kdtree`).
+  - Clustered `8D–20D` (`n = 100k`, `20k` queries): **1.39×–3.00× faster** than
+    `0.13.0` (**5.2×–8.2×** vs `numba-kdtree`, **3.9×–6.1×** vs `scipy`).
+
+### Stability & Hygiene
+
+- **Explicit initialization of 1-element atomic work-stealing cursors
+  (`_cpu_search.py`, `_cpu_build.py`):** Replaced `np.zeros(1, dtype=np.int32)`
+  inside `@njit(parallel=True)` kernels with `np.empty(1, dtype=np.int32);
+  cursor[0] = np.int32(0)`, avoiding a Numba 1-element parfor initialization
+  bug and eliminating redundant 1-element OpenMP barriers.
+- **Expanded SciPy parity tests (`tests/test_scipy.py`):** Added cell-batched
+  CPU parity tests across `4D, 8D, 12D, 20D` with mixed in-distribution and
+  out-of-distribution queries.
+
 ## 0.13.0 (2026-12-27)
 
 Profiling-driven CPU, GPU, memory, startup, and stability release (100% public
