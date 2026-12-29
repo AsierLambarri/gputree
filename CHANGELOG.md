@@ -53,22 +53,31 @@ control, and zero-allocation `@njit` CPU primitives upgrade (Tiers 0, 1, and 2).
     pre-allocated async GPU calls (`cosmicweb.csv` 4K-tiled `walk="auto"`:
     `12.18 → 11.86 ms`, full 281K zero-alloc `8.99 ms`).
   - Speeds up standard `1M × 3D` GPU radius (`34.3 → 31.7 ms`, **1.08×**).
-- **Spatially-coherent CPU cell batching (`_cpu_search.py`):** Anchored tile
-  routing at the tile bounding box's lowest common ancestor (`_find_lca_from_bbox`)
-  with adaptive cell depths (`_choose_tile_cell_depths`) and flat work-stealing
-  task splitting (`_build_cell_tasks`) across all 4 cell runners, eliminating
-  Morton/ROI pile-up serialization while preserving OOD speedups:
-  - `200K × 3D` Morton 8K-tile radius: `93.35 → 39.35 ms` (**2.37× faster**,
-    beating shuffled `73.08 ms` by **1.86×**); length **1.62× faster**; ROI
-    16K radius **1.64× faster**.
-  - `100K × 6D` Morton 8K-tile radius: `176.57 → 73.83 ms` (**2.39× faster**).
-- **Fast scalar `as_radii` & fused tiny-batch CPU radius (`_validation.py`,
-  `_cpu_search.py`):** Zero-NumPy scalar fast path in `as_radii` and fused
-  single-call `_make_tiny_rows_runner` for `n_q <= 16`:
-  - `10K` 1-point Python `cpuKDTree.query_radius` loop: `104.8 → 68.7 ms`
-    (**1.52× faster** unsorted, **1.55× faster** distance-sorted; NRT
-    allocations/call `31 → 12`, **2.58× fewer**; and `13.6 ms` / **7.7× faster**
-    with **0** NRT allocs via `gputree.cpu.radius_fill`).
+- **Spatially-coherent CPU cell batching & modular CPU maintainability refactor
+  (`_cpu_sort.py`, `_cpu_walks.py`, `_cpu_cell.py`, `_cpu_search.py`):**
+  Anchored tile routing at the tile bounding box's lowest common ancestor
+  (`_find_lca_from_bbox`) with adaptive cell depths (`_choose_tile_cell_depths`)
+  and flat work-stealing task splitting (`_build_cell_tasks`) for Morton/ROI
+  tiles, then split the 8,659-LOC `_cpu_search.py` monolith into 4 focused,
+  100% dimension-agnostic modules (**4,691 net LOC removed, −54%**):
+  - Unified all 4 sorting implementations into one dtype-polymorphic 1-D
+    introsort/heapsort (`_cpu_sort.py`, serving both `int32` and packed `int64`
+    keys with zero-alloc pair-heapsort fallback for rows `> 4,096`).
+  - Removed all 17 `@overload(..., dim_tag)` dimension specializations
+    (`1..8` vs `0`), 2D/3D `use_cand` candidate buffering, and all 3 speculative
+    1-pass / tiny-batch shortcuts (`cell_collect_tile`, `collect_runner`,
+    `tiny_rows_runner`) — leaving 2 clean generic engines (stack walk + exact
+    `1.0x`-RSS 2-pass cell-batched SIMD) and **9× fewer** compiled/cached
+    variants.
+  - Enabled generic whole-subtree `box_cell_max_d2` acceptance for all
+    dimensions, 4-axis-blocked fused SoA leaf evaluation, and zero inner-loop
+    array sub-slicing (`0` `NRT_MemInfo_alloc` across all parfor bodies),
+    speeding up `8D/12D/20D` k-NN & counts by **1.07×–1.55×** and cutting
+    multi-dimension peak RSS by **3.1×–3.5×**.
+- **Fast scalar `as_radii` (`_validation.py`):** Zero-NumPy scalar fast path in
+  `as_radii` eliminating per-call array overhead on repeated small/1-point
+  radius queries (and `gputree.cpu.radius_fill` runs **7.7× faster** with
+  **0** NRT allocations inside `@njit`).
 
 ## 0.13.1 (2026-12-27)
 
