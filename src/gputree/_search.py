@@ -34,11 +34,7 @@ from ._warp_search import (
 )
 
 PUBLIC_WALKS = ("auto", "stack", "warp")
-"""The walks the public calls accept; ``"auto"`` applies :func:`select_walk`.
-
-The CCT and stack-free walks stay in :data:`gputree._stack_search.WALKS` for
-experiments only.
-"""
+"""The walks the public calls accept; ``"auto"`` applies :func:`select_walk`."""
 
 HEAVY_POINTS = 2**21
 """Trees of this many points are heavy: in 3D their points outgrow a 24 MB L2."""
@@ -295,11 +291,11 @@ def nearest(
         return None
     scratch = None
     if k == 1:
-        kernel = _closest_kernel(dimensions, dtype, walk)
+        kernel = _closest_kernel(dimensions, dtype)
         options = (float(bound),)
     else:
         slots = _capacity(k)
-        kernel = _k_nearest_kernel(dimensions, dtype, slots, sort, walk)
+        kernel = _k_nearest_kernel(dimensions, dtype, slots, sort)
         # Heaps of more than 64 keys do not fit in registers: they get int64
         # rows in global memory, which the int32 indices cannot hold.
         if slots == 0:
@@ -341,7 +337,7 @@ def count(index, queries, radii, counts, stream, walk="stack", *, coarse_leaf=Fa
         )
         return
     launch_kernel(
-        _count_kernel(queries.shape[1], queries.dtype, walk, scalar),
+        _count_kernel(queries.shape[1], queries.dtype, scalar),
         _blocks(len(queries)),
         THREADS,
         stream,
@@ -361,7 +357,6 @@ def fill(
     stream,
     walk="stack",
     distances=None,
-    key_order=None,
     *,
     coarse_leaf=False,
 ):
@@ -369,22 +364,12 @@ def fill(
 
     By default ``output`` holds the original indices. With ``distances``, a
     float32 array like ``output``, the fill also writes the distance of every
-    match there. With ``key_order`` (``"index"`` or ``"distance"``), ``output``
-    is an int64 array that receives one key per match instead, which sorts by
-    that order (:func:`~gputree._stack_search._encode_by_index`,
-    :func:`~gputree._stack_search._encode`); keys carry the distances, so
-    ``distances`` must be None. Nothing is written when ``offsets[-1]`` exceeds
-    the size of ``output``. ``walk`` names one of
-    :data:`gputree._stack_search.WALKS`, or is ``"warp"``.
+    match there. Nothing is written when ``offsets[-1]`` exceeds the size of
+    ``output``. ``walk`` is ``"stack"`` or ``"warp"``.
     """
     if not len(queries):
         return
-    if key_order is not None:
-        if distances is not None:
-            raise ValueError("keys carry the distances: pass no distances buffer")
-        layout = f"{key_order}_keys"
-    else:
-        layout = "indices" if distances is None else "distances"
+    layout = "indices" if distances is None else "distances"
     if distances is None:
         distances = no_distances()
     scalar = isinstance(radii, float)
@@ -408,7 +393,7 @@ def fill(
         )
         return
     launch_kernel(
-        _fill_kernel(queries.shape[1], queries.dtype, walk, layout, scalar),
+        _fill_kernel(queries.shape[1], queries.dtype, layout, scalar),
         _blocks(len(queries)),
         THREADS,
         stream,

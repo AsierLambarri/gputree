@@ -32,7 +32,6 @@ from ._stack_search import (
     _decode_row,
     _decode_squared,
     _encode,
-    _encode_by_index,
     _far_corner_distance,
     _indices_and_distances,
     _indices_only,
@@ -479,56 +478,6 @@ def _fill_leaf_distances(
     return slot, cull
 
 
-def _make_fill_key_leaf(encode):
-    """Return a leaf visitor that writes matches as the int64 keys of ``encode``.
-
-    As :func:`_fill_leaf`; ``output`` is the key buffer, and
-    ``encode(squared, identifier)`` packs a match with its original index.
-    """
-
-    @cuda.jit(device=True, inline=True)
-    def visit(
-        points,
-        ids,
-        point,
-        dimensions,
-        lane,
-        start,
-        stop,
-        slot,
-        squared_radius,
-        cull,
-        output,
-    ):
-        """Write the leaf's points within the radius to ``output[slot:]`` as keys."""
-        ulane = uint32(lane)
-        below = uint32((uint32(1) << ulane) - uint32(1))
-        base = uint32(start)
-        ustop = uint32(stop)
-        while base < ustop:
-            row = uint32(base + ulane)
-            hit = False
-            squared = float32(0)
-            if row < ustop:
-                squared = float32(
-                    _coordinate_squared_distance_u32(points, row, point, dimensions)
-                )
-                hit = squared <= squared_radius
-            hits = _ballot(hit)
-            if hit:
-                output[slot + int64(cuda.popc(hits & below))] = encode(
-                    squared, ids[row]
-                )
-            slot = slot + int64(cuda.popc(hits))
-            base = uint32(base + uint32(WARP))
-        return slot, cull
-
-    return visit
-
-
-_fill_leaf_index_keys = _make_fill_key_leaf(_encode_by_index)
-_fill_leaf_distance_keys = _make_fill_key_leaf(_encode)
-
 _WARP_VISITORS = (
     _closest_leaf,
     _insert_leaf,
@@ -536,8 +485,6 @@ _WARP_VISITORS = (
     _count_leaf,
     _fill_leaf,
     _fill_leaf_distances,
-    _fill_leaf_index_keys,
-    _fill_leaf_distance_keys,
 )
 _WARP_CLOSEST = 0
 _WARP_NEAREST = 1
@@ -546,8 +493,6 @@ _WARP_COUNT = 3
 _FILL_LAYOUT_IDS = {
     "indices": 4,
     "distances": 5,
-    "index_keys": 6,
-    "distance_keys": 7,
 }
 _FILL_PACKS = (
     None,
@@ -556,8 +501,6 @@ _FILL_PACKS = (
     None,
     _indices_only,
     _indices_and_distances,
-    _indices_only,
-    _indices_only,
 )
 
 

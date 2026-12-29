@@ -13,9 +13,7 @@ to a result object, which returns the new cull distance:
 * :func:`_heap_process`: the ``k`` nearest (``FlexHeapCandidateList``), a
   max-heap of int64 keys that pack the squared distance above the row;
 * :func:`_count_process` and :func:`_fill_process`: radius counts and lists;
-  sorted radius rows are listed as int64 keys that pack the squared distance
-  and the original index (:func:`_encode`, :func:`_encode_by_index`) and are
-  sorted afterwards (:mod:`gputree._results`).
+  sorted radius rows are sorted in place afterwards (:mod:`gputree._results`).
 
 As in cudaKDTree, squared distances are computed in the coordinate type and
 handed to the result objects as float32, so float64 trees are ranked at
@@ -23,12 +21,8 @@ float32 precision, and equal distances are ordered by row. The one addition
 is that k-NN rows are sorted by distance when the walk ends, unless the
 caller opts out. Searches use the Euclidean norm only.
 
-The batched searches use cudaKDTree's stack walk. :data:`WALKS` also holds
-literal ports of its stack-free walk, which also skips a node on entry when
-its tight box is out of reach, and of closest-corner tracking (CCT), which
-starts from the root's tight box. The warp-cooperative walk lives in
-:mod:`gputree._warp_search`, and walk selection and host launch dispatch live
-in :mod:`gputree._search`.
+The warp-cooperative walk lives in :mod:`gputree._warp_search`, and walk
+selection and host launch dispatch live in :mod:`gputree._search`.
 
 The device functions for user kernels (:mod:`gputree._device_functions`)
 build on the pieces of this module: the stack walk and the result objects
@@ -111,28 +105,6 @@ def _make_get_coord(dimensions):
             return point[axis]
 
     return get_coord
-
-
-@cache
-def _make_set_coord(dimensions):
-    """Return ``set_coord(vector, axis, value)``, the counterpart of ``get_coord``."""
-    if dimensions <= 8:
-
-        @cuda.jit(device=True, inline=True)
-        def set_coord(vector, axis, value):
-            """Write ``vector[axis]`` without indexing at run time."""
-            for other in range(dimensions):
-                if axis == other:
-                    vector[other] = value
-
-    else:
-
-        @cuda.jit(device=True, inline=True)
-        def set_coord(vector, axis, value):
-            """Write ``vector[axis]``."""
-            vector[axis] = value
-
-    return set_coord
 
 
 # Tight boxes -----------------------------------------------------------------------
@@ -306,166 +278,6 @@ def _make_stack_free_move(dimensions):
     return move
 
 
-@cache
-def _make_stack_free_traversal(dimensions, element, process):
-    """Return cudaKDTree's ``traverse_stack_free`` around ``process``.
-
-    The walk climbs through parents instead of keeping a stack, moving through
-    inner nodes with :func:`_make_stack_free_move`.
-    """
-    move = _make_stack_free_move(dimensions)
-
-    @cuda.jit(device=True, inline=True)
-    def traverse(
-        point,
-        points,
-        ids,
-        lower,
-        upper,
-        split_axes,
-        split_values,
-        boxed,
-        buckets,
-        depth,
-        cull,
-        values,
-        rows,
-        keys,
-        output,
-    ):
-        """Walk from the root, handing every point of every reached bucket on."""
-        n = int64(points.shape[0])
-        if n <= 0 or buckets <= 0 or buckets > (1 << 30):
-            return
-        previous = int32(0)
-        node = int32(1)
-        remaining = int64(buckets) * 6
-        while remaining > 0:
-            remaining -= 1
-            if node >= buckets:
-                bucket = int64(node - buckets)
-                start = int32((bucket * n) >> depth)
-                stop = int32(((bucket + int64(1)) * n) >> depth)
-                for row in range(start, stop):
-                    squared = coordinate_squared_distance(
-                        points, row, point, dimensions
-                    )
-                    cull = process(
-                        values, rows, keys, output, ids, row, float32(squared)
-                    )
-                following = node >> int32(1)
-            else:
-                following = move(
-                    point,
-                    lower,
-                    upper,
-                    split_axes,
-                    split_values,
-                    boxed,
-                    node,
-                    previous,
-                    cull,
-                )
-            if following == 0:
-                return
-            previous = node
-            node = following
-
-    return traverse
-
-
-@cache
-def _make_cct_traversal(dimensions, element, process):
-    """Return cudaKDTree's ``traverse_cct`` around ``process``.
-
-    Every pending child is stacked with the closest point of its region, so a
-    popped child is skipped when that corner is out of reach. The root's region
-    is its tight box (the data's bounding box, cudaKDTree's world bounds), and
-    every split plane cuts a child's region from its parent's; the walk ignores
-    the other tight boxes.
-    """
-    get_coord = _make_get_coord(dimensions)
-    set_coord = _make_set_coord(dimensions)
-
-    @cuda.jit(device=True, inline=True)
-    def traverse(
-        point,
-        points,
-        ids,
-        lower,
-        upper,
-        split_axes,
-        split_values,
-        boxed,
-        buckets,
-        depth,
-        cull,
-        values,
-        rows,
-        keys,
-        output,
-    ):
-        """Walk from the root, handing every point of every reached bucket on."""
-        n = int64(points.shape[0])
-        if n <= 0 or buckets <= 0 or buckets > (1 << 30):
-            return
-        corner = cuda.local.array(dimensions, element)
-        far_corner = cuda.local.array(dimensions, element)
-        corners = cuda.local.array((STACK_DEPTH, dimensions), element)
-        nodes = cuda.local.array(STACK_DEPTH, int32)
-        _project(lower, upper, 1, point, corner, dimensions)
-        if not (_corner_distance(corner, point, dimensions) <= cull):
-            return
-        top = int32(0)
-        node = int32(1)
-        while node != int32(0):
-            while node < buckets:
-                axis = split_axes[node]
-                coordinate = get_coord(point, axis)
-                split = split_values[node]
-                close = int32(2 * node)
-                if not coordinate < split:
-                    close += int32(1)
-                far = close ^ int32(1)
-                # The far child's region is the current one cut at the split
-                # plane, so its closest point differs only in the split coordinate.
-                for other in range(dimensions):
-                    far_corner[other] = corner[other]
-                set_coord(far_corner, axis, split)
-                if _corner_distance(
-                    far_corner, point, dimensions
-                ) < cull and top < int32(STACK_DEPTH):
-                    for other in range(dimensions):
-                        corners[top, other] = far_corner[other]
-                    nodes[top] = far
-                    top += int32(1)
-                node = close
-            bucket = int64(node - buckets)
-            start = int32((bucket * n) >> depth)
-            stop = int32(((bucket + int64(1)) * n) >> depth)
-            for row in range(start, stop):
-                squared = coordinate_squared_distance(points, row, point, dimensions)
-                cull = process(values, rows, keys, output, ids, row, float32(squared))
-            node = int32(0)
-            while top > int32(0):
-                top -= int32(1)
-                for axis in range(dimensions):
-                    corner[axis] = corners[top, axis]
-                if _corner_distance(corner, point, dimensions) < cull:
-                    node = nodes[top]
-                    break
-
-    return traverse
-
-
-WALKS = {
-    "stack": _make_stack_traversal,
-    "stack_free": _make_stack_free_traversal,
-    "cct": _make_cct_traversal,
-}
-"""The tree walks by name, each a factory of ``(dimensions, element, process)``."""
-
-
 # Result objects --------------------------------------------------------------------
 
 
@@ -474,23 +286,9 @@ def _encode(squared, row):
     """Return the int64 key of a float32 squared distance and a row.
 
     The distance's bits go above the row's, as in cudaKDTree's candidate
-    lists, so keys order like ``(squared, row)``; row -1 sorts last. Radius
-    fills that sort by distance pass the original index in place of the row.
+    lists, so keys order like ``(squared, row)``; row -1 sorts last.
     """
     return (int64(libdevice.float_as_int(squared)) << 32) | int64(uint32(row))
-
-
-@cuda.jit(device=True, inline=True)
-def _encode_by_index(squared, identifier):
-    """Return the int64 key of a radius match that sorts by index, then distance.
-
-    The mirror image of :func:`_encode`: the original index goes above the
-    distance's bits. Indices and the bits of non-negative floats are
-    non-negative and order like their values, so keys order like
-    ``(identifier, squared)``.
-    """
-    bits = int64(uint32(libdevice.float_as_int(squared)))
-    return (int64(identifier) << 32) | bits
 
 
 @cuda.jit(device=True, inline=True)
@@ -655,28 +453,6 @@ def _fill_distance_process(values, rows, keys, output, ids, row, squared):
     return values[1]
 
 
-def _make_fill_key_process(encode):
-    """Return a result object that lists matches as the int64 keys of ``encode``.
-
-    ``encode(squared, identifier)`` packs a match with its original index
-    (``ids[row]``). ``output`` is the key buffer.
-    """
-
-    @cuda.jit(device=True, inline=True)
-    def process(values, rows, keys, output, ids, row, squared):
-        """List the points within the radius as keys."""
-        if squared <= values[0]:
-            output[keys[0]] = encode(squared, ids[row])
-            keys[0] += 1
-        return values[1]
-
-    return process
-
-
-_fill_index_key_process = _make_fill_key_process(_encode_by_index)
-_fill_distance_key_process = _make_fill_key_process(_encode)
-
-
 @cuda.jit(device=True, inline=True)
 def _indices_only(indices, distances):
     """Return the fill output of a search without distances."""
@@ -691,24 +467,12 @@ def _indices_and_distances(indices, distances):
 
 # Kernels ---------------------------------------------------------------------------
 
-_WALK_FACTORIES = (
-    _make_stack_traversal,
-    _make_stack_free_traversal,
-    _make_cct_traversal,
-)
-_WALK_IDS = {
-    "stack": 0,
-    "stack_free": 1,
-    "cct": 2,
-}
 _PROCESS_LIST = (
     _closest_process,
     _heap_process,
     _count_process,
     _fill_process,
     _fill_distance_process,
-    _fill_index_key_process,
-    _fill_distance_key_process,
 )
 _PROC_CLOSEST = 0
 _PROC_HEAP = 1
@@ -716,8 +480,6 @@ _PROC_COUNT = 2
 _FILL_LAYOUT_IDS = {
     "indices": 3,
     "distances": 4,
-    "index_keys": 5,
-    "distance_keys": 6,
 }
 _FILL_PACKS = (
     None,
@@ -725,8 +487,6 @@ _FILL_PACKS = (
     None,
     _indices_only,
     _indices_and_distances,
-    _indices_only,
-    _indices_only,
 )
 
 
@@ -747,10 +507,9 @@ def _run_traverse(
     keys,
     output,
     dimensions,
-    walk_id,
     process_id,
 ):
-    """Compile-time dispatch to a tree walk without closure dispatchers."""
+    """Compile-time dispatch to the stack walk without closure dispatchers."""
     raise NotImplementedError
 
 
@@ -772,10 +531,9 @@ def _run_fill_traverse(
     output,
     distances,
     dimensions,
-    walk_id,
     layout_id,
 ):
-    """Compile-time dispatch to a fill traversal without closure dispatchers."""
+    """Compile-time dispatch to a fill stack walk without closure dispatchers."""
     raise NotImplementedError
 
 
@@ -804,10 +562,9 @@ def _register_cuda_overloads(extending, _mlir_types):
         keys,
         output,
         dimensions,
-        walk_id,
         process_id,
     ):
-        traverse = _WALK_FACTORIES[walk_id.literal_value](
+        traverse = _make_stack_traversal(
             dimensions.literal_value,
             point.dtype,
             _PROCESS_LIST[process_id.literal_value],
@@ -830,7 +587,6 @@ def _register_cuda_overloads(extending, _mlir_types):
             keys,
             output,
             dimensions,
-            walk_id,
             process_id,
         ):
             traverse(
@@ -876,11 +632,10 @@ def _register_cuda_overloads(extending, _mlir_types):
         output,
         distances,
         dimensions,
-        walk_id,
         layout_id,
     ):
         lid = layout_id.literal_value
-        traverse = _WALK_FACTORIES[walk_id.literal_value](
+        traverse = _make_stack_traversal(
             dimensions.literal_value,
             point.dtype,
             _PROCESS_LIST[lid],
@@ -905,7 +660,6 @@ def _register_cuda_overloads(extending, _mlir_types):
             output,
             distances,
             dimensions,
-            walk_id,
             layout_id,
         ):
             traverse(
@@ -933,10 +687,9 @@ register_cuda_hook(_register_cuda_overloads)
 
 
 @cache
-def _closest_kernel(dimensions, dtype, walk):
-    """Return the nearest-point kernel for one dimension, dtype and walk."""
+def _closest_kernel(dimensions, dtype):
+    """Return the nearest-point stack kernel for one dimension and dtype."""
     element = from_dtype(dtype)
-    walk_id = _WALK_IDS[walk]
 
     @cuda.jit(cache=True, lto=True)
     def search(
@@ -984,7 +737,6 @@ def _closest_kernel(dimensions, dtype, walk):
             keys,
             distances,
             dimensions,
-            walk_id,
             _PROC_CLOSEST,
         )
         found = rows[0] >= 0 and (values[0] < cutoff or bound == math.inf)
@@ -996,12 +748,11 @@ def _closest_kernel(dimensions, dtype, walk):
 
 
 @cache
-def _k_nearest_kernel(dimensions, dtype, slots, sort, walk):
-    """Return the k-NN kernel for one dimension, dtype, heap size, order and walk."""
+def _k_nearest_kernel(dimensions, dtype, slots, sort):
+    """Return the k-NN stack kernel for one dimension, dtype, heap size and order."""
     element = from_dtype(dtype)
     local_slots = max(slots, 1)
     is_sorted = bool(sort)
-    walk_id = _WALK_IDS[walk]
 
     @cuda.jit(cache=True, lto=True)
     def search(
@@ -1057,7 +808,6 @@ def _k_nearest_kernel(dimensions, dtype, slots, sort, walk):
             keys,
             distances,
             dimensions,
-            walk_id,
             _PROC_HEAP,
         )
         if is_sorted:
@@ -1081,10 +831,9 @@ def _k_nearest_kernel(dimensions, dtype, slots, sort, walk):
 
 
 @cache
-def _count_kernel(dimensions, dtype, walk, scalar=False):
-    """Return the radius-count kernel for one dimension, dtype and walk."""
+def _count_kernel(dimensions, dtype, scalar=False):
+    """Return the radius-count stack kernel for one dimension and dtype."""
     element = from_dtype(dtype)
-    walk_id = _WALK_IDS[walk]
     is_scalar = bool(scalar)
 
     @cuda.jit(cache=True, lto=True)
@@ -1132,7 +881,6 @@ def _count_kernel(dimensions, dtype, walk, scalar=False):
             keys,
             counts,
             dimensions,
-            walk_id,
             _PROC_COUNT,
         )
         counts[query] = rows[0]
@@ -1140,24 +888,13 @@ def _count_kernel(dimensions, dtype, walk, scalar=False):
     return search
 
 
-_FILL_PROCESSES = {
-    "indices": (_fill_process, _indices_only),
-    "distances": (_fill_distance_process, _indices_and_distances),
-    "index_keys": (_fill_index_key_process, _indices_only),
-    "distance_keys": (_fill_distance_key_process, _indices_only),
-}
-"""The result object and fill output of every fill layout (see :func:`fill`)."""
-
-
 @cache
-def _fill_kernel(dimensions, dtype, walk, layout="indices", scalar=False):
-    """Return the radius-list kernel for one dimension, dtype, walk and layout.
+def _fill_kernel(dimensions, dtype, layout="indices", scalar=False):
+    """Return the radius-list stack kernel for one dimension, dtype and layout.
 
-    ``layout`` is one of the keys of :data:`_FILL_PROCESSES`: what the kernel
-    writes to ``output`` (and ``distances``); see :func:`fill`.
+    ``layout`` is ``"indices"`` or ``"distances"``; see :func:`fill`.
     """
     element = from_dtype(dtype)
-    walk_id = _WALK_IDS[walk]
     layout_id = _FILL_LAYOUT_IDS[layout]
     is_scalar = bool(scalar)
 
@@ -1213,7 +950,6 @@ def _fill_kernel(dimensions, dtype, walk, layout="indices", scalar=False):
             output,
             distances,
             dimensions,
-            walk_id,
             layout_id,
         )
 
