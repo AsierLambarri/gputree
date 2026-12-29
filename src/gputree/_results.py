@@ -39,7 +39,7 @@ from ._device import (
 from ._launch import launch, launch_kernel
 from ._primitives import zeros
 from ._stack_search import MAX_OFFSETS
-from ._warp_search import FULL_MASK, WARP, _warp_compare, _warp_merge_64, _warp_sort_32
+from ._warp_search import WARP, _warp_compare, _warp_merge_64, _warp_sort_32
 
 LARGEST = 0x7FFFFFFFFFFFFFFF
 """Sentinel key above every real int64 key, used to pad warp register sorts."""
@@ -140,74 +140,43 @@ def _sort_by_block(values, length, first, step):
 
 
 @cuda.jit(device=True, inline=True)
-def _warp_compare_i32(val, lane, mirrored, half):
-    """One 32-bit bitonic compare-exchange between ``lane`` and ``lane ^ mirrored``."""
-    other = cuda.shfl_xor_sync(FULL_MASK, val, int32(mirrored))
-    return cuda.selp((other < val) == ((lane & int32(half)) == int32(0)), other, val)
+def _warp_bitonic_merge_32(val, lane):
+    """Finish a 32-lane ascending bitonic merge (half = 16, 8, 4, 2, 1)."""
+    val = _warp_compare(val, lane, 16, 16)
+    val = _warp_compare(val, lane, 8, 8)
+    val = _warp_compare(val, lane, 4, 4)
+    val = _warp_compare(val, lane, 2, 2)
+    return _warp_compare(val, lane, 1, 1)
 
 
 @cuda.jit(device=True, inline=True)
-def _warp_bitonic_merge_32_i32(val, lane):
-    """Finish a 32-lane ascending int32 bitonic merge (half = 16, 8, 4, 2, 1)."""
-    val = _warp_compare_i32(val, lane, 16, 16)
-    val = _warp_compare_i32(val, lane, 8, 8)
-    val = _warp_compare_i32(val, lane, 4, 4)
-    val = _warp_compare_i32(val, lane, 2, 2)
-    return _warp_compare_i32(val, lane, 1, 1)
+def _warp_merge_tile_stages(tile, padded, ulane, lane):
+    """Run warp shared-memory bitonic stages up to the final half-32 pass.
 
-
-@cuda.jit(device=True, inline=True)
-def _warp_bitonic_merge_32(key, lane):
-    """Finish a 32-lane ascending int64 bitonic merge (half = 16, 8, 4, 2, 1)."""
-    key = _warp_compare(key, lane, 16, 16)
-    key = _warp_compare(key, lane, 8, 8)
-    key = _warp_compare(key, lane, 4, 4)
-    key = _warp_compare(key, lane, 2, 2)
-    return _warp_compare(key, lane, 1, 1)
-
-
-@cuda.jit(device=True, inline=True)
-def _warp_sort_32_i32(val, lane):
-    """Sort 32 int32 values ascending across the lanes of a warp."""
-    val = _warp_compare_i32(val, lane, 1, 1)
-    val = _warp_compare_i32(val, lane, 3, 2)
-    val = _warp_compare_i32(val, lane, 1, 1)
-    val = _warp_compare_i32(val, lane, 7, 4)
-    val = _warp_compare_i32(val, lane, 2, 2)
-    val = _warp_compare_i32(val, lane, 1, 1)
-    val = _warp_compare_i32(val, lane, 15, 8)
-    val = _warp_compare_i32(val, lane, 4, 4)
-    val = _warp_compare_i32(val, lane, 2, 2)
-    val = _warp_compare_i32(val, lane, 1, 1)
-    val = _warp_compare_i32(val, lane, 31, 16)
-    val = _warp_compare_i32(val, lane, 8, 8)
-    val = _warp_compare_i32(val, lane, 4, 4)
-    val = _warp_compare_i32(val, lane, 2, 2)
-    return _warp_compare_i32(val, lane, 1, 1)
-
-
-@cuda.jit(device=True, inline=True)
-def _warp_merge_64_i32(first, second, lane):
-    """Merge two sorted ascending 32-lane int32 sequences into ``(lower, upper)``."""
-    first_rev = cuda.shfl_xor_sync(FULL_MASK, first, int32(WARP - 1))
-    second_rev = cuda.shfl_xor_sync(FULL_MASK, second, int32(WARP - 1))
-    lower = cuda.selp(first < second_rev, first, second_rev)
-    upper = cuda.selp(first_rev > second, first_rev, second)
-    lower = _warp_compare_i32(lower, lane, 16, 16)
-    upper = _warp_compare_i32(upper, lane, 16, 16)
-    lower = _warp_compare_i32(lower, lane, 8, 8)
-    upper = _warp_compare_i32(upper, lane, 8, 8)
-    lower = _warp_compare_i32(lower, lane, 4, 4)
-    upper = _warp_compare_i32(upper, lane, 4, 4)
-    lower = _warp_compare_i32(lower, lane, 2, 2)
-    upper = _warp_compare_i32(upper, lane, 2, 2)
-    lower = _warp_compare_i32(lower, lane, 1, 1)
-    upper = _warp_compare_i32(upper, lane, 1, 1)
-    return lower, upper
-
-
-_sort_lanes = _warp_sort_32
-_merge_lanes = _warp_merge_64
+    Assumes every 32-element chunk of ``tile[:padded]`` is sorted ascending.
+    Stops with the final stage reduced to 32-element bitonic chunks ready for
+    the caller's final :func:`_warp_bitonic_merge_32` and global store.
+    """
+    comparators = uint32(padded >> uint32(1))
+    stage_half = uint32(WARP)
+    while stage_half <= comparators:
+        half = stage_half
+        mirrored = uint32(uint32(stage_half << uint32(1)) - uint32(1))
+        _compare_exchange_padded(tile, half, mirrored, ulane, uint32(WARP), comparators)
+        cuda.syncwarp()
+        half = uint32(half >> uint32(1))
+        while half >= uint32(WARP):
+            _compare_exchange_padded(tile, half, half, ulane, uint32(WARP), comparators)
+            cuda.syncwarp()
+            half = uint32(half >> uint32(1))
+        if stage_half < comparators:
+            chunk = uint32(0)
+            while chunk < padded:
+                idx = uint32(chunk + ulane)
+                tile[idx] = _warp_bitonic_merge_32(tile[idx], lane)
+                chunk = uint32(chunk + uint32(WARP))
+            cuda.syncwarp()
+        stage_half = uint32(stage_half << uint32(1))
 
 
 # In-place int32 index sort kernels -------------------------------------------------
@@ -243,7 +212,7 @@ def _sort_short_indices(offsets, indices, long_count, long_rows):
                     if ulane < ulength
                     else int32(LARGEST_I32)
                 )
-                lower = _warp_sort_32_i32(v0, lane)
+                lower = _warp_sort_32(v0, lane)
                 if length <= int32(WARP):
                     if ulane < ulength:
                         indices[start_i + int64(ulane)] = lower
@@ -254,8 +223,8 @@ def _sort_short_indices(offsets, indices, long_count, long_rows):
                         if slot1 < ulength
                         else int32(LARGEST_I32)
                     )
-                    upper = _warp_sort_32_i32(v1, lane)
-                    lower, upper = _warp_merge_64_i32(lower, upper, lane)
+                    upper = _warp_sort_32(v1, lane)
+                    lower, upper = _warp_merge_64(lower, upper, lane)
                     indices[start_i + int64(ulane)] = lower
                     if slot1 < ulength:
                         indices[start_i + int64(slot1)] = upper
@@ -272,43 +241,20 @@ def _sort_short_indices(offsets, indices, long_count, long_rows):
                             if idx < ulength
                             else int32(LARGEST_I32)
                         )
-                        tile[idx] = _warp_sort_32_i32(v, lane)
+                        tile[idx] = _warp_sort_32(v, lane)
                     else:
                         tile[idx] = int32(LARGEST_I32)
                     chunk = uint32(chunk + uint32(WARP))
                 cuda.syncwarp()
-                comparators = uint32(padded >> uint32(1))
-                stage_half = uint32(WARP)
-                while stage_half <= comparators:
-                    half = stage_half
-                    mirrored = uint32(uint32(stage_half << uint32(1)) - uint32(1))
-                    _compare_exchange_padded(
-                        tile, half, mirrored, ulane, uint32(WARP), comparators
-                    )
-                    cuda.syncwarp()
-                    half = uint32(half >> uint32(1))
-                    while half >= uint32(WARP):
-                        _compare_exchange_padded(
-                            tile, half, half, ulane, uint32(WARP), comparators
-                        )
-                        cuda.syncwarp()
-                        half = uint32(half >> uint32(1))
-                    if stage_half == comparators:
-                        chunk = uint32(0)
-                        while chunk < ulength:
-                            idx = uint32(chunk + ulane)
-                            v = _warp_bitonic_merge_32_i32(tile[idx], lane)
-                            if idx < ulength:
-                                indices[start_i + int64(idx)] = v
-                            chunk = uint32(chunk + uint32(WARP))
-                    else:
-                        chunk = uint32(0)
-                        while chunk < padded:
-                            idx = uint32(chunk + ulane)
-                            tile[idx] = _warp_bitonic_merge_32_i32(tile[idx], lane)
-                            chunk = uint32(chunk + uint32(WARP))
-                    cuda.syncwarp()
-                    stage_half = uint32(stage_half << uint32(1))
+                _warp_merge_tile_stages(tile, padded, ulane, lane)
+                chunk = uint32(0)
+                while chunk < ulength:
+                    idx = uint32(chunk + ulane)
+                    v = _warp_bitonic_merge_32(tile[idx], lane)
+                    if idx < ulength:
+                        indices[start_i + int64(idx)] = v
+                    chunk = uint32(chunk + uint32(WARP))
+                cuda.syncwarp()
         row += stride
 
 
@@ -414,6 +360,46 @@ def _compare_exchange_pairs(
 
 
 @cuda.jit(device=True, inline=True)
+def _load_pair_tile(
+    tile, indices, distances, base_slot, tlen, ufirst, ustep, by_distance
+):
+    """Pack ``(indices, distances)[base_slot : base_slot + tlen]`` into ``tile``."""
+    item = ufirst
+    while item < tlen:
+        slot = base_slot + int64(item)
+        tile[item] = _pack_pair(indices[slot], distances[slot], by_distance)
+        item = uint32(item + ustep)
+    cuda.syncthreads()
+
+
+@cuda.jit(device=True, inline=True)
+def _store_pair_tile(
+    tile,
+    indices,
+    distances,
+    base_slot,
+    tlen,
+    ufirst,
+    ustep,
+    by_distance,
+    with_distances,
+):
+    """Unpack ``tile[:tlen]`` into ``(indices, distances)[base_slot:]``."""
+    item = ufirst
+    while item < tlen:
+        _write_match(
+            tile[item],
+            base_slot + int64(item),
+            indices,
+            distances,
+            by_distance,
+            with_distances,
+        )
+        item = uint32(item + ustep)
+    cuda.syncthreads()
+
+
+@cuda.jit(device=True, inline=True)
 def _sort_pairs_by_block(
     indices, distances, start, length, tile, first, step, by_distance
 ):
@@ -441,25 +427,22 @@ def _sort_pairs_by_block(
         rem = uint32(ulength - base)
         tlen = tile_cap if rem > tile_cap else rem
         if tlen > uint32(1):
-            item = ufirst
-            while item < tlen:
-                slot = start + int64(base + item)
-                tile[item] = _pack_pair(indices[slot], distances[slot], by_distance)
-                item = uint32(item + ustep)
-            cuda.syncthreads()
+            base_slot = start + int64(base)
+            _load_pair_tile(
+                tile, indices, distances, base_slot, tlen, ufirst, ustep, by_distance
+            )
             _sort_by_block(tile, int32(tlen), first, step)
-            item = ufirst
-            while item < tlen:
-                _write_match(
-                    tile[item],
-                    start + int64(base + item),
-                    indices,
-                    distances,
-                    by_distance,
-                    True,
-                )
-                item = uint32(item + ustep)
-            cuda.syncthreads()
+            _store_pair_tile(
+                tile,
+                indices,
+                distances,
+                base_slot,
+                tlen,
+                ufirst,
+                ustep,
+                by_distance,
+                True,
+            )
         base = uint32(base + tile_cap)
 
     # Phase 2: outer bitonic merges across tiles (stage_half >= BLOCK_ROW).
@@ -503,12 +486,17 @@ def _sort_pairs_by_block(
             rem = uint32(ulength - base)
             tlen = tile_cap if rem > tile_cap else rem
             if tlen > uint32(1):
-                item = ufirst
-                while item < tlen:
-                    slot = start + int64(base + item)
-                    tile[item] = _pack_pair(indices[slot], distances[slot], by_distance)
-                    item = uint32(item + ustep)
-                cuda.syncthreads()
+                base_slot = start + int64(base)
+                _load_pair_tile(
+                    tile,
+                    indices,
+                    distances,
+                    base_slot,
+                    tlen,
+                    ufirst,
+                    ustep,
+                    by_distance,
+                )
                 tpad = uint32(1)
                 while tpad < tlen:
                     tpad = uint32(tpad << uint32(1))
@@ -518,18 +506,17 @@ def _sort_pairs_by_block(
                     _compare_exchange(tile, tlen, mhalf, mhalf, ufirst, ustep, tcomp)
                     cuda.syncthreads()
                     mhalf = uint32(mhalf >> uint32(1))
-                item = ufirst
-                while item < tlen:
-                    _write_match(
-                        tile[item],
-                        start + int64(base + item),
-                        indices,
-                        distances,
-                        by_distance,
-                        True,
-                    )
-                    item = uint32(item + ustep)
-                cuda.syncthreads()
+                _store_pair_tile(
+                    tile,
+                    indices,
+                    distances,
+                    base_slot,
+                    tlen,
+                    ufirst,
+                    ustep,
+                    by_distance,
+                    True,
+                )
             base = uint32(base + tile_cap)
 
         stage_half = uint32(stage_half << uint32(1))
@@ -578,7 +565,7 @@ def _sort_short_pairs(
                     k0 = _pack_pair(indices[s0], distances[s0], by_distance)
                 else:
                     k0 = int64(LARGEST)
-                lower = _sort_lanes(k0, lane)
+                lower = _warp_sort_32(k0, lane)
                 if length <= int32(WARP):
                     if ulane < ulength:
                         _write_match(
@@ -596,8 +583,8 @@ def _sort_short_pairs(
                         k1 = _pack_pair(indices[s1], distances[s1], by_distance)
                     else:
                         k1 = int64(LARGEST)
-                    upper = _sort_lanes(k1, lane)
-                    lower, upper = _merge_lanes(lower, upper, lane)
+                    upper = _warp_sort_32(k1, lane)
+                    lower, upper = _warp_merge_64(lower, upper, lane)
                     _write_match(
                         lower,
                         start_i + int64(ulane),
@@ -628,50 +615,27 @@ def _sort_short_pairs(
                             k = _pack_pair(indices[slot], distances[slot], by_distance)
                         else:
                             k = int64(LARGEST)
-                        tile[idx] = _sort_lanes(k, lane)
+                        tile[idx] = _warp_sort_32(k, lane)
                     else:
                         tile[idx] = int64(LARGEST)
                     chunk = uint32(chunk + uint32(WARP))
                 cuda.syncwarp()
-                comparators = uint32(padded >> uint32(1))
-                stage_half = uint32(WARP)
-                while stage_half <= comparators:
-                    half = stage_half
-                    mirrored = uint32(uint32(stage_half << uint32(1)) - uint32(1))
-                    _compare_exchange_padded(
-                        tile, half, mirrored, ulane, uint32(WARP), comparators
-                    )
-                    cuda.syncwarp()
-                    half = uint32(half >> uint32(1))
-                    while half >= uint32(WARP):
-                        _compare_exchange_padded(
-                            tile, half, half, ulane, uint32(WARP), comparators
+                _warp_merge_tile_stages(tile, padded, ulane, lane)
+                chunk = uint32(0)
+                while chunk < ulength:
+                    idx = uint32(chunk + ulane)
+                    k = _warp_bitonic_merge_32(tile[idx], lane)
+                    if idx < ulength:
+                        _write_match(
+                            k,
+                            start_i + int64(idx),
+                            indices,
+                            distances,
+                            by_distance,
+                            with_distances,
                         )
-                        cuda.syncwarp()
-                        half = uint32(half >> uint32(1))
-                    if stage_half == comparators:
-                        chunk = uint32(0)
-                        while chunk < ulength:
-                            idx = uint32(chunk + ulane)
-                            k = _warp_bitonic_merge_32(tile[idx], lane)
-                            if idx < ulength:
-                                _write_match(
-                                    k,
-                                    start_i + int64(idx),
-                                    indices,
-                                    distances,
-                                    by_distance,
-                                    with_distances,
-                                )
-                            chunk = uint32(chunk + uint32(WARP))
-                    else:
-                        chunk = uint32(0)
-                        while chunk < padded:
-                            idx = uint32(chunk + ulane)
-                            tile[idx] = _warp_bitonic_merge_32(tile[idx], lane)
-                            chunk = uint32(chunk + uint32(WARP))
-                    cuda.syncwarp()
-                    stage_half = uint32(stage_half << uint32(1))
+                    chunk = uint32(chunk + uint32(WARP))
+                cuda.syncwarp()
         row += stride
 
 
@@ -704,24 +668,28 @@ def _sort_long_pairs(
         if length > int32(1):
             ulength = uint32(length)
             if length <= int32(BLOCK_ROW):
-                item = uthread
-                while item < ulength:
-                    slot = start_i + int64(item)
-                    tile[item] = _pack_pair(indices[slot], distances[slot], by_distance)
-                    item = uint32(item + ubdim)
-                cuda.syncthreads()
+                _load_pair_tile(
+                    tile,
+                    indices,
+                    distances,
+                    start_i,
+                    ulength,
+                    uthread,
+                    ubdim,
+                    by_distance,
+                )
                 _sort_by_block(tile, length, thread, bdim)
-                item = uthread
-                while item < ulength:
-                    _write_match(
-                        tile[item],
-                        start_i + int64(item),
-                        indices,
-                        distances,
-                        by_distance,
-                        with_distances,
-                    )
-                    item = uint32(item + ubdim)
+                _store_pair_tile(
+                    tile,
+                    indices,
+                    distances,
+                    start_i,
+                    ulength,
+                    uthread,
+                    ubdim,
+                    by_distance,
+                    with_distances,
+                )
             else:
                 _sort_pairs_by_block(
                     indices,
@@ -733,7 +701,7 @@ def _sort_long_pairs(
                     bdim,
                     by_distance,
                 )
-            cuda.syncthreads()
+                cuda.syncthreads()
         entry += gdim
 
 
