@@ -642,7 +642,7 @@ assert np.array_equal(c1, np.ones(5000, np.int32))
 assert np.array_equal(cs, np.full(5000, 16, np.int32))
 assert np.array_equal(cu, cs)
 assert np.array_equal(np.sort(du, axis=1), ds)
-for spec in ((3, True, True), (3, False, True), (3, False, False)):
+for spec in ((True, True), (False, True), (False, False)):
     fn = _make_cell_knn_runner(*spec)
     assert sum(fn.stats.cache_hits.values()) >= 1, (spec, fn.stats)
     assert sum(fn.stats.cache_misses.values()) == 0, (spec, fn.stats)
