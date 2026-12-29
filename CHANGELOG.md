@@ -40,12 +40,19 @@ control, and zero-allocation `@njit` CPU primitives upgrade (Tiers 0, 1, and 2).
   launches; `100K × 3D` GPU build `0.780 → 0.714 ms`, **1.09× faster**) and
   extended single-block `inclusive_scan`/`exclusive_offsets` up to `8,192`
   items (1 launch instead of 3 on 4K–8K tiles, unified on `_scan_tile`).
-- **True zero-sync async device radius (`_build.py`, `_radius_search.py`,
-  `_engine.py`):** Piggybacked `<= 32` bytes of root bounds onto
-  `bounding_box`'s existing finiteness sync (`m <= 4`), gated
-  `_get_density_summary` behind `allow_sync` + `walk == "auto"`, made its copy
-  stream-local (never touching `default_stream()`), and expanded `_hit_est_cache`
-  to 32 radii per tree.
+- **Zero-sync 2-boundary GPU walk dispatch & GPU maintainability cleanup
+  (`_search.py`, `_radius_search.py`, `_stack_search.py`, `_warp_search.py`,
+  `_results.py`, `_engine.py`, `_build.py`):** Removed **~740 net lines** of
+  dead GPU walks/legacy `int64` key fills, duplicated `_results.py` bitonic
+  helpers (preserving exact 40/29/40/34 hardware register counts and 0 B local
+  memory), and the entire host-side density-estimation + 11-constant heuristic
+  table, replacing walk dispatch with two zero-sync boundaries (`k is None` or
+  `3 * d + k >= 17` for `k <= 64` → `"warp"`, else `"stack"`; `d <= 5` on warp
+  radius → `coarse_leaf`):
+  - Eliminates all hidden host syncs and filamentary density mis-guesses on
+    pre-allocated async GPU calls (`cosmicweb.csv` 4K-tiled `walk="auto"`:
+    `12.18 → 11.86 ms`, full 281K zero-alloc `8.99 ms`).
+  - Speeds up standard `1M × 3D` GPU radius (`34.3 → 31.7 ms`, **1.08×**).
 - **Spatially-coherent CPU cell batching (`_cpu_search.py`):** Anchored tile
   routing at the tile bounding box's lowest common ancestor (`_find_lca_from_bbox`)
   with adaptive cell depths (`_choose_tile_cell_depths`) and flat work-stealing

@@ -123,10 +123,8 @@ flowchart LR
 1. **Root box and finiteness.** `_bounding_box_kernel` reduces the root
    bounding box in shared memory (up to 64 axes in shared memory, global
    atomics beyond) while checking that every coordinate is finite. Only the
-   4-byte `nonfinite` flag (plus `<= 32` bytes of root bounds for `m <= 4`,
-   piggybacked on the same sync so later async `walk="auto"` device searches
-   can estimate hit density without forcing a host sync) is read back to the
-   host; `root_lower` and `root_upper` remain on the GPU.
+   4-byte `nonfinite` flag is read back to the host; `root_lower` and
+   `root_upper` remain on the GPU.
 2. **Top levels (`node_size > 4,096`).** Every coordinate maps to an
    order-preserving unsigned integer key (`-0.0` mapped to `0.0`). For each
    level:
@@ -171,16 +169,16 @@ accepts caller scratch for arbitrary block sizes.
 Batched searches are split cleanly across three internal modules:
 
 - **`_stack_search.py` (one thread per query).** Literal Numba CUDA port of
-  cudaKDTree's stack traversal (`traverse_default`), stack-free traversal
-  (`traverse_stack_free`), closest-corner tracking (`traverse_cct`), and result
-  objects (`FCPResult` and `FlexHeapCandidateList`). Each thread holds its
-  query in registers (register select chain up to 8 dimensions, avoiding local
-  memory spills) and keeps a 30-entry `(node, plane_dist)` stack. Small k-NN
-  heaps live in per-thread arrays (16 or 64 int64 keys); larger `k > 64` use a
-  per-query scratch row in global memory. A cached top-of-heap threshold
-  rejects out-of-range candidates before touching the heap. Within the stack
-  walk, both `k = 1` and `k > 1` break equal distances by smallest tree row,
-  so `nearest` and `nearest_k(k=1)` agree on ties.
+  cudaKDTree's stack traversal (`traverse_default`) and result objects
+  (`FCPResult` and `FlexHeapCandidateList`), plus `_make_stack_free_move` for
+  `gputree.cuda.radius_next`. Each thread holds its query in registers
+  (register select chain up to 8 dimensions, avoiding local memory spills) and
+  keeps a 30-entry `(node, plane_dist)` stack. Small k-NN heaps live in
+  per-thread arrays (16 or 64 int64 keys); larger `k > 64` use a per-query
+  scratch row in global memory. A cached top-of-heap threshold rejects
+  out-of-range candidates before touching the heap. Within the stack walk, both
+  `k = 1` and `k > 1` break equal distances by smallest tree row, so `nearest`
+  and `nearest_k(k=1)` agree on ties.
 - **`_warp_search.py` (one warp per query).** All 32 lanes walk the same CCT
   path down to the leaves in lockstep: each split plane is one broadcast read,
   and lane `t` holds stack entry `t` (node, corner, and cached corner distance
@@ -195,18 +193,14 @@ Batched searches are split cleanly across three internal modules:
   - Radius counts and fills use warp ballots and `popc` prefix offsets.
 - **`_search.py` (walk selection and dispatch).** Public calls accept
   `walk="auto"` (default), `"stack"`, or `"warp"` (`"warp"` supports `k <= 64`
-  and all radius searches). `_search.select_walk` picks:
-  - `"stack"` whenever `k > 64`;
-  - `"warp"` for small batches (`<= 4,096` queries, both k-NN and radius) so
-    all SMs stay busy;
-  - `"warp"` on heavy trees (`m >= 5` or `n >= 2**21`) for `k > 1`, radius
-    searches, all 6D+ `k = 1`, and 5D `k = 1` when `n >= 2**21` or
-    `n_queries <= 16,384`;
-  - `"warp"` on light trees for `8 <= k <= 64` in 3D/4D (`16 <= k <= 64` in
-    1D/2D), for radius counts when local upper-tree (level-10) box volumes
-    estimate `expected_hits >= 32` in 3D (`128` in 1D/2D, `16` in 4D), and for
-    radius fills when `mean_hits >= 20` in 3D (`40` in 1D/2D, `12` in 4D, with
-    coarse ~2× warp leaves in `<= 4D` when hits `>= 64`); `"stack"` otherwise.
+  and all radius searches). Dispatch uses two simple, zero-sync boundaries
+  without any host-side density estimation:
+  - **`stack` vs `warp` (`select_walk`):** radius searches (`k is None`) always
+    take `"warp"`; `k > 64` always takes `"stack"`; `1 <= k <= 64` takes
+    `"warp"` when `3 * dimensions + k >= 17` and `"stack"` otherwise.
+  - **`warp` vs `warp + coarse_leaf` (`use_coarse_leaf`):** warp radius
+    searches stop one level shallower (~64–128 pts/leaf) when `dimensions <= 5`
+    to trade an inner tree level for fuller 32-lane leaf scans.
 
 **Arithmetic.** Every squared distance is computed in float32 using fused
 multiply-adds (`_arithmetic.coordinate_squared_distance`) and returned squared
@@ -268,8 +262,8 @@ at the same speed.
   Batched kernels back the heap with a single `int64` array; `nearest_k` backs
   it directly with the caller's `(distances, indices)` arrays, imposing no
   upper limit on `k`.
-- **Resumable `radius_next`.** Shares `_make_stack_free_move` with the batched
-  stack-free walk, storing only `(node, previous, row)` across calls and
+- **Resumable `radius_next`.** Uses `_make_stack_free_move` from
+  `_stack_search.py`, storing only `(node, previous, row)` across calls and
   yielding matches in depth-first, near-child-first order.
 
 ## Streams, lifetimes and pickling
@@ -299,8 +293,7 @@ at the same speed.
   `Pipeline` and finish in one `download_many` stream sync; pre-allocated async
   device searches (`device_query_radius` with `offsets`, `indices`, `counts`
   and `device_query_length` with `out`) run with zero device allocations and
-  zero host syncs (using piggybacked root bounds for `walk="auto"` density
-  estimates rather than blocking on `_get_density_summary`).
+  zero host syncs.
 - **Multi-stream host ring pipelines (`_pipeline.py`).** Large host batches
   split into up to 8 chunks of at least 65,536 queries cycled across a 3-stream
   non-blocking ring (`RING_STREAMS = 3`), releasing chunk buffers via
