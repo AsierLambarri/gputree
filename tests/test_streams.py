@@ -381,14 +381,13 @@ class StreamsAndMemory(unittest.TestCase):
         d_idx = cuda.device_array(len(want_idx) + 16, np.int32, stream=nb_numba)
         d_d2 = cuda.device_array(len(want_idx) + 16, np.float32, stream=nb_numba)
 
-        # Fresh tree: async device calls must not force _get_density_summary host sync.
+        # Fresh tree: async device calls run zero-sync with caller out/counts buffers.
         fresh = gputree.KDTree(self.points[:20_000])
         d_cnt_half = d_cnt[:4096]
         len_out = gpu.device_query_length(
             fresh, queries[:4096], 0.02, stream=stream, out=d_cnt_half
         )
         self.assertIs(len_out, d_cnt_half)
-        self.assertIsNone(fresh._engine._density_summary)
         got_d2, got_idx, got_cnt, got_off = gpu.device_query_radius(
             self.tree,
             queries,

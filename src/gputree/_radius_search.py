@@ -9,26 +9,17 @@ GPU, with the walk that ``walk`` selects
 flat arrays with row offsets, so no per-query object is built.
 """
 
-import math
-
 import numpy as np
-from cuda.bindings import driver
 
 from . import _search
-from ._box_tree import leaf_depth
 from ._device import (
-    _check,
-    check_device,
     close_on_stream,
-    default_stream,
     empty,
     ensure_device,
     last_item,
-    pointer,
     record,
     to_device,
     to_host,
-    wait_for,
 )
 from ._pinned import (
     StagingRing,
@@ -50,52 +41,6 @@ from ._validation import (
     check_disjoint,
     check_output,
 )
-
-_DENSITY_MAX_LEVEL = 10
-"""Deepest box level sampled for local-density walk selection (<= 1,024 boxes)."""
-
-_HIT_EST_CACHE_MAX = 32
-"""Maximum distinct radii cached per tree for hit-count estimation."""
-
-
-def _ball_volume_log_constants(m):
-    """Return log unit-ball volume constants for effective dimensions ``0..m``."""
-    return np.array(
-        [
-            0.5 * d * math.log(math.pi) - math.lgamma(0.5 * d + 1.0)
-            for d in range(m + 1)
-        ],
-        dtype=np.float64,
-    )
-
-
-def _build_density_summary(lo, hi, n_points):
-    """Precompute per-box spans and log-volumes for fast local hit estimation."""
-    m, n_boxes = lo.shape
-    spans = np.maximum(hi.astype(np.float64) - lo.astype(np.float64), 0.0)
-    max_s = spans.max(axis=0, keepdims=True)
-    log_spans = np.log(np.where(spans > 0.0, spans, 1.0))
-    log_c = _ball_volume_log_constants(m)
-    return spans, max_s, log_spans, float(n_points) / float(n_boxes), log_c
-
-
-def _estimate_hits_from_summary(summary, r, n_points):
-    """Return mean expected hits/query for radius ``r`` from a density summary."""
-    spans, max_s, log_spans, p_box, log_c = summary
-    active = (spans > 0.0) & ((spans >= 0.1 * max_s) | (spans > 2.0 * r))
-    d_eff = active.sum(axis=0)
-    ex = (
-        log_c[d_eff]
-        + d_eff * math.log(r)
-        - np.where(active, log_spans, 0.0).sum(axis=0)
-    )
-    n_float = float(n_points)
-    est = np.where(
-        ex >= 30.0,
-        n_float,
-        np.minimum(n_float, p_box * np.exp(np.minimum(ex, 30.0))),
-    )
-    return float(est.mean())
 
 
 class RadiusSearchMixin:
@@ -129,7 +74,6 @@ class RadiusSearchMixin:
             device_radii,
             stream,
             walk,
-            allow_sync=isinstance(queries, np.ndarray),
             out=out,
         )
         if device_queries is not queries:
@@ -165,7 +109,7 @@ class RadiusSearchMixin:
             return host_counts
         counts, copies = host_empty((n_queries,), INDEX)
         is_scalar = isinstance(radii, float)
-        resolved = self._count_walk(walk, n_queries, radii)
+        resolved = self._walk(walk)
         with Pipeline(self, n_queries) as pipeline:
             for chunk in pipeline.chunks:
                 device_queries = to_device(chunk.rows(queries), chunk.stream)
@@ -185,182 +129,16 @@ class RadiusSearchMixin:
                 close_on_stream(chunk.stream, device_counts)
         return counts
 
-    def _get_density_summary(self, stream=None):
-        """Lazily fetch equal-mass tight sub-boxes for local hit-count estimation.
-
-        Copies at most ``2 * m * 1024`` floats (<= 32 KB for ``m <= 4``) from
-        level ``min(leaf_depth(n), 10)`` of the already-built box tree once per
-        tree, avoiding any build-time or k-NN overhead while accurately
-        capturing local density on clustered, manifold, anisotropic and
-        heavy-tailed point clouds.
-        """
-        summary = self._density_summary
-        if summary is not None:
-            return summary
-        bt = None if self._host_arrays is not None else self.box_tree()
-        with self._lock:
-            summary = self._density_summary
-            if summary is not None:
-                return summary
-            level = min(leaf_depth(self.n), _DENSITY_MAX_LEVEL)
-            n_boxes = 1 << level
-            host_arrays = self._host_arrays
-            if host_arrays is not None:
-                lo = host_arrays[2][:, n_boxes : 2 * n_boxes]
-                hi = host_arrays[3][:, n_boxes : 2 * n_boxes]
-            else:
-                check_device(self.device_id)
-                copy_stream = default_stream() if stream is None else stream
-                if not self._ready_done:
-                    self._ready_done = wait_for(copy_stream, self._ready)
-                lo = np.empty((self.m, n_boxes), dtype=self.dtype)
-                hi = np.empty((self.m, n_boxes), dtype=self.dtype)
-                row_stride = bt.lower.shape[1] * self.dtype.itemsize
-                col_offset = n_boxes * self.dtype.itemsize
-                row_bytes = n_boxes * self.dtype.itemsize
-                lo_ptr = pointer(bt.lower)
-                hi_ptr = pointer(bt.upper)
-                stream_handle = int(copy_stream.handle)
-                for axis in range(self.m):
-                    src_off = axis * row_stride + col_offset
-                    _check(
-                        driver.cuMemcpyDtoHAsync(
-                            lo[axis].ctypes.data,
-                            lo_ptr + src_off,
-                            row_bytes,
-                            stream_handle,
-                        )
-                    )
-                    _check(
-                        driver.cuMemcpyDtoHAsync(
-                            hi[axis].ctypes.data,
-                            hi_ptr + src_off,
-                            row_bytes,
-                            stream_handle,
-                        )
-                    )
-                copy_stream.sync()
-            summary = _build_density_summary(lo, hi, self.n)
-            self._density_summary = summary
-            return summary
-
-    def _estimate_hits(self, radii, *, stream=None, allow_sync=True):
-        """Estimate expected matches/query from local tight sub-boxes for scalar ``r``.
-
-        When ``allow_sync`` is False and the level-10 density summary is not
-        yet cached on the host, falls back to the already-host-resident root
-        bounding box so asynchronous device calls never force a host sync.
-        """
-        if (
-            self.n <= 0
-            or self.m >= _search.HEAVY_DIMENSIONS
-            or not isinstance(radii, float)
-        ):
-            return None
-        r = abs(radii)
-        if math.isinf(r):
-            return float(self.n)
-        if not (r > 0.0):
-            return 0.0
-        use_exact = (
-            self._density_summary is not None
-            or self._host_arrays is not None
-            or allow_sync
-        )
-        cache_key = (use_exact, r)
-        cached = self._hit_est_cache.get(cache_key)
-        if cached is not None:
-            return cached
-        if use_exact:
-            summary = self._get_density_summary(stream=stream)
-        else:
-            root_bounds = getattr(self, "_root_bounds", None)
-            if root_bounds is None:
-                return None
-            lo, hi = root_bounds
-            summary = _build_density_summary(lo[:, None], hi[:, None], self.n)
-        result = _estimate_hits_from_summary(summary, r, self.n)
-        if len(self._hit_est_cache) >= _HIT_EST_CACHE_MAX:
-            self._hit_est_cache.clear()
-        self._hit_est_cache[cache_key] = result
-        return result
-
-    def _count_device(self, queries, radii, stream, walk, *, allow_sync=True, out=None):
+    def _count_device(self, queries, radii, stream, walk, *, out=None):
         """Count radius matches of device queries into ``out`` or a new array."""
         counts = empty(len(queries), INDEX, stream=stream) if out is None else out
-        resolved = self._count_walk(
-            walk, len(queries), radii, stream=stream, allow_sync=allow_sync
-        )
-        coarse = False
-        if resolved == "warp" and self.m <= 4:
-            expected = self._estimate_hits(
-                radii,
-                stream=stream,
-                allow_sync=allow_sync and walk == "auto",
-            )
-            coarse = expected is not None and expected >= _search.COARSE_LEAF_HITS
-        _search.count(
-            self.box_tree(),
-            queries,
-            radii,
-            counts,
-            stream,
-            walk=resolved,
-            coarse_leaf=coarse,
-        )
+        resolved = self._walk(walk)
+        _search.count(self.box_tree(), queries, radii, counts, stream, walk=resolved)
         return counts
 
-    def _count_walk(
-        self, walk, n_queries=None, radii=None, *, stream=None, allow_sync=True
-    ):
-        """Return the walk for a radius count pass on this tree."""
-        if (
-            walk != "auto"
-            or (n_queries is not None and n_queries <= _search.SMALL_BATCH)
-            or self.m >= _search.HEAVY_DIMENSIONS
-            or self.n >= _search.HEAVY_POINTS
-        ):
-            expected = None
-        else:
-            expected = self._estimate_hits(radii, stream=stream, allow_sync=allow_sync)
-        return _search.select_walk(
-            walk, self.n, self.m, n_queries=n_queries, expected_hits=expected
-        )
-
-    def _fill_walk(
-        self,
-        walk,
-        total_matches,
-        n_queries,
-        radii=None,
-        *,
-        stream=None,
-        allow_sync=True,
-    ):
-        """Return the walk for a radius fill pass using exact or estimated mean hits."""
-        if walk != "auto":
-            return _search.select_walk(walk, self.n, self.m, n_queries=n_queries)
-        if total_matches is not None and n_queries:
-            mean_hits = float(total_matches) / float(n_queries)
-        elif (
-            (n_queries is not None and n_queries <= _search.SMALL_BATCH)
-            or self.m >= _search.HEAVY_DIMENSIONS
-            or self.n >= _search.HEAVY_POINTS
-        ):
-            mean_hits = None
-        else:
-            mean_hits = self._estimate_hits(radii, stream=stream, allow_sync=allow_sync)
-        return _search.select_walk(
-            walk,
-            self.n,
-            self.m,
-            n_queries=n_queries,
-            mean_hits=mean_hits,
-        )
-
-    def _walk(self, walk, n_queries=None):
+    def _walk(self, walk):
         """Return the walk of a radius search on this tree."""
-        return _search.select_walk(walk, self.n, self.m, n_queries=n_queries)
+        return _search.select_walk(walk, self.n, self.m)
 
     def radius_rows(self, queries, radii, *, order=None, walk="auto", distances=False):
         """List radius matches on the host as :class:`~gputree._rows.Rows`.
@@ -405,13 +183,13 @@ class RadiusSearchMixin:
         ever live concurrently while compute and D2H overlap fully.
         """
         n_queries = len(queries)
-        count_walk = self._count_walk(walk, n_queries, radii)
+        resolved_walk = self._walk(walk)
         is_scalar = isinstance(radii, float)
         offsets = np.empty(n_queries + 1, OFFSET)
         counts = np.empty(n_queries, INDEX)
         with Pipeline(self, n_queries) as pipeline:
             counted = [
-                self._count_chunk(chunk, queries, radii, count_walk)
+                self._count_chunk(chunk, queries, radii, resolved_walk)
                 for chunk in pipeline.chunks
             ]
             plan, total = [], 0
@@ -436,20 +214,18 @@ class RadiusSearchMixin:
             staged = [is_pageable_output(host, copies) for host, copies in outputs]
             if any(staged):
                 self._download_rows_staged(
-                    plan, outputs, staged, order, walk, radii, is_scalar, distances
+                    plan, outputs, staged, order, resolved_walk, is_scalar, distances
                 )
             else:
                 self._download_rows_pinned(
-                    plan, outputs, order, walk, radii, is_scalar, distances
+                    plan, outputs, order, resolved_walk, is_scalar, distances
                 )
         rows = [Rows(host, offsets) for host, _ in outputs]
         if distances:
             return rows[1], rows[0], counts
         return rows[0], counts
 
-    def _launch_row_chunk(
-        self, entry, fill_done, order, walk, radii, is_scalar, distances
-    ):
+    def _launch_row_chunk(self, entry, fill_done, order, walk, is_scalar, distances):
         """Launch Stage 2 fill+sort for one chunk and return its outputs and event."""
         chunk, (d_queries, d_radii, d_offsets), start, matches = entry
         stream = chunk.stream
@@ -463,12 +239,6 @@ class RadiusSearchMixin:
             # at full SM throughput and begins its D2H copy immediately while
             # the next chunk fills.
             stream.wait(fill_done)
-        fill_walk = self._fill_walk(walk, matches, len(chunk), radii)
-        coarse = (
-            fill_walk == "warp"
-            and self.m <= 4
-            and matches >= _search.COARSE_LEAF_HITS * len(chunk)
-        )
         indices = empty(matches, INDEX, stream=stream)
         found = empty(matches, FLOAT, stream=stream) if distances else None
         self._fill_sorted(
@@ -478,23 +248,20 @@ class RadiusSearchMixin:
             indices,
             found,
             order,
-            fill_walk,
+            walk,
             stream,
-            coarse_leaf=coarse,
         )
         new_done = record(stream)
         close_on_stream(stream, d_queries, None if is_scalar else d_radii, d_offsets)
         device_outs = (indices,) if found is None else (indices, found)
         return (stream, device_outs, start, matches), new_done
 
-    def _download_rows_pinned(
-        self, plan, outputs, order, walk, radii, is_scalar, distances
-    ):
+    def _download_rows_pinned(self, plan, outputs, order, walk, is_scalar, distances):
         """Stream all-pinned chunk outputs directly over the 3-stream ring."""
         fill_done = None
         for entry in plan:
             launched, fill_done = self._launch_row_chunk(
-                entry, fill_done, order, walk, radii, is_scalar, distances
+                entry, fill_done, order, walk, is_scalar, distances
             )
             if launched is None:
                 continue
@@ -510,7 +277,7 @@ class RadiusSearchMixin:
             close_on_stream(stream, *device_outs)
 
     def _download_rows_staged(
-        self, plan, outputs, staged, order, walk, radii, is_scalar, distances
+        self, plan, outputs, staged, order, walk, is_scalar, distances
     ):
         """Overlap GPU fill+sort with async pinned staging for pageable outputs."""
         fill_done = None
@@ -542,7 +309,7 @@ class RadiusSearchMixin:
         with StagingRing() as staging:
             for entry in plan:
                 next_launched, fill_done = self._launch_row_chunk(
-                    entry, fill_done, order, walk, radii, is_scalar, distances
+                    entry, fill_done, order, walk, is_scalar, distances
                 )
                 if next_launched is not None:
                     queue_pinned(next_launched)
@@ -562,8 +329,6 @@ class RadiusSearchMixin:
         order,
         walk,
         stream,
-        *,
-        coarse_leaf=False,
     ):
         """Fill the CSR rows ``offsets`` into ``indices`` (and ``distances``).
 
@@ -585,7 +350,6 @@ class RadiusSearchMixin:
                 stream,
                 walk=walk,
                 distances=distances,
-                coarse_leaf=coarse_leaf,
             )
             return
         if order == "index" and distances is None:
@@ -597,7 +361,6 @@ class RadiusSearchMixin:
                 indices,
                 stream,
                 walk=walk,
-                coarse_leaf=coarse_leaf,
             )
             sort_indices(offsets, indices, stream)
             return
@@ -615,7 +378,6 @@ class RadiusSearchMixin:
             stream,
             walk=walk,
             distances=pair_distances,
-            coarse_leaf=coarse_leaf,
         )
         sort_pairs(
             offsets,
@@ -638,13 +400,7 @@ class RadiusSearchMixin:
         device_radii = (
             radii if isinstance(radii, float) else to_device(chunk.rows(radii), stream)
         )
-        counts = self._count_device(
-            device_queries,
-            device_radii,
-            stream,
-            walk,
-            allow_sync=isinstance(queries, np.ndarray),
-        )
+        counts = self._count_device(device_queries, device_radii, stream, walk)
         offsets = empty(len(chunk) + 1, OFFSET, stream=stream)
         exclusive_offsets(counts, offsets, stream)
         close_on_stream(stream, counts)
@@ -687,12 +443,9 @@ class RadiusSearchMixin:
         ``indices`` and ``distances`` untouched.
         """
         n_queries = len(queries)
-        allow_sync = indices is None
         if stream is None:
             stream = self.use_stream()
-        count_walk = self._count_walk(
-            walk, n_queries, radii, stream=stream, allow_sync=allow_sync
-        )
+        resolved_walk = self._walk(walk)
         device_queries = ensure_device(queries, stream)
         device_radii = (
             radii if isinstance(radii, float) else ensure_device(radii, stream)
@@ -704,12 +457,10 @@ class RadiusSearchMixin:
             device_queries,
             device_radii,
             stream,
-            count_walk,
-            allow_sync=allow_sync and walk == "auto",
+            resolved_walk,
             out=counts_out,
         )
         exclusive_offsets(counts, offsets, stream)
-        total_matches = None
         if indices is None:
             total_matches = _total(offsets, stream)
             indices = empty(total_matches, INDEX, stream=stream)
@@ -719,34 +470,6 @@ class RadiusSearchMixin:
             )
         else:
             distances = None
-        fill_walk = self._fill_walk(
-            walk,
-            total_matches,
-            n_queries,
-            radii,
-            stream=stream,
-            allow_sync=allow_sync,
-        )
-        coarse_fill = (
-            fill_walk == "warp"
-            and self.m <= 4
-            and (
-                (
-                    total_matches is not None
-                    and total_matches >= _search.COARSE_LEAF_HITS * n_queries
-                )
-                or (
-                    total_matches is None
-                    and (
-                        est := self._estimate_hits(
-                            radii, stream=stream, allow_sync=False
-                        )
-                    )
-                    is not None
-                    and est >= _search.COARSE_LEAF_HITS
-                )
-            )
-        )
         self._fill_sorted(
             device_queries,
             device_radii,
@@ -754,9 +477,8 @@ class RadiusSearchMixin:
             indices,
             distances,
             order,
-            fill_walk,
+            resolved_walk,
             stream,
-            coarse_leaf=coarse_fill,
         )
         if device_queries is not queries:
             close_on_stream(stream, device_queries)

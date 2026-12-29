@@ -36,84 +36,30 @@ from ._warp_search import (
 PUBLIC_WALKS = ("auto", "stack", "warp")
 """The walks the public calls accept; ``"auto"`` applies :func:`select_walk`."""
 
-HEAVY_POINTS = 2**21
-"""Trees of this many points are heavy: in 3D their points outgrow a 24 MB L2."""
+WARP_KNN_THRESHOLD = 17
+"""Linear hyperplane ``3 * dimensions + k >= 17`` separating warp from stack k-NN."""
 
-HEAVY_DIMENSIONS = 5
-"""Trees in this many dimensions or more are heavy."""
-
-LIGHT_WARP_K = 8
-"""Smallest ``k`` that the warp walk answers on a light 3D/4D tree (16 in 1D/2D)."""
-
-SMALL_BATCH = 4096
-"""Small batches leave SMs idle at one thread per query; warps fill them."""
-
-COUNT_WARP_HITS = 32.0
-"""Expected matches/query above which the warp walk beats stack on 3D radius count."""
-
-COUNT_WARP_HITS_2D = 128.0
-"""Expected matches/query above which the warp walk beats stack on 1D/2D count."""
-
-COUNT_WARP_HITS_4D = 16.0
-"""Expected matches/query above which the warp walk beats stack on 4D radius count."""
-
-FILL_WARP_HITS = 20.0
-"""Mean matches/query above which coalesced warp writes beat stack on 3D fill."""
-
-FILL_WARP_HITS_2D = 40.0
-"""Mean matches/query above which coalesced warp writes beat stack on 1D/2D fill."""
-
-FILL_WARP_HITS_4D = 12.0
-"""Mean matches/query above which coalesced warp writes beat stack on 4D fill."""
-
-COARSE_LEAF_HITS = 64.0
-"""Matches/query above which coarse (~2x) warp leaves speed up low-D radius walks."""
+COARSE_LEAF_MAX_DIM = 5
+"""Maximum dimension where warp radius walks stop one level shallower (~2x leaf)."""
 
 
-def _count_warp_hits(dimensions):
-    """Return the expected-hits threshold for warp radius count in ``dimensions``."""
-    if dimensions <= 2:
-        return COUNT_WARP_HITS_2D
-    if dimensions >= 4:
-        return COUNT_WARP_HITS_4D
-    return COUNT_WARP_HITS
+def use_coarse_leaf(walk, dimensions):
+    """Return True when a radius search should use ~2x coarser warp leaves."""
+    return walk == "warp" and dimensions <= COARSE_LEAF_MAX_DIM
 
 
-def _fill_warp_hits(dimensions):
-    """Return the mean-hits threshold for warp radius fill in ``dimensions``."""
-    if dimensions <= 2:
-        return FILL_WARP_HITS_2D
-    if dimensions >= 4:
-        return FILL_WARP_HITS_4D
-    return FILL_WARP_HITS
-
-
-def select_walk(
-    walk,
-    n_points,
-    dimensions,
-    k=None,
-    n_queries=None,
-    *,
-    expected_hits=None,
-    mean_hits=None,
-):
+def select_walk(walk, n_points, dimensions, k=None):
     """Return the walk of one call: ``k`` nearest neighbors, or radius when None.
 
     ``walk`` must be one of :data:`PUBLIC_WALKS`. A named walk is used as is,
-    except that the warp walk refuses ``k > 64``. ``"auto"`` chooses between
-    the stack and warp walks:
+    except that the warp walk refuses ``k > 64``. ``"auto"`` applies a single
+    zero-sync boundary between the stack and warp walks:
 
-    * ``k > 64`` always takes the stack walk;
-    * small batches (``<= 4,096`` queries) take the warp walk for both k-NN
-      (``k <= 64``) and radius searches so all SMs stay busy;
-    * heavy trees (``dimensions >= 5`` or ``n_points >= 2**21``) take the warp
-      walk for ``k > 1`` and radius searches, for all ``k == 1`` in 6D+, and
-      for ``k == 1`` in 5D with ``n_points >= 2**21`` or ``<= 16,384`` queries;
-    * light trees take the warp walk for ``8 <= k <= 64`` in 3D/4D and
-      ``16 <= k <= 64`` in 1D/2D, for radius count and fill above
-      dimension-scaled hit thresholds (:func:`_count_warp_hits`,
-      :func:`_fill_warp_hits`), and the stack walk otherwise.
+    * radius searches (``k is None``) always take ``"warp"`` for coalesced
+      ballot scans and writes across all densities and geometries;
+    * ``k > 64`` always takes ``"stack"`` (exceeds warp register heap);
+    * ``1 <= k <= 64`` takes ``"warp"`` when ``3 * dimensions + k >= 17``
+      and ``"stack"`` otherwise.
     """
     if walk not in PUBLIC_WALKS:
         raise ValueError(f"walk must be one of {PUBLIC_WALKS}, got {walk!r}")
@@ -121,28 +67,11 @@ def select_walk(
         raise ValueError(f"the warp walk supports k <= {WARP_MAX_K}, got {k}")
     if walk != "auto":
         return walk
-    if k is not None and k > WARP_MAX_K:
-        return "stack"
-    if n_queries is not None and n_queries <= SMALL_BATCH:
+    if k is None:
         return "warp"
-    if k == 1:
-        if dimensions >= 6:
-            return "warp"
-        if dimensions >= HEAVY_DIMENSIONS and (
-            n_points >= HEAVY_POINTS or (n_queries is not None and n_queries <= 16384)
-        ):
-            return "warp"
+    if k > WARP_MAX_K:
         return "stack"
-    if dimensions >= HEAVY_DIMENSIONS or n_points >= HEAVY_POINTS:
-        return "warp"
-    if k is not None:
-        cutoff = LIGHT_WARP_K if dimensions >= 3 else 16
-        return "warp" if k >= cutoff else "stack"
-    if mean_hits is not None:
-        return "warp" if mean_hits >= _fill_warp_hits(dimensions) else "stack"
-    if expected_hits is not None:
-        return "warp" if expected_hits >= _count_warp_hits(dimensions) else "stack"
-    return "stack"
+    return "warp" if 3 * dimensions + k >= WARP_KNN_THRESHOLD else "stack"
 
 
 _unused_scratch = {}
@@ -316,17 +245,20 @@ def nearest(
     return scratch
 
 
-def count(index, queries, radii, counts, stream, walk="stack", *, coarse_leaf=False):
+def count(index, queries, radii, counts, stream, walk="stack", *, coarse_leaf=None):
     """Count the points within ``radii`` (scalar or per-query) of every query."""
     if not len(queries):
         return
+    dimensions = queries.shape[1]
+    if coarse_leaf is None:
+        coarse_leaf = use_coarse_leaf(walk, dimensions)
     scalar = isinstance(radii, float)
     radii_arg = radii if scalar else as_device_array(radii)
     q_arr = as_device_array(queries)
     c_arr = as_device_array(counts)
     if walk == "warp":
         launch_kernel(
-            _warp_count_kernel(queries.shape[1], queries.dtype, scalar),
+            _warp_count_kernel(dimensions, queries.dtype, scalar),
             _warp_blocks(len(queries)),
             THREADS,
             stream,
@@ -337,7 +269,7 @@ def count(index, queries, radii, counts, stream, walk="stack", *, coarse_leaf=Fa
         )
         return
     launch_kernel(
-        _count_kernel(queries.shape[1], queries.dtype, scalar),
+        _count_kernel(dimensions, queries.dtype, scalar),
         _blocks(len(queries)),
         THREADS,
         stream,
@@ -358,7 +290,7 @@ def fill(
     walk="stack",
     distances=None,
     *,
-    coarse_leaf=False,
+    coarse_leaf=None,
 ):
     """Write the matches of every query ``i`` to ``output[offsets[i]:offsets[i + 1]]``.
 
@@ -369,6 +301,9 @@ def fill(
     """
     if not len(queries):
         return
+    dimensions = queries.shape[1]
+    if coarse_leaf is None:
+        coarse_leaf = use_coarse_leaf(walk, dimensions)
     layout = "indices" if distances is None else "distances"
     if distances is None:
         distances = no_distances()
@@ -380,7 +315,7 @@ def fill(
     dst_arr = as_device_array(distances)
     if walk == "warp":
         launch_kernel(
-            _warp_fill_kernel(queries.shape[1], queries.dtype, layout, scalar),
+            _warp_fill_kernel(dimensions, queries.dtype, layout, scalar),
             _warp_blocks(len(queries)),
             THREADS,
             stream,
@@ -393,7 +328,7 @@ def fill(
         )
         return
     launch_kernel(
-        _fill_kernel(queries.shape[1], queries.dtype, layout, scalar),
+        _fill_kernel(dimensions, queries.dtype, layout, scalar),
         _blocks(len(queries)),
         THREADS,
         stream,

@@ -72,25 +72,18 @@ class Engine(RadiusSearchMixin):
         source = ensure_device(points)
         owned_source = source is not data
         stream = default_stream()
-        lower, upper, finite, root_bounds = bounding_box(source, stream)
+        lower, upper, finite = bounding_box(source, stream)
         if not finite:
             if owned_source:
                 close_on_stream(stream, source)
             raise ValueError("data must contain only finite coordinates")
         tree = build_tree(source, lower, upper, stream, consume_source=owned_source)
         if owned_source:
-            self._install(device=tree, stream=stream, root_bounds=root_bounds)
+            self._install(device=tree, stream=stream)
         else:
-            self._install(
-                device=tree,
-                stream=stream,
-                owners=(source,),
-                root_bounds=root_bounds,
-            )
+            self._install(device=tree, stream=stream, owners=(source,))
 
-    def _install(
-        self, *, host=None, device=None, stream=None, owners=(), root_bounds=None
-    ):
+    def _install(self, *, host=None, device=None, stream=None, owners=()):
         """Adopt tree arrays held on the host or the device.
 
         ``host`` holds the six :class:`~gputree._box_tree.DeviceView` arrays,
@@ -99,9 +92,6 @@ class Engine(RadiusSearchMixin):
         reference = host[0] if host is not None else device.points
         self.n, self.m = reference.shape
         self.dtype = np.dtype(reference.dtype)
-        self._density_summary = None
-        self._root_bounds = root_bounds
-        self._hit_est_cache = {}
         self._lock = threading.Lock()
         self._pending = {}
         self._derived_cache = {}
@@ -333,7 +323,7 @@ class Engine(RadiusSearchMixin):
             Missing neighbors have distance ``inf`` and index ``-1``.
         counts : array of int32, shape (q,)
         """
-        walk = _search.select_walk(walk, self.n, self.m, k, len(queries))
+        walk = _search.select_walk(walk, self.n, self.m, k)
         if isinstance(queries, np.ndarray) and stream is None and out is None:
             return self._nearest_host(queries, k, bound, sort, walk)
         if stream is None:

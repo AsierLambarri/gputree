@@ -284,22 +284,21 @@ class RadiusSearches(unittest.TestCase):
                     order=order,
                 )
 
-    def test_local_density_walk_selection(self):
-        """Local box-density hit estimator detects clustered clouds and edge radii."""
-        rng = np.random.default_rng(77)
-        centers = rng.uniform(-50.0, 50.0, size=(20, 3)).astype(np.float32)
-        pts = centers[rng.integers(0, len(centers), size=20_000)] + rng.normal(
-            0.0, 0.05, size=(20_000, 3)
-        ).astype(np.float32)
-        tree = gputree.KDTree(pts)
-        eng = tree._engine
-        est = eng._estimate_hits(0.08)
-        self.assertGreater(est, 40.0)
-        self.assertEqual(eng._count_walk("auto", len(pts), 0.08), "warp")
-        self.assertEqual(eng._fill_walk("auto", None, len(pts), 0.08), "warp")
-        self.assertEqual(eng._estimate_hits(0.0), 0.0)
-        self.assertEqual(eng._estimate_hits(float("nan")), 0.0)
-        self.assertEqual(eng._estimate_hits(float("inf")), float(len(pts)))
+    def test_zero_sync_walk_selection(self):
+        """Zero-sync 2-boundary walk and coarse-leaf selection across regimes."""
+        from gputree import _search
+
+        # Radius searches always pick warp; coarse_leaf is active for d <= 5.
+        for d in (1, 2, 3, 4, 5, 6, 8):
+            self.assertEqual(_search.select_walk("auto", 100_000, d), "warp")
+            self.assertEqual(_search.use_coarse_leaf("warp", d), d <= 5)
+            self.assertFalse(_search.use_coarse_leaf("stack", d))
+        # k-NN linear boundary: 3 * d + k >= 17 (up to k = 64), stack above 64.
+        self.assertEqual(_search.select_walk("auto", 100_000, 3, k=1), "stack")
+        self.assertEqual(_search.select_walk("auto", 100_000, 3, k=4), "stack")
+        self.assertEqual(_search.select_walk("auto", 100_000, 3, k=8), "warp")
+        self.assertEqual(_search.select_walk("auto", 100_000, 6, k=1), "warp")
+        self.assertEqual(_search.select_walk("auto", 100_000, 6, k=65), "stack")
 
 
 if __name__ == "__main__":
