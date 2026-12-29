@@ -22,9 +22,10 @@ traversal logic and float32 FMA arithmetic.
 | Module | Role |
 | --- | --- |
 | `kd_tree.py`, `sklearn.py` | Public tree classes (`gpuKDTree` / `KDTree`, `cpuKDTree`, and their `gputree.sklearn` counterparts). Validate inputs, dispatch to GPU `Engine` or CPU kernels, and provide zero-rebuild `to_gpu()` / `to_cpu()`. |
-| `_cpu_build.py`, `_cpu_search.py` | Parallel `@numba.njit(parallel=True)` CPU engine: zero-ping-pong in-place parallel builder (row-major root/subtree bbox, 256-bin sample-bracketed median + L2-balanced BlockQuickSelect subtrees + single-copy AoS boxes), 2-level L2-local cell-batched k-NN/count/radius traversals across all dimensions `<= 128` (compile-time `1 <= m <= 8` + generic AVX2 `m >= 9`, vectorized `_q_box_min_d2_block` box pruning, tiled 1-pass radius collection for `m >= 4`, 2D/3D SoA candidate buffering, lock-free work-stealing, OOD cell-pile-up guards, and `T = 1` support), packed bucket sort + block-sliced `d2` distance sorting, `nogil=True` serial kernels with work-adaptive cutoffs, and unique cached factory symbols. |
+| `_cpu_build.py`, `_cpu_search.py` | Parallel `@numba.njit(parallel=True)` CPU engine: zero-ping-pong in-place parallel builder (row-major root/subtree bbox, 256-bin sample-bracketed median + L2-balanced BlockQuickSelect subtrees + single-copy AoS boxes), 2-level L2-local cell-batched k-NN/count/radius traversals across all dimensions `<= 128` (compile-time `1 <= m <= 8` + generic AVX2 `m >= 9`, tile-LCA anchoring + adaptive cell depths + heavy-cell work-stealing task splitting for Morton/ROI tiles, vectorized `_q_box_min_d2_block` box pruning, tiled 1-pass radius collection for `m >= 4`, 2D/3D SoA candidate buffering, OOD guards, and `T = 1` support), packed bucket sort + block-sliced `d2` distance sorting, fused 1-call tiny-batch runner (`n_q <= 16`), `nogil=True` serial kernels, and unique cached factory symbols. |
+| `cpu.py`, `_cpu_functions.py` | Public zero-allocation `@numba.njit` CPU primitives (`nearest`, `nearest_k`, `radius_count`, `radius_fill`, `radius_next`) for `cpuKDTree` inside `@njit` and `prange` loops, using borrowed null-`meminfo` views (`_borrow_tree`, `_borrow_array`), non-zeroing stack `alloca`, whole-subtree box acceptance, exact float32 FMA, and zero CUDA imports. |
 | `_object_views.py` | Cached NumPy C-API object-array view builder accelerating `gputree.sklearn.*.query_radius` (~2× faster, loaded lazily only when building `>= 64` object views). |
-| `cuda.py` | Public CUDA API: device-resident batches (`device_query`, `device_query_radius`, `device_query_length`), device functions, `DeviceView`, `build_block`, `build_block_into`, `leaf_count`, `bucket_count`. |
+| `cuda.py` | Public CUDA API: device-resident batches (`device_query`, `device_query_radius` with optional `counts=`, `device_query_length` with optional `out=`), memory-pool controls (`trim_pool`, `set_pool_release_threshold`), device functions, `DeviceView`, `build_block`, `build_block_into`, `leaf_count`, `bucket_count`. |
 | `_validation.py` | Input validation, float32 normalization, device-array checks and overlap verification. |
 | `_engine.py` | `Engine`: owns the `BoxTree`, stream readiness, buffer retention, derived device/host caches, k-NN dispatch and pickling. |
 | `_radius_search.py`, `_results.py` | Radius counts, rows and CSR results (`RadiusSearchMixin`), plus in-place segmented GPU row sorting: 32-bit `sort_indices` and paired `(distances, indices)` `sort_pairs` (zero `int64` key buffers) using hybrid register + shared-memory warp bitonic networks and tiled shared-memory merges for giant CSR rows (`> 4,096` entries). |
@@ -39,8 +40,8 @@ traversal logic and float32 FMA arithmetic.
 | `_arithmetic.py` | Squared Euclidean distance with matching FMA semantics on CPU and GPU. |
 | `_device.py` | `cuda.core` device/context/stream helpers, bounded stream-ordered default mempool allocations/trimming, events and host/device copies. |
 | `_pinned.py` | `PinnedPool` allocator backed directly by portable `cuMemHostAlloc` / `cuMemFreeHost` (1/64th size classes, 12.5% slack reuse, LRU proactive eviction, 320 MiB idle cache ceiling, explicit trim on engine teardown), `StagingRing` lookahead D2H staging, and batched pinned downloads (`download`, `download_many`). |
-| `_launch.py` | Direct `cuLaunchKernel` launcher (`launch`, `launch_kernel`), warm direct CUBIN loader (`cuModuleLoadData` + `cuModuleGetFunction`, bypassing MLIR/Linalg compiler imports on cache hits), and pre-packed `LaunchArrays`. |
-| `_primitives.py` | Small GPU array utilities: zeros, fills, contiguous float32 conversion, row scatter and warp-shuffle prefix scans. |
+| `_launch.py` | Direct `cuLaunchKernel` launcher (`launch`, `launch_kernel`) packing memref descriptors into a thread-local raw `void*[]` buffer (zero per-call `ctypes` tuple marshaling), warm direct CUBIN loader (`cuModuleLoadData` + `cuModuleGetFunction`, bypassing MLIR/Linalg compiler imports on cache hits), and pre-packed `LaunchArrays`. |
+| `_primitives.py` | Small GPU array utilities: zeros, fills, contiguous float32 conversion, row scatter, and warp-shuffle prefix scans (single-block up to `8,192` items with 8 KB SMEM, multi-block beyond). |
 | `_numba_support.py`, `_cuda_support.py` | `@njit` boxing/overloads for `KDTree` and the `@cuda.jit(extensions=[tree_argument])` launch hook. |
 | `_jit.py`, `_adapter.py`, `_tree.py` | Dual CPU/GPU `@jitable` helper, shared `TreeAdapter` base class, and version-1 pickle compatibility shim. |
 
@@ -122,8 +123,10 @@ flowchart LR
 1. **Root box and finiteness.** `_bounding_box_kernel` reduces the root
    bounding box in shared memory (up to 64 axes in shared memory, global
    atomics beyond) while checking that every coordinate is finite. Only the
-   4-byte `nonfinite` flag is read back to the host; `root_lower` and
-   `root_upper` remain on the GPU.
+   4-byte `nonfinite` flag (plus `<= 32` bytes of root bounds for `m <= 4`,
+   piggybacked on the same sync so later async `walk="auto"` device searches
+   can estimate hit density without forcing a host sync) is read back to the
+   host; `root_lower` and `root_upper` remain on the GPU.
 2. **Top levels (`node_size > 4,096`).** Every coordinate maps to an
    order-preserving unsigned integer key (`-0.0` mapped to `0.0`). For each
    level:
@@ -273,23 +276,31 @@ at the same speed.
 
 - **Memory, streams and context safety.** Device buffers come from `cuda.core`'s
   stream-ordered memory pool (`_device.py`), wrapped as `numba-cuda-mlir` device
-  arrays. Internally everything uses `cuda.core` streams, accepting Numba, CuPy,
-  PyTorch, `cuda.core`, `__cuda_stream__` objects, or raw handles (including
-  the legacy default `0` and per-thread default `2`). Per-context caches
-  (`_launchers`, scratch singletons, `PinnedPool`, `Pipeline` streams) are
-  keyed by the active CUDA context handle so `numba_cuda_mlir.cuda.close()`
-  resets cleanly.
+  arrays. The default pool's `CU_MEMPOOL_ATTR_RELEASE_THRESHOLD` is capped on
+  first context use (`max(256 MiB, total_vram // 8)`) unless configured via
+  `gputree.cuda.set_pool_release_threshold`, and `Engine.__del__` never calls
+  `cuMemPoolTrimTo` mid-loop (callers can reclaim retired slabs explicitly via
+  `gputree.cuda.trim_pool`). Internally everything uses `cuda.core` streams,
+  accepting Numba, CuPy, PyTorch, `cuda.core`, `__cuda_stream__` objects, or
+  raw handles (including the legacy default `0` and per-thread default `2`).
+  Per-context caches (`_launchers`, scratch singletons, `PinnedPool`,
+  `Pipeline` streams) are keyed by the active CUDA context handle so
+  `numba_cuda_mlir.cuda.close()` resets cleanly.
 - **Readiness and amortized O(1) retention.** `Engine` records a readiness
   event after construction or upload; `use_stream` waits on it once until
   completed. Temporaries and caller inputs are kept alive via per-stream
   `deque`s (`Engine.retain` and `_device.release_after`) and reclaimed from
   the front as events complete in amortized O(1) time.
 - **Direct launches and fast small calls.** `_launch.launch_kernel` caches
-  compiled CUDA `CUfunction` handles wrapped as `cuda.core.Kernel` and packs
-  each tree's six arrays into one `LaunchArrays` of MLIR memref descriptors
-  (`(allocated_ptr, aligned_ptr, offset, *shape, *element_strides)`) created at
-  build time. Single-chunk host calls (`< 131,072` queries) bypass `Pipeline`
-  and finish in one `download_many` stream sync.
+  compiled CUDA `CUfunction` handles, packs each tree's six arrays into one
+  `LaunchArrays` (with pre-packed raw little-endian bytes), and writes per-call
+  descriptors directly into a thread-local raw `void*[]` buffer for
+  `cuLaunchKernel`. Single-chunk host calls (`< 131,072` queries) bypass
+  `Pipeline` and finish in one `download_many` stream sync; pre-allocated async
+  device searches (`device_query_radius` with `offsets`, `indices`, `counts`
+  and `device_query_length` with `out`) run with zero device allocations and
+  zero host syncs (using piggybacked root bounds for `walk="auto"` density
+  estimates rather than blocking on `_get_density_summary`).
 - **Multi-stream host ring pipelines (`_pipeline.py`).** Large host batches
   split into up to 8 chunks of at least 65,536 queries cycled across a 3-stream
   non-blocking ring (`RING_STREAMS = 3`), releasing chunk buffers via
@@ -349,6 +360,17 @@ flowchart LR
   `data`, `idx`, `query`, `query_radius`, and `query_length` run through Numba
   object mode onto the GPU at full speed, with compile-time dtype and
   constant-argument checks.
+- **`gputree.cpu` primitives (`_cpu_functions.py`).** Exposes `nearest`,
+  `nearest_k`, `radius_count`, `radius_fill`, and `radius_next` directly for
+  `cpuKDTree` inside `@njit` and `prange` loops with zero NRT heap allocations.
+  Each `@overload(..., inline="always")` borrows the tree's 5 arrays and caller
+  arrays with null `meminfo` (`_borrow_tree`, `_borrow_array`) so LLVM deletes
+  every in-loop atomic `NRT_incref`/`NRT_decref` across threads, uses
+  entry-block non-zeroing stack `alloca` (`_stack_i32_64`, `_stack_f32_64`) for
+  traversal stacks, applies whole-subtree box-max acceptance in `radius_count`
+  and `radius_fill`, and invokes an out-of-line `_raise_dim_mismatch` helper so
+  inlined `radius_next` keeps `prange` fully parallel with zero
+  `NumbaPerformanceWarning`.
 - **`Rows`** unboxes natively to `(values, offsets)` so `len(rows)`, `rows[i]`,
   and `rows.counts` compile to direct slices and subtractions without entering
   Python.

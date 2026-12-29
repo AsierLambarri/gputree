@@ -42,7 +42,7 @@
 - [Quick start](#quick-start)
 - [Performance](#performance)
 - [Usage](#usage): [NumPy arrays](#numpy-arrays) · [`Rows`](#radius-results-rows) ·
-  [`@njit`](#inside-njit-functions) · [scikit-learn](#the-scikit-learn-interface) ·
+  [`@njit` & `gputree.cpu`](#inside-njit-functions) · [scikit-learn](#the-scikit-learn-interface) ·
   [device arrays](#device-arrays) · [CUDA kernels](#inside-cuda-kernels)
 - [Conventions](#conventions)
 - [Examples](#examples) · [Development](#development) · [License](#license)
@@ -236,10 +236,14 @@ back_on_cpu = gpu_tree.to_cpu()          # zero-rebuild download to RAM
 ```
 
 - Inside `@njit` functions, `cpuKDTree` compiles **100% natively in nopython
-  mode** (zero `objmode` transitions), so per-point queries inside compiled
-  loops run at ~0.5 µs per query.
-- Tiny batches automatically take a `nogil=True` serial fast path with a
-  work-adaptive parallel cutoff (no cliff around `q = 64`).
+  mode** (zero `objmode` transitions), and :mod:`gputree.cpu` exposes
+  zero-allocation per-query primitives (`nearest`, `nearest_k`,
+  `radius_count`, `radius_fill`, `radius_next`) for tight `@njit` / `prange`
+  loops.
+- Spatially coherent tiles (Morton-ordered tiles, localized ROIs) anchor
+  cell-batched traversal at the tile's lowest common ancestor with adaptive
+  cell depths and balanced task splitting, while tiny batches (`n_q <= 16`)
+  take a fused single-call `nogil=True` serial path.
 
 ### Radius results: `Rows`
 
@@ -270,6 +274,44 @@ searches dispatch onto the GPU at full speed. `Rows` unboxes natively in
 compiled code, where `rows[i]`, `len(rows)` and `rows.counts` compile to direct
 array operations. Inside `@njit`, `return_distance` must be a compile-time
 constant.
+
+#### Zero-allocation CPU primitives (`gputree.cpu`)
+
+For tight per-point `@njit` or `@njit(parallel=True)` `prange` loops on
+`cpuKDTree` (such as graph crawlers, iterative solvers, or streaming
+union-find/force accumulation), `gputree.cpu` mirrors `gputree.cuda`'s
+per-query primitives with **zero NRT heap allocations per query**, **zero
+in-loop atomic refcount traffic**, exact 0-ULP float32 FMA parity,
+cross-process `@njit(cache=True)` reload, and **zero CUDA imports**:
+
+```python
+import numpy as np
+from numba import get_num_threads, get_thread_id, njit, prange
+from gputree import cpu as gcpu, cpuKDTree
+
+@njit(parallel=True)
+def stream_neighbor_sums(tree, queries, r):
+    out = np.empty(queries.shape[0], dtype=np.int64)
+    for i in prange(queries.shape[0]):
+        acc = np.int64(0)
+        node, prev, row = np.int32(0), np.int32(-1), np.int32(0)
+        while node >= 0:
+            idx, node, prev, row = gcpu.radius_next(
+                tree, queries[i], r, node, prev, row
+            )
+            if idx >= 0:
+                acc += idx
+        out[i] = acc
+    return out
+```
+
+| Function | Behavior |
+| --- | --- |
+| `nearest(tree, point, distance_upper_bound=inf)` | Returns `(squared_distance, index)` as `(float32, int32)`, or `(inf, -1)` |
+| `nearest_k(tree, point, distances, indices, distance_upper_bound=inf)` | Uses caller-owned `(distances, indices)` directly as the max-heap (unbounded `k`, sorted ascending) and returns `found` (`int32`) |
+| `radius_count(tree, point, r)` | Returns exact match count (`int32`) with whole-subtree box acceptance |
+| `radius_fill(tree, point, r, indices, distances=None)` | Single-pass fill into caller-owned buffer(s); truncates safely on overflow and always returns the exact total match count (`int32`) |
+| `radius_next(tree, point, r, node=0, previous=-1, row=0, return_distance=False)` | Stack-free 3-int-state streaming iterator (`O(1)` scratch, zero CSR memory); returns `(index, node, previous, row)` or `(squared_distance, index, node, previous, row)` when `return_distance=True` |
 
 ### The scikit-learn interface
 
@@ -315,8 +357,10 @@ counts_only = gpu.device_query_length(tree, device_points[:1000], 0.01)
 | Call | Returns |
 | --- | --- |
 | `device_query(tree, X, k=1, p=2.0, eps=0.0, distance_upper_bound=inf, *, stream=None, out=None, return_sorted=True, walk="auto")` | `(distances, indices, counts)` as Numba device arrays |
-| `device_query_radius(tree, X, r, p=2.0, eps=0.0, *, stream=None, offsets=None, indices=None, return_sorted=False, walk="auto", return_distance=False, distances=None)` | `(indices, counts, offsets)`, or `(distances, indices, counts, offsets)` in CSR form (`offsets[-1]` is the total) |
-| `device_query_length(tree, X, r, p=2.0, eps=0.0, *, stream=None, walk="auto")` | `counts` as a Numba device array |
+| `device_query_radius(tree, X, r, p=2.0, eps=0.0, *, stream=None, offsets=None, indices=None, counts=None, return_sorted=False, walk="auto", return_distance=False, distances=None)` | `(indices, counts, offsets)`, or `(distances, indices, counts, offsets)` in CSR form (`offsets[-1]` is the total) |
+| `device_query_length(tree, X, r, p=2.0, eps=0.0, *, stream=None, out=None, walk="auto")` | `counts` as a Numba device array |
+| `trim_pool(min_bytes_to_keep=0, *, device=None)` | Releases already-retired idle slabs from the CUDA default memory pool without synchronizing |
+| `set_pool_release_threshold(threshold, *, device=None)` | Sets `CU_MEMPOOL_ATTR_RELEASE_THRESHOLD` on the CUDA default pool |
 
 - Inputs accept any object implementing the CUDA Array Interface (Numba, CuPy,
   PyTorch, …). Results are Numba device arrays (view zero-copy via
@@ -324,11 +368,18 @@ counts_only = gpu.device_query_length(tree, device_points[:1000], 0.01)
 - `stream` accepts Numba, CuPy, PyTorch, `cuda.core` streams, objects with
   `__cuda_stream__`, or raw handles (defaults to the legacy default stream).
 - Device coordinates are not checked for NaN to avoid host synchronization.
-- Caller buffers: `out=(distances, indices, counts)` for `device_query`, and
-  `offsets`, `indices` and `distances` for `device_query_radius`. Supplying
-  `indices` keeps the entire call asynchronous; on overflow (`offsets[-1] >
-  indices.size`), `indices` and `distances` are left untouched and `offsets`
-  stays valid.
+- Caller buffers: `out=(distances, indices, counts)` for `device_query`,
+  `out=counts` for `device_query_length`, and `offsets`, `indices`, `counts`
+  and `distances` for `device_query_radius`. Supplying `offsets`, `indices` and
+  `counts` (plus `distances` when requested) runs tiled searches with **zero
+  device allocations and zero host synchronizations**; on overflow
+  (`offsets[-1] > indices.size`), `indices` and `distances` are left untouched
+  and `offsets` stays valid.
+- Pool management: `Engine.__del__` never calls `cuMemPoolTrimTo` mid-loop,
+  keeping iterative GPU rebuilds free of slab-thrashing stalls; call
+  `gputree.cuda.trim_pool(0)` after synchronizing streams to reclaim idle VRAM
+  explicitly, or tune automatic retention via
+  `gputree.cuda.set_pool_release_threshold(...)`.
 - Sorting runs in place on the GPU without host synchronization or temporary
   `int64` key buffers: index-sorted searches without distances sort `indices`
   in place in 32 bits (`sort_indices`), and distance-sorted or

@@ -1,5 +1,68 @@
 # Changelog
 
+## Unreleased
+
+Profiling-driven runtime, async/zero-sync GPU, spatially-coherent CPU, pool
+control, and zero-allocation `@njit` CPU primitives upgrade (Tiers 0, 1, and 2).
+
+### New Public APIs (Tier 1 & Tier 2)
+
+- **Zero-allocation CPU `@njit` primitives (`gputree.cpu`):** New submodule
+  mirroring `gputree.cuda`'s per-query device functions for `cpuKDTree` inside
+  `@numba.njit` and `prange` loops with **0 NRT heap allocations/query**, zero
+  in-loop atomic refcount traffic, exact 0-ULP float32 FMA parity,
+  cross-process `@njit(cache=True)` reload, and zero CUDA imports:
+  - `gputree.cpu.nearest(tree, point, distance_upper_bound=math.inf)`
+  - `gputree.cpu.nearest_k(tree, point, distances, indices, distance_upper_bound=math.inf)`
+  - `gputree.cpu.radius_count(tree, point, r)` (with O(1) root pruning and
+    whole-subtree box acceptance)
+  - `gputree.cpu.radius_fill(tree, point, r, indices, distances=None)` (single-pass
+    into caller buffers, exact total count on overflow, whole-subtree fill)
+  - `gputree.cpu.radius_next(tree, point, r, node=0, previous=-1, row=0, return_distance=False)`
+    (stack-free 3-int-state streaming iterator, zero CSR memory)
+- **Zero-allocation GPU radius buffers (`gputree.cuda`):** Added optional
+  `counts=` parameter to `device_query_radius` and `out=` parameter to
+  `device_query_length`, enabling tiled GPU radius searches with **zero device
+  allocations and zero host synchronizations**.
+- **Explicit CUDA memory-pool controls (`gputree.cuda`):** Added
+  `gputree.cuda.trim_pool(min_bytes_to_keep=0, *, device=None)` and
+  `gputree.cuda.set_pool_release_threshold(threshold, *, device=None)`.
+
+### Performance & Internals (Tier 0)
+
+- **Eliminated mid-loop VRAM slab thrashing (`_engine.py`, `_device.py`):**
+  Removed synchronous `trim_default_pool()` from `Engine.__del__` so iterative
+  GPU tree rebuilds retain warm pooled slabs while
+  `CU_MEMPOOL_ATTR_RELEASE_THRESHOLD` bounds idle VRAM automatically.
+- **2.02× faster `launch_kernel` & single-block scan up to 8K (`_launch.py`,
+  `_primitives.py`):** Packed MLIR memref descriptors directly into a
+  thread-local raw `void*[]` buffer (`9.26 → 4.58 µs/call` on 51-param search
+  launches; `100K × 3D` GPU build `0.780 → 0.714 ms`, **1.09× faster**) and
+  extended single-block `inclusive_scan`/`exclusive_offsets` up to `8,192`
+  items (1 launch instead of 3 on 4K–8K tiles, unified on `_scan_tile`).
+- **True zero-sync async device radius (`_build.py`, `_radius_search.py`,
+  `_engine.py`):** Piggybacked `<= 32` bytes of root bounds onto
+  `bounding_box`'s existing finiteness sync (`m <= 4`), gated
+  `_get_density_summary` behind `allow_sync` + `walk == "auto"`, made its copy
+  stream-local (never touching `default_stream()`), and expanded `_hit_est_cache`
+  to 32 radii per tree.
+- **Spatially-coherent CPU cell batching (`_cpu_search.py`):** Anchored tile
+  routing at the tile bounding box's lowest common ancestor (`_find_lca_from_bbox`)
+  with adaptive cell depths (`_choose_tile_cell_depths`) and flat work-stealing
+  task splitting (`_build_cell_tasks`) across all 4 cell runners, eliminating
+  Morton/ROI pile-up serialization while preserving OOD speedups:
+  - `200K × 3D` Morton 8K-tile radius: `93.35 → 39.35 ms` (**2.37× faster**,
+    beating shuffled `73.08 ms` by **1.86×**); length **1.62× faster**; ROI
+    16K radius **1.64× faster**.
+  - `100K × 6D` Morton 8K-tile radius: `176.57 → 73.83 ms` (**2.39× faster**).
+- **Fast scalar `as_radii` & fused tiny-batch CPU radius (`_validation.py`,
+  `_cpu_search.py`):** Zero-NumPy scalar fast path in `as_radii` and fused
+  single-call `_make_tiny_rows_runner` for `n_q <= 16`:
+  - `10K` 1-point Python `cpuKDTree.query_radius` loop: `104.8 → 68.7 ms`
+    (**1.52× faster** unsorted, **1.55× faster** distance-sorted; NRT
+    allocations/call `31 → 12`, **2.58× fewer**; and `13.6 ms` / **7.7× faster**
+    with **0** NRT allocs via `gputree.cpu.radius_fill`).
+
 ## 0.13.1 (2026-12-27)
 
 General-dimension CPU cell-batched engine release: replaces all hardcoded `6D`
