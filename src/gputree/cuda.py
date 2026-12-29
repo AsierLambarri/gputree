@@ -36,7 +36,11 @@ if TYPE_CHECKING:
 
 from ._adapter import TreeAdapter
 from ._box_tree import DeviceView, bucket_count, leaf_count
-from ._device import ensure_device
+from ._device import (
+    ensure_device,
+    set_default_pool_release_threshold,
+    trim_default_pool,
+)
 from ._engine import Engine
 from ._jit import ensure_cuda_registered
 from ._validation import (
@@ -78,7 +82,9 @@ __all__ = [
     "nearest_k",
     "radius_count",
     "radius_next",
+    "set_pool_release_threshold",
     "tree_argument",
+    "trim_pool",
 ]
 
 
@@ -242,6 +248,7 @@ def device_query_radius(
     stream: Any = None,
     offsets: Any = None,
     indices: Any = None,
+    counts: Any = None,
     return_sorted: RadiusSort = False,
     walk: Walk = "auto",
     return_distance: Literal[False] = False,
@@ -260,6 +267,7 @@ def device_query_radius(
     stream: Any = None,
     offsets: Any = None,
     indices: Any = None,
+    counts: Any = None,
     return_sorted: RadiusSort = False,
     walk: Walk = "auto",
     return_distance: Literal[True] = ...,
@@ -277,6 +285,7 @@ def device_query_radius(
     stream: Any = None,
     offsets: Any = None,
     indices: Any = None,
+    counts: Any = None,
     return_sorted: RadiusSort = False,
     walk: Walk = "auto",
     return_distance: bool = False,
@@ -304,6 +313,11 @@ def device_query_radius(
         Caller-owned output. Supplying it avoids reading the result size on
         the host. If it is too small, it is left untouched; ``offsets`` stays
         valid, and ``offsets[-1] > indices.size`` signals the overflow.
+    counts : CUDA array of int32, shape (q,), optional
+        Caller-owned per-query match counts buffer (writable, C-contiguous,
+        disjoint from other inputs and outputs). Supplying ``offsets``,
+        ``indices`` and ``counts`` (plus ``distances`` when requested) runs
+        tiled searches with zero device allocations and zero host syncs.
     return_sorted : {False, True, "index", "distance"}, default=False
         The order of the matches of every row, as in
         :meth:`gputree.KDTree.query_radius`: unspecified (``False``), by
@@ -373,6 +387,7 @@ def device_query_radius(
         offsets=offsets,
         indices=indices,
         distances=distances,
+        counts=counts,
         with_distances=bool(return_distance),
     )
     if return_distance:
@@ -388,6 +403,7 @@ def device_query_length(
     eps: float = 0.0,
     *,
     stream: Any = None,
+    out: Any = None,
     walk: Walk = "auto",
 ) -> Any:
     """Count the points within ``r`` of each query and keep the counts on the GPU.
@@ -399,6 +415,9 @@ def device_query_length(
     ----------
     tree, X, r, p, eps, stream, walk
         As in :func:`device_query_radius`.
+    out : CUDA array of int32, shape (q,), optional
+        Caller-owned output buffer (writable, C-contiguous, disjoint from
+        ``X`` and ``r``) to write counts in place without allocating.
 
     Returns
     -------
@@ -420,4 +439,63 @@ def device_query_length(
     stream = engine.use_stream(stream)
     queries = _device_queries(engine, X, stream)
     radii = as_radii(r, (len(queries),), p, device=True, stream=stream)
-    return engine.radius_counts(queries, radii, walk=walk, stream=stream)
+    return engine.radius_counts(queries, radii, walk=walk, stream=stream, out=out)
+
+
+def trim_pool(min_bytes_to_keep: int = 0, *, device: int | None = None) -> None:
+    """Release retired unused VRAM from the CUDA default memory pool.
+
+    Non-blocking: never synchronizes streams, never frees live or in-flight
+    stream-ordered allocations, and leaves custom ``cuda.core`` memory
+    resources untouched. Call at the end of a pipeline or before handing the
+    GPU to another library to return idle pooled slabs to the OS.
+
+    Parameters
+    ----------
+    min_bytes_to_keep : int, default=0
+        Minimum idle bytes to retain in the default pool.
+    device : int, optional
+        CUDA device ordinal; defaults to the current device.
+
+    Raises
+    ------
+    TypeError
+        If ``min_bytes_to_keep`` or ``device`` is not an integer.
+    ValueError
+        If ``min_bytes_to_keep`` or ``device`` is negative.
+
+    Notes
+    -----
+    Stream-ordered frees only become eligible for trimming once their stream
+    retires. Synchronize the relevant stream(s) after dropping device arrays
+    before calling ``trim_pool`` to guarantee immediate reclamation.
+    """
+    trim_default_pool(device_id=device, min_bytes_to_keep=min_bytes_to_keep)
+
+
+def set_pool_release_threshold(threshold: int, *, device: int | None = None) -> None:
+    """Set ``CU_MEMPOOL_ATTR_RELEASE_THRESHOLD`` on the CUDA default pool.
+
+    Controls how much idle pooled VRAM CUDA retains across stream
+    synchronizations before returning excess slabs to the OS. By default
+    gputree caps an unmodified ``UINT64_MAX`` threshold to
+    ``max(256 MiB, total_vram // 8)`` on first context use; calling this
+    function overrides that policy for the chosen device.
+
+    Parameters
+    ----------
+    threshold : int
+        Byte threshold (``0`` releases all idle slabs on every sync).
+    device : int, optional
+        CUDA device ordinal; defaults to the current device.
+
+    Raises
+    ------
+    TypeError
+        If ``threshold`` or ``device`` is not an integer.
+    ValueError
+        If ``threshold`` or ``device`` is negative or exceeds ``uint64``.
+    RuntimeError
+        If the CUDA driver rejects the attribute update.
+    """
+    set_default_pool_release_threshold(threshold, device_id=device)

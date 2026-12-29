@@ -246,6 +246,43 @@ class SciPyParityCPU(unittest.TestCase):
                             )
                             self.assertTrue(np.all(np.abs(dd - r2) <= tol))
 
+    def test_cpu_spatially_coherent_morton_roi_and_ood_matches_scipy(self):
+        """Spatially coherent Morton tiles, ROI patches, and OOD batches match SciPy."""
+        rng = np.random.default_rng(31415)
+        for m, radius in ((3, 0.25), (6, 0.85)):
+            centers = rng.uniform(-4.0, 4.0, size=(20, m)).astype(np.float32)
+            labels = rng.integers(0, 20, size=24_000)
+            data = np.ascontiguousarray(
+                centers[labels] + rng.normal(0.0, 0.35, size=(24_000, m)),
+                dtype=np.float32,
+            )
+            # Sort lexicographically by quantized coordinates (Morton-like locality).
+            lo = data.min(axis=0)
+            span = np.maximum(data.max(axis=0) - lo, 1e-6)
+            q_key = np.floor(((data[:, :3] - lo[:3]) / span[:3]) * 63.0).astype(
+                np.int64
+            )
+            perm = np.lexsort((q_key[:, 2], q_key[:, 1], q_key[:, 0]))
+            data_sorted = np.ascontiguousarray(data[perm])
+            ref = cKDTree(data_sorted.astype(np.float64))
+            tree = cpuKDTree(data_sorted)
+
+            # Localized ROI slice (all inside 1-2 top cells), straddling slice, and OOD.
+            roi = np.ascontiguousarray(data_sorted[4096:8192])
+            straddle = np.ascontiguousarray(data_sorted[10000:14096])
+            ood = np.ascontiguousarray(data_sorted[:4096] + np.float32(60.0))
+            for label, queries in (
+                ("roi", roi),
+                ("straddle", straddle),
+                ("ood", ood),
+            ):
+                with self.subTest(m=m, batch=label):
+                    _check_knn_against_scipy(self, data_sorted, queries, tree, ref, 1)
+                    _check_knn_against_scipy(self, data_sorted, queries, tree, ref, 16)
+                    _check_radius_against_scipy(
+                        self, data_sorted, queries, tree, ref, radius
+                    )
+
 
 @require_gpu
 class SciPyParityGPU(unittest.TestCase):

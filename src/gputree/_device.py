@@ -317,26 +317,67 @@ def _configure_default_pool(dev_id):
         pass
 
 
-def trim_default_pool(device_id=None, min_bytes_to_keep=_TRIM_KEEP_BYTES):
+def _check_nonnegative_int(value, name):
+    """Return ``value`` as a non-negative int, rejecting booleans and negatives."""
+    if isinstance(value, bool | np.bool_):
+        raise TypeError(f"{name} must be an integer, got {type(value).__name__}")
+    try:
+        result = int(value.__index__())
+    except AttributeError:
+        raise TypeError(
+            f"{name} must be an integer, got {type(value).__name__}"
+        ) from None
+    if result < 0:
+        raise ValueError(f"{name} must be non-negative, got {result}")
+    return result
+
+
+def trim_default_pool(device_id=None, min_bytes_to_keep=0):
     """Release already-retired unused VRAM above ``min_bytes_to_keep``.
 
     Never synchronizes and never frees live or stream-ordered in-flight
     allocations, and leaves custom application memory resources untouched.
     """
+    keep = _check_nonnegative_int(min_bytes_to_keep, "min_bytes_to_keep")
+    dev_id = None if device_id is None else _check_nonnegative_int(device_id, "device")
     if core is None or driver is None:
         return
-    keep = max(int(min_bytes_to_keep), 0)
-    try:
-        device = core.Device() if device_id is None else core.Device(device_id)
-        resource = device.memory_resource
-        status, default_pool = driver.cuDeviceGetDefaultMemPool(device.device_id)
-        if status != _SUCCESS or int(resource.handle) != int(default_pool):
-            return
-        attrs = resource.attributes
-        if attrs.reserved_mem_current - attrs.used_mem_current > keep:
-            resource.trim(keep)
-    except Exception:
-        pass
+    if dev_id is None:
+        numba_context()
+        device = core.Device()
+    else:
+        device = core.Device(dev_id)
+    resource = device.memory_resource
+    status, default_pool = driver.cuDeviceGetDefaultMemPool(device.device_id)
+    if status != _SUCCESS or int(resource.handle) != int(default_pool):
+        return
+    attrs = resource.attributes
+    if attrs.reserved_mem_current - attrs.used_mem_current > keep:
+        resource.trim(keep)
+
+
+def set_default_pool_release_threshold(threshold, device_id=None):
+    """Set ``CU_MEMPOOL_ATTR_RELEASE_THRESHOLD`` on the CUDA default mempool.
+
+    Records the device as explicitly configured so :func:`_configure_default_pool`
+    will not override the caller's threshold on later context lookups.
+    """
+    limit = _check_nonnegative_int(threshold, "threshold")
+    if limit > _UINT64_MAX:
+        raise ValueError(f"threshold must be <= {_UINT64_MAX}, got {limit}")
+    if device_id is None:
+        dev_id = current_device_id()
+    else:
+        dev_id = _check_nonnegative_int(device_id, "device")
+    default_pool = _check(driver.cuDeviceGetDefaultMemPool(dev_id))
+    _check(
+        driver.cuMemPoolSetAttribute(
+            default_pool,
+            driver.CUmemPool_attribute.CU_MEMPOOL_ATTR_RELEASE_THRESHOLD,
+            driver.cuuint64_t(limit),
+        )
+    )
+    _configured_pools.add(dev_id)
 
 
 def _memory_resource():

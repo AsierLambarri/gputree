@@ -299,6 +299,57 @@ class InvalidArguments(unittest.TestCase):
                 ValueError,
                 "distances buffer",
             ),
+            "counts buffer of the wrong shape": (
+                lambda: gpu.device_query_radius(
+                    tree,
+                    device_queries,
+                    0.1,
+                    counts=cuda.device_array(n + 1, np.int32),
+                ),
+                ValueError,
+                "shape",
+            ),
+            "counts buffer overlapping offsets": (
+                lambda: gpu.device_query_radius(
+                    tree,
+                    device_queries,
+                    0.1,
+                    offsets=shared[: 2 * (n + 1)].view(np.int64),
+                    counts=shared[:n].view(np.int32),
+                ),
+                ValueError,
+                "overlap",
+            ),
+            "device_query_length out wrong dtype": (
+                lambda: gpu.device_query_length(
+                    tree,
+                    device_queries,
+                    0.1,
+                    out=cuda.device_array(n, np.float32),
+                ),
+                ValueError,
+                "int32",
+            ),
+            "negative trim_pool keep": (
+                lambda: gpu.trim_pool(-1),
+                ValueError,
+                "non-negative",
+            ),
+            "bool trim_pool keep": (
+                lambda: gpu.trim_pool(True),
+                TypeError,
+                "integer",
+            ),
+            "negative pool threshold": (
+                lambda: gpu.set_pool_release_threshold(-1),
+                ValueError,
+                "non-negative",
+            ),
+            "bool pool threshold": (
+                lambda: gpu.set_pool_release_threshold(False),
+                TypeError,
+                "integer",
+            ),
         }
         for name, (call, error, message) in cases.items():
             with self.subTest(case=name), self.assertRaisesRegex(error, message):

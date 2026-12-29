@@ -101,15 +101,16 @@ def _estimate_hits_from_summary(summary, r, n_points):
 class RadiusSearchMixin:
     """Radius counts, rows and CSR results for a tree engine."""
 
-    def radius_counts(self, queries, radii, *, walk="auto", stream=None):
+    def radius_counts(self, queries, radii, *, walk="auto", stream=None, out=None):
         """Count the points within ``radii[i]`` of every query ``i``.
 
         NumPy queries and radii give a NumPy result, device ones a Numba
         device array. A ``stream`` is the one :meth:`use_stream` returned for
         this call, which is not prepared again; by default it is the legacy
-        default stream.
+        default stream. With a caller-owned CUDA ``out`` buffer of shape
+        ``(q,)`` and dtype ``int32``, writes counts in place without allocating.
         """
-        if isinstance(queries, np.ndarray) and stream is None:
+        if isinstance(queries, np.ndarray) and stream is None and out is None:
             return self._counts_host(queries, radii, walk)
         if stream is None:
             stream = self.use_stream()
@@ -117,12 +118,19 @@ class RadiusSearchMixin:
         device_radii = (
             radii if isinstance(radii, float) else ensure_device(radii, stream)
         )
+        if out is not None:
+            out = check_output(out, (len(device_queries),), INDEX)
+            if isinstance(device_radii, float):
+                check_disjoint(device_queries, out)
+            else:
+                check_disjoint(device_queries, device_radii, out)
         counts = self._count_device(
             device_queries,
             device_radii,
             stream,
             walk,
             allow_sync=isinstance(queries, np.ndarray),
+            out=out,
         )
         if device_queries is not queries:
             close_on_stream(stream, device_queries)
@@ -277,9 +285,9 @@ class RadiusSearchMixin:
         self._hit_est_cache[cache_key] = result
         return result
 
-    def _count_device(self, queries, radii, stream, walk, *, allow_sync=True):
-        """Count radius matches of device queries into a new device array."""
-        counts = empty(len(queries), INDEX, stream=stream)
+    def _count_device(self, queries, radii, stream, walk, *, allow_sync=True, out=None):
+        """Count radius matches of device queries into ``out`` or a new array."""
+        counts = empty(len(queries), INDEX, stream=stream) if out is None else out
         resolved = self._count_walk(
             walk, len(queries), radii, stream=stream, allow_sync=allow_sync
         )
@@ -653,6 +661,7 @@ class RadiusSearchMixin:
         offsets=None,
         indices=None,
         distances=None,
+        counts=None,
         with_distances=False,
     ):
         """List radius matches on the device as CSR arrays.
@@ -688,8 +697,8 @@ class RadiusSearchMixin:
         device_radii = (
             radii if isinstance(radii, float) else ensure_device(radii, stream)
         )
-        offsets, indices = _csr_outputs(
-            n_queries, device_queries, offsets, indices, stream
+        offsets, indices, counts_out = _csr_outputs(
+            n_queries, device_queries, device_radii, offsets, indices, counts, stream
         )
         counts = self._count_device(
             device_queries,
@@ -697,6 +706,7 @@ class RadiusSearchMixin:
             stream,
             count_walk,
             allow_sync=allow_sync and walk == "auto",
+            out=counts_out,
         )
         exclusive_offsets(counts, offsets, stream)
         total_matches = None
@@ -705,7 +715,7 @@ class RadiusSearchMixin:
             indices = empty(total_matches, INDEX, stream=stream)
         if with_distances:
             distances = _distance_output(
-                distances, indices, device_queries, offsets, stream
+                distances, indices, device_queries, offsets, counts, stream
             )
         else:
             distances = None
@@ -780,33 +790,45 @@ def _checked_total(total):
     return total
 
 
-def _distance_output(distances, indices, queries, offsets, stream):
+def _distance_output(distances, indices, queries, offsets, counts, stream):
     """Allocate or validate the float32 distances buffer, shaped like ``indices``."""
     if distances is None:
         return empty(indices.shape, FLOAT, stream=stream)
     distances = check_output(distances, indices.shape, FLOAT)
-    check_disjoint(queries, offsets, indices, distances)
+    check_disjoint(queries, offsets, counts, indices, distances)
     return distances
 
 
-def _csr_outputs(n_queries, queries, offsets, indices, stream):
-    """Allocate or validate the CSR ``offsets`` and ``indices`` buffers.
+def _csr_outputs(n_queries, queries, radii, offsets, indices, counts, stream):
+    """Allocate or validate the CSR ``offsets``, ``indices`` and ``counts`` buffers.
 
     A missing ``indices`` buffer stays None; it is allocated once the total
-    is known.
+    is known. A missing ``counts`` buffer stays None and is allocated inside
+    :meth:`RadiusSearchMixin._count_device`.
     """
     caller_offsets = offsets is not None
+    caller_counts = counts is not None
     if caller_offsets:
         offsets = check_output(offsets, (n_queries + 1,), OFFSET)
     else:
         offsets = empty(n_queries + 1, OFFSET, stream=stream)
+    if caller_counts:
+        counts = check_output(counts, (n_queries,), INDEX)
     if indices is not None:
         if not hasattr(indices, "__cuda_array_interface__"):
             raise TypeError("output buffers must be CUDA arrays")
         if len(indices.shape) != 1:
             raise ValueError("indices must be a one-dimensional CUDA buffer")
         indices = check_output(indices, indices.shape, INDEX)
-        check_disjoint(queries, offsets, indices)
-    elif caller_offsets:
-        check_disjoint(queries, offsets)
-    return offsets, indices
+    if caller_offsets or caller_counts or indices is not None:
+        arrays = [queries]
+        if not isinstance(radii, float):
+            arrays.append(radii)
+        if caller_offsets:
+            arrays.append(offsets)
+        if caller_counts:
+            arrays.append(counts)
+        if indices is not None:
+            arrays.append(indices)
+        check_disjoint(*arrays)
+    return offsets, indices, counts

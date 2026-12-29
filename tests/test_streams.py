@@ -356,6 +356,89 @@ class StreamsAndMemory(unittest.TestCase):
         for got, want in zip(kept, snap, strict=True):
             np.testing.assert_array_equal(got, want)
 
+    def test_zero_alloc_device_buffers_and_pool_controls(self):
+        """Caller ``counts=``/``out=`` buffers, zero-sync density, and pool controls."""
+        queries = self.device_queries[:8192]
+        want_idx, want_cnt, want_off = host(
+            gpu.device_query_radius(
+                self.tree, queries, 0.02, return_sorted="index", walk="warp"
+            )
+        )
+        want_d2, _, _, _ = host(
+            gpu.device_query_radius(
+                self.tree,
+                queries,
+                0.02,
+                return_sorted="distance",
+                return_distance=True,
+                walk="warp",
+            )
+        )
+        stream = nonblocking_stream()
+        nb_numba = cuda.external_stream(int(stream.handle))
+        d_off = cuda.device_array(len(queries) + 1, np.int64, stream=nb_numba)
+        d_cnt = cuda.device_array(len(queries), np.int32, stream=nb_numba)
+        d_idx = cuda.device_array(len(want_idx) + 16, np.int32, stream=nb_numba)
+        d_d2 = cuda.device_array(len(want_idx) + 16, np.float32, stream=nb_numba)
+
+        # Fresh tree: async device calls must not force _get_density_summary host sync.
+        fresh = gputree.KDTree(self.points[:20_000])
+        d_cnt_half = d_cnt[:4096]
+        len_out = gpu.device_query_length(
+            fresh, queries[:4096], 0.02, stream=stream, out=d_cnt_half
+        )
+        self.assertIs(len_out, d_cnt_half)
+        self.assertIsNone(fresh._engine._density_summary)
+        got_d2, got_idx, got_cnt, got_off = gpu.device_query_radius(
+            self.tree,
+            queries,
+            0.02,
+            stream=stream,
+            offsets=d_off,
+            indices=d_idx,
+            counts=d_cnt,
+            distances=d_d2,
+            return_sorted="distance",
+            return_distance=True,
+            walk="warp",
+        )
+        self.assertIs(got_off, d_off)
+        self.assertIs(got_idx, d_idx)
+        self.assertIs(got_cnt, d_cnt)
+        self.assertIs(got_d2, d_d2)
+        got_len = gpu.device_query_length(
+            self.tree, queries, 0.02, stream=stream, out=d_cnt
+        )
+        self.assertIs(got_len, d_cnt)
+        stream.sync()
+        np.testing.assert_array_equal(got_off.copy_to_host(), want_off)
+        np.testing.assert_array_equal(got_cnt.copy_to_host(), want_cnt)
+        np.testing.assert_array_equal(got_d2.copy_to_host()[: len(want_d2)], want_d2)
+
+        # Pool threshold & explicit trim_pool keep live allocations intact.
+        dev = Device()
+        res = dev.memory_resource
+        old_thresh = res.attributes.release_threshold
+        try:
+            gpu.set_pool_release_threshold(128 << 20)
+            self.assertEqual(res.attributes.release_threshold, 128 << 20)
+            live = gpu.device_query_length(self.tree, queries, 0.02)
+            live_ref = live.copy_to_host()
+            from gputree._device import empty as pooled_empty
+
+            spike = pooled_empty(24 * 1024 * 1024, np.int32)
+            cuda.synchronize()
+            del spike
+            gc.collect()
+            cuda.synchronize()
+            before_trim = res.attributes.reserved_mem_current
+            gpu.trim_pool(0)
+            after_trim = res.attributes.reserved_mem_current
+            self.assertLess(after_trim, before_trim)
+            np.testing.assert_array_equal(live.copy_to_host(), live_ref)
+        finally:
+            gpu.set_pool_release_threshold(old_thresh)
+
 
 if __name__ == "__main__":
     unittest.main()
