@@ -281,6 +281,8 @@ class CpuNjitPrimitivesTests(unittest.TestCase):
 
     def test_zero_nrt_allocations_and_float64_points(self):
         """Inner loop performs 0 NRT heap allocations and accepts float64 points."""
+        import os
+
         rng = np.random.default_rng(11)
         pts = rng.random((5000, 3)).astype(np.float32)
         tree = gputree.cpuKDTree(pts)
@@ -288,17 +290,73 @@ class CpuNjitPrimitivesTests(unittest.TestCase):
         sd2 = np.empty(8, dtype=np.float32)
         sidx = np.empty(8, dtype=np.int32)
         sr = np.empty(256, dtype=np.int32)
-        # Warm up JIT.
+        # Warm up JIT and confirm zero NRT_MemInfo_alloc calls in compiled LLVM IR.
         _zero_alloc_probe(tree, q64[:2], 0.15, sd2, sidx, sr)
-        # Compare NRT allocs for 1 query vs 200 queries: delta must be 0!
-        s0 = rtsys.get_allocation_stats()
+        llvm_ir = next(iter(_zero_alloc_probe.inspect_llvm().values()))
+        self.assertNotIn("NRT_MemInfo_alloc", llvm_ir)
+
+        try:
+            s0 = rtsys.get_allocation_stats()
+        except RuntimeError:
+            # Verify exact runtime NRT counters in a subprocess when not enabled here.
+            env = dict(os.environ, NUMBA_NRT_STATS="1")
+            probe = """
+import numpy as np
+from numba import njit
+from numba.core.runtime import rtsys
+import gputree
+from gputree import cpu as gcpu
+
+@njit
+def probe(tree, queries, r, sd2, sidx, sr):
+    acc = np.int64(0)
+    for i in range(queries.shape[0]):
+        pt = queries[i]
+        _, idx1 = gcpu.nearest(tree, pt)
+        acc += idx1
+        acc += gcpu.nearest_k(tree, pt, sd2, sidx)
+        acc += gcpu.radius_count(tree, pt, r)
+        acc += gcpu.radius_fill(tree, pt, r, sr)
+        node, prev, row = np.int32(0), np.int32(-1), np.int32(0)
+        while node >= 0:
+            mid, node, prev, row = gcpu.radius_next(tree, pt, r, node, prev, row)
+            if mid >= 0:
+                acc += mid
+    return acc
+
+rng = np.random.default_rng(11)
+pts = rng.random((2000, 3)).astype(np.float32)
+tree = gputree.cpuKDTree(pts)
+q64 = pts[:100].astype(np.float64)
+sd2 = np.empty(8, dtype=np.float32)
+sidx = np.empty(8, dtype=np.int32)
+sr = np.empty(256, dtype=np.int32)
+probe(tree, q64[:2], 0.15, sd2, sidx, sr)
+s0 = rtsys.get_allocation_stats()
+probe(tree, q64[:1], 0.15, sd2, sidx, sr)
+s1 = rtsys.get_allocation_stats()
+probe(tree, q64, 0.15, sd2, sidx, sr)
+s2 = rtsys.get_allocation_stats()
+assert (s1.alloc - s0.alloc) == (s2.alloc - s1.alloc), (
+    s1.alloc - s0.alloc,
+    s2.alloc - s1.alloc,
+)
+"""
+            proc = subprocess.run(
+                [sys.executable, "-c", probe],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"{proc.stdout}\n{proc.stderr}")
+            return
+
         _zero_alloc_probe(tree, q64[:1], 0.15, sd2, sidx, sr)
         s1 = rtsys.get_allocation_stats()
         _zero_alloc_probe(tree, q64, 0.15, sd2, sidx, sr)
         s2 = rtsys.get_allocation_stats()
-        allocs_1 = s1.alloc - s0.alloc
-        allocs_200 = s2.alloc - s1.alloc
-        self.assertEqual(allocs_1, allocs_200)
+        self.assertEqual(s1.alloc - s0.alloc, s2.alloc - s1.alloc)
 
     def test_errors_and_cross_process_cache_reload(self):
         """Python calls raise TypeError, bad types raise TypingError, cache reloads."""
