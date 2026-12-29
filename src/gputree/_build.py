@@ -62,6 +62,7 @@ from ._device import (
     empty,
     last_item,
     release_after,
+    to_host,
 )
 from ._jit import register_cuda_hook
 from ._launch import LaunchArrays, launch_kernel
@@ -1689,15 +1690,21 @@ def _bounding_box_kernel(dtype):
 def bounding_box(points, stream):
     """Return the device bounding box of device points and whether all are finite.
 
+    For ``m <= 4``, also returns host copies ``(host_lo, host_hi)`` piggybacked
+    onto the existing finiteness synchronization so later async device searches
+    can estimate density without forcing a host sync.
+
     Returns
     -------
     lower, upper : numba device array or None, shape (m,)
         Per-axis bounds on the device, or ``(None, None)`` for empty input.
     finite : bool
+    host_bounds : tuple of (ndarray, ndarray) or None
+        Host ``(lower, upper)`` for ``1 <= m <= 4`` when finite, else None.
     """
     n, dimensions = points.shape
     if not n:
-        return None, None, True
+        return None, None, True, None
     lower = full(dimensions, np.inf, points.dtype, stream=stream)
     upper = full(dimensions, -np.inf, points.dtype, stream=stream)
     nonfinite = zeros(1, np.int32, stream=stream)
@@ -1712,9 +1719,14 @@ def bounding_box(points, stream):
         int(dimensions),
         *as_numba(lower, upper, nonfinite),
     )
+    host_bounds = None
+    if dimensions <= 4:
+        host_lo = to_host(lower, stream, sync=False)
+        host_hi = to_host(upper, stream, sync=False)
+        host_bounds = (host_lo, host_hi)
     finite = not int(last_item(nonfinite, stream))
     close_on_stream(stream, nonfinite)
-    return lower, upper, finite
+    return lower, upper, finite, (host_bounds if finite else None)
 
 
 def _blocks(count, threads):

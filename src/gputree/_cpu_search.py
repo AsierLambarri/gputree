@@ -2879,6 +2879,166 @@ def _choose_cell_depths(ld):
 
 
 @njit(inline="always")
+def _choose_tile_cell_depths(rem_d, t_len, require_leaf):
+    """Choose ``(top_d, sub_d)`` for remaining tree depth ``rem_d`` and tile ``t_len``.
+
+    When ``require_leaf`` is True (k-NN), ``top_d + sub_d == rem_d`` so every
+    sub-cell ends on a tree leaf. For radius searches, caps total depth so
+    cells average ~32 queries (preventing 4K-cell over-splitting on 8K tiles).
+    """
+    if require_leaf:
+        total_d = rem_d
+    else:
+        target_cells = t_len >> 5
+        if target_cells < 32:
+            target_cells = 32
+        target_d = 0
+        while (1 << target_d) < target_cells:
+            target_d += 1
+        total_d = rem_d if rem_d < target_d else target_d
+    if total_d <= 0:
+        return 0, 0
+    if total_d <= 6:
+        return total_d, 0
+    top_d = 7 if total_d >= 13 else (6 if total_d >= 10 else 5)
+    sub_d = total_d - top_d
+    if sub_d > 8:
+        top_d = total_d - 8
+        sub_d = 8
+    return top_d, sub_d
+
+
+@njit(inline="always")
+def _find_lca_from_bbox(q_lo, q_hi, boxes, sa, sv, ld, d, r_lim):
+    """Return ``(anchor, anchor_d)`` LCA of ``[q_lo, q_hi]``, or ``(-1, 0)`` OOD."""
+    anchor = np.int32(1)
+    anchor_d = 0
+    while anchor_d < ld:
+        ax = sa[anchor]
+        val = sv[anchor]
+        if q_hi[ax] < val:
+            anchor = anchor << np.int32(1)
+            anchor_d += 1
+        elif q_lo[ax] >= val:
+            anchor = (anchor << np.int32(1)) | np.int32(1)
+            anchor_d += 1
+        else:
+            break
+    if anchor_d == ld and _cell_is_outlier(boxes, anchor, q_lo, q_hi, r_lim, d):
+        return np.int32(-1), 0
+    return anchor, anchor_d
+
+
+@njit
+def _build_cell_tasks(
+    queries,
+    t_order,
+    top_off,
+    top_base,
+    n_top,
+    sub_d,
+    sa,
+    sv,
+    chunk_cap,
+    max_tc,
+    dim_tag,
+    task_node,
+    task_sub_d,
+    task_s,
+    task_e,
+):
+    """Build balanced work-stealing tasks from top-level cells, splitting heavy ones."""
+    n_tasks = np.int32(0)
+    if max_tc <= chunk_cap:
+        for c in range(n_top):
+            tc0 = top_off[c]
+            tc1 = top_off[c + 1]
+            if tc0 < tc1:
+                task_node[n_tasks] = top_base + np.int32(c)
+                task_sub_d[n_tasks] = np.int8(sub_d)
+                task_s[n_tasks] = tc0
+                task_e[n_tasks] = tc1
+                n_tasks += np.int32(1)
+        return n_tasks
+
+    t_aux = np.empty(max_tc, dtype=np.int32)
+    ch_tag = np.empty(max_tc, dtype=np.uint8)
+    ch_hist = np.empty(16, dtype=np.int32)
+    ch_off = np.empty(17, dtype=np.int32)
+    for c in range(n_top):
+        tc0 = top_off[c]
+        tc1 = top_off[c + 1]
+        c_len = tc1 - tc0
+        if c_len <= 0:
+            continue
+        node_c = top_base + np.int32(c)
+        if c_len <= chunk_cap:
+            task_node[n_tasks] = node_c
+            task_sub_d[n_tasks] = np.int8(sub_d)
+            task_s[n_tasks] = tc0
+            task_e[n_tasks] = tc1
+            n_tasks += np.int32(1)
+        elif sub_d > 0:
+            split_d = 4 if sub_d >= 4 else sub_d
+            n_ch = np.int32(1 << split_d)
+            ch_base = node_c << np.int32(split_d)
+            rem_sub = np.int8(sub_d - split_d)
+            for ch in range(n_ch):
+                ch_hist[ch] = np.int32(0)
+            for i in range(c_len):
+                q = t_order[tc0 + i]
+                ch = (
+                    _route_steps(node_c, queries, q, sa, sv, split_d, dim_tag) - ch_base
+                )
+                ch_tag[i] = np.uint8(ch)
+                ch_hist[ch] += np.int32(1)
+            cacc = np.int32(0)
+            ch_off[0] = np.int32(0)
+            for ch in range(n_ch):
+                cnt_ch = ch_hist[ch]
+                ch_hist[ch] = cacc
+                cacc += cnt_ch
+                ch_off[ch + 1] = cacc
+            for i in range(c_len):
+                ch = int(ch_tag[i])
+                pos = ch_hist[ch]
+                ch_hist[ch] = pos + np.int32(1)
+                t_aux[pos] = t_order[tc0 + i]
+            for i in range(c_len):
+                t_order[tc0 + i] = t_aux[i]
+            for ch in range(n_ch):
+                cs0 = tc0 + ch_off[ch]
+                cs1 = tc0 + ch_off[ch + 1]
+                if cs0 >= cs1:
+                    continue
+                ch_node = ch_base + np.int32(ch)
+                s = cs0
+                while s < cs1:
+                    e = s + chunk_cap
+                    if e > cs1:
+                        e = cs1
+                    task_node[n_tasks] = ch_node
+                    task_sub_d[n_tasks] = rem_sub
+                    task_s[n_tasks] = s
+                    task_e[n_tasks] = e
+                    n_tasks += np.int32(1)
+                    s = e
+        else:
+            s = tc0
+            while s < tc1:
+                e = s + chunk_cap
+                if e > tc1:
+                    e = tc1
+                task_node[n_tasks] = node_c
+                task_sub_d[n_tasks] = np.int8(0)
+                task_s[n_tasks] = s
+                task_e[n_tasks] = e
+                n_tasks += np.int32(1)
+                s = e
+    return n_tasks
+
+
+@njit(inline="always")
 def _cell_is_outlier(boxes, own_node, b_lo, b_hi, r_lim, d):
     """Return True if query block box is far wider than or overhangs ``own_node``."""
     cell_ext = np.float32(0.0)
@@ -2948,9 +3108,18 @@ def _make_cell_count_runner(dim_tag: int, is_scalar: bool):
         boxed = np.int32(2 << ld)
         leaves = np.int32(1 << ld)
         buckets = np.int32(1 << bd)
-        top_d, sub_d = _choose_cell_depths(ld)
-        n_top = np.int32(1 << top_d)
-        n_sub = np.int32(1 << sub_d)
+        max_top_d = 7 if ld - 8 < 7 else ld - 8
+        max_n_top = np.int32(1 << max_top_d)
+        max_n_sub = np.int32(256)
+        chunk_cap = tile_size // max(n_threads * 2, 16)
+        if chunk_cap < _CELL_BLOCK_RAD * 4:
+            chunk_cap = _CELL_BLOCK_RAD * 4
+        if chunk_cap > _CELL_MAX_TOP_CAP:
+            chunk_cap = _CELL_MAX_TOP_CAP
+        loc_cap = chunk_cap
+        max_tasks = (
+            int(max_n_top) + 17 * ((tile_size + chunk_cap - 1) // chunk_cap) + 32
+        )
 
         counts = np.zeros(n_q, dtype=np.int32)
         if is_scalar and not (radii >= np.float32(0.0)):
@@ -2960,16 +3129,23 @@ def _make_cell_count_runner(dim_tag: int, is_scalar: bool):
 
         # Reuse ``counts`` as temporary top-cell tag during tile scatter (0 extra MB).
         t_order = np.empty(tile_size, dtype=np.int32)
-        t_hist = np.empty((n_threads, n_top + 32), dtype=np.int32)
-        top_off = np.empty(n_top + 1, dtype=np.int32)
-        t_write = np.empty((n_threads, n_top + 32), dtype=np.int32)
+        t_hist = np.empty((n_threads, max_n_top + 32), dtype=np.int32)
+        top_off = np.empty(max_n_top + 1, dtype=np.int32)
+        t_write = np.empty((n_threads, max_n_top + 32), dtype=np.int32)
+        task_node = np.empty(max_tasks, dtype=np.int32)
+        task_sub_d = np.empty(max_tasks, dtype=np.int8)
+        task_s = np.empty(max_tasks, dtype=np.int32)
+        task_e = np.empty(max_tasks, dtype=np.int32)
+        q_lo = np.empty(pad_m, dtype=np.float32)
+        q_hi = np.empty(pad_m, dtype=np.float32)
+        r_max_t = np.empty(n_threads, dtype=np.float32)
 
         s_nodes = np.empty((n_threads, _STACK_STRIDE), dtype=np.int32)
         s_lvls = np.empty((n_threads, _STACK_STRIDE), dtype=np.int32)
-        sub_hist = np.empty((n_threads, n_sub + 32), dtype=np.int32)
-        sub_off = np.empty((n_threads, n_sub + 33), dtype=np.int32)
-        loc_sub = np.empty((n_threads, _CELL_MAX_TOP_CAP), dtype=np.uint8)
-        loc_ord = np.empty((n_threads, _CELL_MAX_TOP_CAP), dtype=np.int32)
+        sub_hist = np.empty((n_threads, max_n_sub + 32), dtype=np.int32)
+        sub_off = np.empty((n_threads, max_n_sub + 33), dtype=np.int32)
+        loc_sub = np.empty((n_threads, loc_cap), dtype=np.uint8)
+        loc_ord = np.empty((n_threads, loc_cap), dtype=np.int32)
 
         b_q_all = np.empty((n_threads, d, _CELL_BLOCK_RAD + 64), dtype=np.float32)
         b_r2_all = np.empty((n_threads, _CELL_BLOCK_RAD + 64), dtype=np.float32)
@@ -2991,37 +3167,69 @@ def _make_cell_count_runner(dim_tag: int, is_scalar: bool):
         for tile_start in range(0, n_q, tile_size):
             t_len = min(tile_size, n_q - tile_start)
             chunk = (t_len + n_threads - 1) // n_threads
-            for t in prange(n_threads):
-                for c in range(n_top):
-                    t_hist[t, c] = np.int32(0)
-                s = t * chunk
-                e = min(s + chunk, t_len)
-                for i in range(s, e):
+            r_lim = r32_s if is_scalar else np.float32(0.0)
+            for ax in range(d):
+                q_lo[ax] = np.float32(np.inf)
+                q_hi[ax] = np.float32(-np.inf)
+            if t_len * d <= 65536:
+                for i in range(t_len):
                     q = tile_start + i
-                    if not is_scalar and not (radii[q] >= np.float32(0.0)):
-                        counts[q] = np.int32(-1)
-                        continue
-                    cid = (
-                        _route_steps(np.int32(1), queries, q, sa, sv, top_d, dim_tag)
-                        - n_top
-                    )
-                    counts[q] = cid
-                    t_hist[t, cid] += np.int32(1)
-            acc = np.int32(0)
-            top_off[0] = np.int32(0)
-            max_tc = np.int32(0)
-            for c in range(n_top):
-                c_start = acc
+                    if not is_scalar:
+                        rq = radii[q]
+                        if not (rq >= np.float32(0.0)):
+                            counts[q] = np.int32(-1)
+                            continue
+                        if rq > r_lim:
+                            r_lim = rq
+                    for ax in range(d):
+                        v = queries[q, ax]
+                        if v < q_lo[ax]:
+                            q_lo[ax] = v
+                        if v > q_hi[ax]:
+                            q_hi[ax] = v
+            else:
+                for t in prange(n_threads):
+                    tlo = b_lo_all[t]
+                    thi = b_hi_all[t]
+                    for ax in range(d):
+                        tlo[ax] = np.float32(np.inf)
+                        thi[ax] = np.float32(-np.inf)
+                    rm = r32_s if is_scalar else np.float32(0.0)
+                    s = t * chunk
+                    e = min(s + chunk, t_len)
+                    for i in range(s, e):
+                        q = tile_start + i
+                        if not is_scalar:
+                            rq = radii[q]
+                            if not (rq >= np.float32(0.0)):
+                                counts[q] = np.int32(-1)
+                                continue
+                            if rq > rm:
+                                rm = rq
+                        for ax in range(d):
+                            v = queries[q, ax]
+                            if v < tlo[ax]:
+                                tlo[ax] = v
+                            if v > thi[ax]:
+                                thi[ax] = v
+                    r_max_t[t] = rm
                 for t in range(n_threads):
-                    t_write[t, c] = acc
-                    acc += t_hist[t, c]
-                top_off[c + 1] = acc
-                c_len = acc - c_start
-                if c_len > max_tc:
-                    max_tc = c_len
-            if max_tc > (t_len >> 3):
-                # Severe OOD / border-cell pile-up: bypass cell batching and
-                # run direct per-query traversal with balanced work-stealing.
+                    if not is_scalar and r_max_t[t] > r_lim:
+                        r_lim = r_max_t[t]
+                    for ax in range(d):
+                        if b_lo_all[t, ax] < q_lo[ax]:
+                            q_lo[ax] = b_lo_all[t, ax]
+                        if b_hi_all[t, ax] > q_hi[ax]:
+                            q_hi[ax] = b_hi_all[t, ax]
+            if q_lo[0] > q_hi[0]:
+                for i in range(t_len):
+                    counts[tile_start + i] = np.int32(0)
+                continue
+            anchor, anchor_d = _find_lca_from_bbox(
+                q_lo, q_hi, boxes, sa, sv, ld, d, r_lim
+            )
+            if anchor < 0:
+                # True OOD pile-up outside tree box: balanced per-query traversal.
                 n_blk = (t_len + _CELL_BLOCK_RAD - 1) // _CELL_BLOCK_RAD
                 tc_cursor[0] = np.int32(0)
                 for tid in prange(n_threads):
@@ -3057,6 +3265,36 @@ def _make_cell_count_runner(dim_tag: int, is_scalar: bool):
                                 dim_tag,
                             )
                 continue
+            top_d, tile_sub_d = _choose_tile_cell_depths(ld - anchor_d, t_len, False)
+            n_top = np.int32(1 << top_d)
+            top_base = anchor << np.int32(top_d)
+            for t in prange(n_threads):
+                for c in range(n_top):
+                    t_hist[t, c] = np.int32(0)
+                s = t * chunk
+                e = min(s + chunk, t_len)
+                for i in range(s, e):
+                    q = tile_start + i
+                    if not is_scalar and counts[q] < 0:
+                        continue
+                    cid = (
+                        _route_steps(anchor, queries, q, sa, sv, top_d, dim_tag)
+                        - top_base
+                    )
+                    counts[q] = cid
+                    t_hist[t, cid] += np.int32(1)
+            acc = np.int32(0)
+            top_off[0] = np.int32(0)
+            max_tc = np.int32(0)
+            for c in range(n_top):
+                c_start = acc
+                for t in range(n_threads):
+                    t_write[t, c] = acc
+                    acc += t_hist[t, c]
+                top_off[c + 1] = acc
+                c_len = acc - c_start
+                if c_len > max_tc:
+                    max_tc = c_len
             for t in prange(n_threads):
                 s = t * chunk
                 e = min(s + chunk, t_len)
@@ -3068,6 +3306,23 @@ def _make_cell_count_runner(dim_tag: int, is_scalar: bool):
                         t_write[t, cid] = pos + np.int32(1)
                         t_order[pos] = np.int32(q)
                     counts[q] = np.int32(0)
+            n_tasks = _build_cell_tasks(
+                queries,
+                t_order,
+                top_off,
+                top_base,
+                n_top,
+                tile_sub_d,
+                sa,
+                sv,
+                chunk_cap,
+                max_tc,
+                dim_tag,
+                task_node,
+                task_sub_d,
+                task_s,
+                task_e,
+            )
 
             tc_cursor[0] = np.int32(0)
             for tid in prange(n_threads):
@@ -3087,44 +3342,52 @@ def _make_cell_count_runner(dim_tag: int, is_scalar: bool):
                 so = sub_off[tid]
                 ls = loc_sub[tid]
                 lo = loc_ord[tid]
-                for _ in range(n_top):
-                    tc = _atomic_add_i32(tc_cursor, np.int32(1))
-                    if tc >= n_top:
+                for _ in range(n_tasks):
+                    ti = _atomic_add_i32(tc_cursor, np.int32(1))
+                    if ti >= n_tasks:
                         break
-                    tc0 = top_off[tc]
-                    tc1 = top_off[tc + 1]
-                    if tc0 >= tc1:
-                        continue
-                    base_node = n_top + np.int32(tc)
+                    base_node = task_node[ti]
+                    t_sub_d = int(task_sub_d[ti])
+                    tc0 = task_s[ti]
+                    tc1 = task_e[ti]
                     seg_s = tc0
                     while seg_s < tc1:
-                        seg_e = min(seg_s + _CELL_MAX_TOP_CAP, tc1)
+                        seg_e = min(seg_s + loc_cap, tc1)
                         seg_len = seg_e - seg_s
-                        for sc in range(n_sub):
-                            sh[sc] = np.int32(0)
-                        sub_base = base_node << np.int32(sub_d)
-                        for i in range(seg_len):
-                            q = t_order[seg_s + i]
-                            sc = (
-                                _route_steps(
-                                    base_node, queries, q, sa, sv, sub_d, dim_tag
+                        if t_sub_d == 0:
+                            n_sub = np.int32(1)
+                            sub_base = base_node
+                            so[0] = np.int32(0)
+                            so[1] = np.int32(seg_len)
+                            for i in range(seg_len):
+                                lo[i] = t_order[seg_s + i]
+                        else:
+                            n_sub = np.int32(1 << t_sub_d)
+                            for sc in range(n_sub):
+                                sh[sc] = np.int32(0)
+                            sub_base = base_node << np.int32(t_sub_d)
+                            for i in range(seg_len):
+                                q = t_order[seg_s + i]
+                                sc = (
+                                    _route_steps(
+                                        base_node, queries, q, sa, sv, t_sub_d, dim_tag
+                                    )
+                                    - sub_base
                                 )
-                                - sub_base
-                            )
-                            ls[i] = np.uint8(sc)
-                            sh[sc] += np.int32(1)
-                        sacc = np.int32(0)
-                        so[0] = np.int32(0)
-                        for sc in range(n_sub):
-                            cnt_sc = sh[sc]
-                            sh[sc] = sacc
-                            sacc += cnt_sc
-                            so[sc + 1] = sacc
-                        for i in range(seg_len):
-                            sc = int(ls[i])
-                            pos = sh[sc]
-                            sh[sc] = pos + np.int32(1)
-                            lo[pos] = t_order[seg_s + i]
+                                ls[i] = np.uint8(sc)
+                                sh[sc] += np.int32(1)
+                            sacc = np.int32(0)
+                            so[0] = np.int32(0)
+                            for sc in range(n_sub):
+                                cnt_sc = sh[sc]
+                                sh[sc] = sacc
+                                sacc += cnt_sc
+                                so[sc + 1] = sacc
+                            for i in range(seg_len):
+                                sc = int(ls[i])
+                                pos = sh[sc]
+                                sh[sc] = pos + np.int32(1)
+                                lo[pos] = t_order[seg_s + i]
 
                         for sc in range(n_sub):
                             c0 = so[sc]
@@ -3645,27 +3908,44 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
         boxed = np.int32(2 << ld)
         leaves = np.int32(1 << ld)
         buckets = np.int32(1 << bd)
-        top_d, sub_d = _choose_cell_depths(ld)
-        n_top = np.int32(1 << top_d)
-        n_sub = np.int32(1 << sub_d)
+        max_top_d = 7 if ld - 8 < 7 else ld - 8
+        max_n_top = np.int32(1 << max_top_d)
+        max_n_sub = np.int32(256)
+        chunk_cap = tile_size // max(n_threads * 2, 16)
+        if chunk_cap < _CELL_BLOCK_RAD * 4:
+            chunk_cap = _CELL_BLOCK_RAD * 4
+        if chunk_cap > _CELL_MAX_TOP_CAP:
+            chunk_cap = _CELL_MAX_TOP_CAP
+        loc_cap = chunk_cap
+        max_tasks = (
+            int(max_n_top) + 17 * ((tile_size + chunk_cap - 1) // chunk_cap) + 32
+        )
 
         if is_scalar and not (radii >= np.float32(0.0)):
             return
         r32_s = np.float32(radii) if is_scalar else np.float32(0.0)
         r2_s = r32_s * r32_s
+        fill_ord = ORDER_DISTANCE_UNSORTED if need_pack else order
 
         t_top = np.empty(tile_size, dtype=np.int16)
         t_order = np.empty(tile_size, dtype=np.int32)
-        t_hist = np.empty((n_threads, n_top + 32), dtype=np.int32)
-        top_off = np.empty(n_top + 1, dtype=np.int32)
-        t_write = np.empty((n_threads, n_top + 32), dtype=np.int32)
+        t_hist = np.empty((n_threads, max_n_top + 32), dtype=np.int32)
+        top_off = np.empty(max_n_top + 1, dtype=np.int32)
+        t_write = np.empty((n_threads, max_n_top + 32), dtype=np.int32)
+        task_node = np.empty(max_tasks, dtype=np.int32)
+        task_sub_d = np.empty(max_tasks, dtype=np.int8)
+        task_s = np.empty(max_tasks, dtype=np.int32)
+        task_e = np.empty(max_tasks, dtype=np.int32)
+        q_lo = np.empty(pad_m, dtype=np.float32)
+        q_hi = np.empty(pad_m, dtype=np.float32)
+        r_max_t = np.empty(n_threads, dtype=np.float32)
 
         s_nodes = np.empty((n_threads, _STACK_STRIDE), dtype=np.int32)
         s_lvls = np.empty((n_threads, _STACK_STRIDE), dtype=np.int32)
-        sub_hist = np.empty((n_threads, n_sub + 32), dtype=np.int32)
-        sub_off = np.empty((n_threads, n_sub + 33), dtype=np.int32)
-        loc_sub = np.empty((n_threads, _CELL_MAX_TOP_CAP), dtype=np.uint8)
-        loc_ord = np.empty((n_threads, _CELL_MAX_TOP_CAP), dtype=np.int32)
+        sub_hist = np.empty((n_threads, max_n_sub + 32), dtype=np.int32)
+        sub_off = np.empty((n_threads, max_n_sub + 33), dtype=np.int32)
+        loc_sub = np.empty((n_threads, loc_cap), dtype=np.uint8)
+        loc_ord = np.empty((n_threads, loc_cap), dtype=np.int32)
 
         b_q_all = np.empty((n_threads, d, _CELL_BLOCK_RAD + 64), dtype=np.float32)
         b_r2_all = np.empty((n_threads, _CELL_BLOCK_RAD + 64), dtype=np.float32)
@@ -3716,6 +3996,153 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
         for tile_start in range(0, n_q, tile_size):
             t_len = min(tile_size, n_q - tile_start)
             chunk = (t_len + n_threads - 1) // n_threads
+            r_lim = r32_s if is_scalar else np.float32(0.0)
+            for ax in range(d):
+                q_lo[ax] = np.float32(np.inf)
+                q_hi[ax] = np.float32(-np.inf)
+            if t_len * d <= 65536:
+                for i in range(t_len):
+                    q = tile_start + i
+                    if offsets[q] < offsets[q + 1]:
+                        if not is_scalar:
+                            rq = radii[q]
+                            if rq > r_lim:
+                                r_lim = rq
+                        for ax in range(d):
+                            v = queries[q, ax]
+                            if v < q_lo[ax]:
+                                q_lo[ax] = v
+                            if v > q_hi[ax]:
+                                q_hi[ax] = v
+            else:
+                for t in prange(n_threads):
+                    tlo = b_lo_all[t]
+                    thi = b_hi_all[t]
+                    for ax in range(d):
+                        tlo[ax] = np.float32(np.inf)
+                        thi[ax] = np.float32(-np.inf)
+                    rm = r32_s if is_scalar else np.float32(0.0)
+                    s = t * chunk
+                    e = min(s + chunk, t_len)
+                    for i in range(s, e):
+                        q = tile_start + i
+                        if offsets[q] < offsets[q + 1]:
+                            if not is_scalar:
+                                rq = radii[q]
+                                if rq > rm:
+                                    rm = rq
+                            for ax in range(d):
+                                v = queries[q, ax]
+                                if v < tlo[ax]:
+                                    tlo[ax] = v
+                                if v > thi[ax]:
+                                    thi[ax] = v
+                    r_max_t[t] = rm
+                for t in range(n_threads):
+                    if not is_scalar and r_max_t[t] > r_lim:
+                        r_lim = r_max_t[t]
+                    for ax in range(d):
+                        if b_lo_all[t, ax] < q_lo[ax]:
+                            q_lo[ax] = b_lo_all[t, ax]
+                        if b_hi_all[t, ax] > q_hi[ax]:
+                            q_hi[ax] = b_hi_all[t, ax]
+            if q_lo[0] > q_hi[0]:
+                continue
+            anchor, anchor_d = _find_lca_from_bbox(
+                q_lo, q_hi, boxes, sa, sv, ld, d, r_lim
+            )
+            if anchor < 0:
+                n_blk = (t_len + _CELL_BLOCK_RAD - 1) // _CELL_BLOCK_RAD
+                tc_cursor[0] = np.int32(0)
+                for tid in prange(n_threads):
+                    sn = s_nodes[tid]
+                    sl = s_lvls[tid]
+                    ld2 = t_local[tid]
+                    slo = st_lo_all[tid]
+                    shi = st_hi_all[tid]
+                    sdp = st_dp_all[tid]
+                    kbuf = kbuf_all[tid]
+                    aux = aux_all[tid]
+                    bbuf = bbuf_all[tid]
+                    hist = hist_all[tid]
+                    off = off_all[tid]
+                    for _ in range(n_blk):
+                        b = _atomic_add_i32(tc_cursor, np.int32(1))
+                        if b >= n_blk:
+                            break
+                        b0 = tile_start + b * _CELL_BLOCK_RAD
+                        b1 = min(b0 + _CELL_BLOCK_RAD, tile_start + t_len)
+                        for q in range(b0, b1):
+                            r0 = offsets[q]
+                            r1 = offsets[q + 1]
+                            if r0 >= r1:
+                                continue
+                            rq = r32_s if is_scalar else radii[q]
+                            _fill_one(
+                                queries,
+                                q,
+                                points,
+                                ids,
+                                boxes,
+                                sa,
+                                sv,
+                                n,
+                                d,
+                                boxed,
+                                buckets,
+                                bd,
+                                ld,
+                                rq,
+                                r0,
+                                r1,
+                                sn,
+                                sl,
+                                ld2,
+                                out_ids,
+                                out_d2,
+                                write_d2,
+                                fill_ord,
+                                dim_tag,
+                            )
+                            if need_pack and r1 - r0 > 1 and rq >= np.float32(0.0):
+                                if write_d2:
+                                    _sort_row_dist_fast(
+                                        out_ids,
+                                        out_d2,
+                                        r0,
+                                        r0,
+                                        r1 - r0,
+                                        True,
+                                        kbuf,
+                                        aux,
+                                        bbuf,
+                                        hist,
+                                        off,
+                                        slo,
+                                        shi,
+                                        sdp,
+                                    )
+                                else:
+                                    _sort_row_dist_fast(
+                                        out_ids,
+                                        ld2,
+                                        r0,
+                                        np.int64(0),
+                                        r1 - r0,
+                                        False,
+                                        kbuf,
+                                        aux,
+                                        bbuf,
+                                        hist,
+                                        off,
+                                        slo,
+                                        shi,
+                                        sdp,
+                                    )
+                continue
+            top_d, tile_sub_d = _choose_tile_cell_depths(ld - anchor_d, t_len, False)
+            n_top = np.int32(1 << top_d)
+            top_base = anchor << np.int32(top_d)
             for t in prange(n_threads):
                 for c in range(n_top):
                     t_hist[t, c] = np.int32(0)
@@ -3725,10 +4152,8 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
                     q = tile_start + i
                     if offsets[q] < offsets[q + 1]:
                         cid_t = (
-                            _route_steps(
-                                np.int32(1), queries, q, sa, sv, top_d, dim_tag
-                            )
-                            - n_top
+                            _route_steps(anchor, queries, q, sa, sv, top_d, dim_tag)
+                            - top_base
                         )
                         t_top[i] = np.int16(cid_t)
                         t_hist[t, cid_t] += np.int32(1)
@@ -3736,11 +4161,16 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
                         t_top[i] = np.int16(-1)
             acc = np.int32(0)
             top_off[0] = np.int32(0)
+            max_tc = np.int32(0)
             for c in range(n_top):
+                c_start = acc
                 for t in range(n_threads):
                     t_write[t, c] = acc
                     acc += t_hist[t, c]
                 top_off[c + 1] = acc
+                c_len = acc - c_start
+                if c_len > max_tc:
+                    max_tc = c_len
             for t in prange(n_threads):
                 s = t * chunk
                 e = min(s + chunk, t_len)
@@ -3750,6 +4180,23 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
                         pos = t_write[t, cid_t]
                         t_write[t, cid_t] = pos + np.int32(1)
                         t_order[pos] = np.int32(tile_start + i)
+            n_tasks = _build_cell_tasks(
+                queries,
+                t_order,
+                top_off,
+                top_base,
+                n_top,
+                tile_sub_d,
+                sa,
+                sv,
+                chunk_cap,
+                max_tc,
+                dim_tag,
+                task_node,
+                task_sub_d,
+                task_s,
+                task_e,
+            )
 
             tc_cursor[0] = np.int32(0)
             for tid in prange(n_threads):
@@ -3783,44 +4230,52 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
                 so = sub_off[tid]
                 ls = loc_sub[tid]
                 lo = loc_ord[tid]
-                for _ in range(n_top):
-                    tc = _atomic_add_i32(tc_cursor, np.int32(1))
-                    if tc >= n_top:
+                for _ in range(n_tasks):
+                    ti = _atomic_add_i32(tc_cursor, np.int32(1))
+                    if ti >= n_tasks:
                         break
-                    tc0 = top_off[tc]
-                    tc1 = top_off[tc + 1]
-                    if tc0 >= tc1:
-                        continue
-                    base_node = n_top + np.int32(tc)
+                    base_node = task_node[ti]
+                    t_sub_d = int(task_sub_d[ti])
+                    tc0 = task_s[ti]
+                    tc1 = task_e[ti]
                     seg_s = tc0
                     while seg_s < tc1:
-                        seg_e = min(seg_s + _CELL_MAX_TOP_CAP, tc1)
+                        seg_e = min(seg_s + loc_cap, tc1)
                         seg_len = seg_e - seg_s
-                        for sc in range(n_sub):
-                            sh[sc] = np.int32(0)
-                        sub_base = base_node << np.int32(sub_d)
-                        for i in range(seg_len):
-                            q = t_order[seg_s + i]
-                            sc = (
-                                _route_steps(
-                                    base_node, queries, q, sa, sv, sub_d, dim_tag
+                        if t_sub_d == 0:
+                            n_sub = np.int32(1)
+                            sub_base = base_node
+                            so[0] = np.int32(0)
+                            so[1] = np.int32(seg_len)
+                            for i in range(seg_len):
+                                lo[i] = t_order[seg_s + i]
+                        else:
+                            n_sub = np.int32(1 << t_sub_d)
+                            for sc in range(n_sub):
+                                sh[sc] = np.int32(0)
+                            sub_base = base_node << np.int32(t_sub_d)
+                            for i in range(seg_len):
+                                q = t_order[seg_s + i]
+                                sc = (
+                                    _route_steps(
+                                        base_node, queries, q, sa, sv, t_sub_d, dim_tag
+                                    )
+                                    - sub_base
                                 )
-                                - sub_base
-                            )
-                            ls[i] = np.uint8(sc)
-                            sh[sc] += np.int32(1)
-                        sacc = np.int32(0)
-                        so[0] = np.int32(0)
-                        for sc in range(n_sub):
-                            cnt_sc = sh[sc]
-                            sh[sc] = sacc
-                            sacc += cnt_sc
-                            so[sc + 1] = sacc
-                        for i in range(seg_len):
-                            sc = int(ls[i])
-                            pos = sh[sc]
-                            sh[sc] = pos + np.int32(1)
-                            lo[pos] = t_order[seg_s + i]
+                                ls[i] = np.uint8(sc)
+                                sh[sc] += np.int32(1)
+                            sacc = np.int32(0)
+                            so[0] = np.int32(0)
+                            for sc in range(n_sub):
+                                cnt_sc = sh[sc]
+                                sh[sc] = sacc
+                                sacc += cnt_sc
+                                so[sc + 1] = sacc
+                            for i in range(seg_len):
+                                sc = int(ls[i])
+                                pos = sh[sc]
+                                sh[sc] = pos + np.int32(1)
+                                lo[pos] = t_order[seg_s + i]
 
                         for sc in range(n_sub):
                             c0 = so[sc]
@@ -4285,9 +4740,16 @@ def _make_cell_collect_tile_runner(
         boxed = np.int32(2 << ld)
         leaves = np.int32(1 << ld)
         buckets = np.int32(1 << bd)
-        top_d, sub_d = _choose_cell_depths(ld)
-        n_top = np.int32(1 << top_d)
-        n_sub = np.int32(1 << sub_d)
+        max_top_d = 7 if ld - 8 < 7 else ld - 8
+        max_n_top = np.int32(1 << max_top_d)
+        max_n_sub = np.int32(256)
+        chunk_cap = t_len // max(n_threads * 2, 16)
+        if chunk_cap < _CELL_BLOCK_RAD * 4:
+            chunk_cap = _CELL_BLOCK_RAD * 4
+        if chunk_cap > _CELL_MAX_TOP_CAP:
+            chunk_cap = _CELL_MAX_TOP_CAP
+        loc_cap = chunk_cap
+        max_tasks = int(max_n_top) + 17 * ((t_len + chunk_cap - 1) // chunk_cap) + 32
         t_cap = np.int64(t_buf_ids.shape[1])
 
         if is_scalar and not (radii >= np.float32(0.0)):
@@ -4300,16 +4762,23 @@ def _make_cell_collect_tile_runner(
         fill_ord = ORDER_DISTANCE_UNSORTED if order == ORDER_DISTANCE else order
 
         t_order = np.empty(t_len, dtype=np.int32)
-        t_hist = np.empty((n_threads, n_top + 32), dtype=np.int32)
-        top_off = np.empty(n_top + 1, dtype=np.int32)
-        t_write = np.empty((n_threads, n_top + 32), dtype=np.int32)
+        t_hist = np.empty((n_threads, max_n_top + 32), dtype=np.int32)
+        top_off = np.empty(max_n_top + 1, dtype=np.int32)
+        t_write = np.empty((n_threads, max_n_top + 32), dtype=np.int32)
+        task_node = np.empty(max_tasks, dtype=np.int32)
+        task_sub_d = np.empty(max_tasks, dtype=np.int8)
+        task_s = np.empty(max_tasks, dtype=np.int32)
+        task_e = np.empty(max_tasks, dtype=np.int32)
+        q_lo = np.empty(pad_m, dtype=np.float32)
+        q_hi = np.empty(pad_m, dtype=np.float32)
+        r_max_t = np.empty(n_threads, dtype=np.float32)
 
         s_nodes = np.empty((n_threads, _STACK_STRIDE), dtype=np.int32)
         s_lvls = np.empty((n_threads, _STACK_STRIDE), dtype=np.int32)
-        sub_hist = np.empty((n_threads, n_sub + 32), dtype=np.int32)
-        sub_off = np.empty((n_threads, n_sub + 33), dtype=np.int32)
-        loc_sub = np.empty((n_threads, _CELL_MAX_TOP_CAP), dtype=np.uint8)
-        loc_ord = np.empty((n_threads, _CELL_MAX_TOP_CAP), dtype=np.int32)
+        sub_hist = np.empty((n_threads, max_n_sub + 32), dtype=np.int32)
+        sub_off = np.empty((n_threads, max_n_sub + 33), dtype=np.int32)
+        loc_sub = np.empty((n_threads, loc_cap), dtype=np.uint8)
+        loc_ord = np.empty((n_threads, loc_cap), dtype=np.int32)
 
         b_q_all = np.empty((n_threads, d, _CELL_BLOCK_RAD + 64), dtype=np.float32)
         b_r2_all = np.empty((n_threads, _CELL_BLOCK_RAD + 64), dtype=np.float32)
@@ -4347,41 +4816,72 @@ def _make_cell_collect_tile_runner(
         off_all = np.empty((n_threads, 96 if need_pack else 1), dtype=np.int32)
 
         chunk = (t_len + n_threads - 1) // n_threads
-        for t in prange(n_threads):
-            for c in range(n_top):
-                t_hist[t, c] = np.int32(0)
-            s = t * chunk
-            e = min(s + chunk, t_len)
-            for i in range(s, e):
+        r_lim = r32_s if is_scalar else np.float32(0.0)
+        for ax in range(d):
+            q_lo[ax] = np.float32(np.inf)
+            q_hi[ax] = np.float32(-np.inf)
+        if t_len * d <= 65536:
+            for i in range(t_len):
                 q = tile_start + i
                 q_tid[i] = np.int16(-1)
-                if not is_scalar and not (radii[q] >= np.float32(0.0)):
-                    counts[q] = np.int32(-1)
-                    continue
-                cid = (
-                    _route_steps(np.int32(1), queries, q, sa, sv, top_d, dim_tag)
-                    - n_top
-                )
-                counts[q] = cid
-                t_hist[t, cid] += np.int32(1)
-
-        acc = np.int32(0)
-        top_off[0] = np.int32(0)
-        max_tc = np.int32(0)
-        for c in range(n_top):
-            c_start = acc
+                if not is_scalar:
+                    rq = radii[q]
+                    if not (rq >= np.float32(0.0)):
+                        counts[q] = np.int32(-1)
+                        continue
+                    if rq > r_lim:
+                        r_lim = rq
+                for ax in range(d):
+                    v = queries[q, ax]
+                    if v < q_lo[ax]:
+                        q_lo[ax] = v
+                    if v > q_hi[ax]:
+                        q_hi[ax] = v
+        else:
+            for t in prange(n_threads):
+                tlo = b_lo_all[t]
+                thi = b_hi_all[t]
+                for ax in range(d):
+                    tlo[ax] = np.float32(np.inf)
+                    thi[ax] = np.float32(-np.inf)
+                rm = r32_s if is_scalar else np.float32(0.0)
+                s = t * chunk
+                e = min(s + chunk, t_len)
+                for i in range(s, e):
+                    q = tile_start + i
+                    q_tid[i] = np.int16(-1)
+                    if not is_scalar:
+                        rq = radii[q]
+                        if not (rq >= np.float32(0.0)):
+                            counts[q] = np.int32(-1)
+                            continue
+                        if rq > rm:
+                            rm = rq
+                    for ax in range(d):
+                        v = queries[q, ax]
+                        if v < tlo[ax]:
+                            tlo[ax] = v
+                        if v > thi[ax]:
+                            thi[ax] = v
+                r_max_t[t] = rm
             for t in range(n_threads):
-                t_write[t, c] = acc
-                acc += t_hist[t, c]
-            top_off[c + 1] = acc
-            c_len = acc - c_start
-            if c_len > max_tc:
-                max_tc = c_len
+                if not is_scalar and r_max_t[t] > r_lim:
+                    r_lim = r_max_t[t]
+                for ax in range(d):
+                    if b_lo_all[t, ax] < q_lo[ax]:
+                        q_lo[ax] = b_lo_all[t, ax]
+                    if b_hi_all[t, ax] > q_hi[ax]:
+                        q_hi[ax] = b_hi_all[t, ax]
+        if q_lo[0] > q_hi[0]:
+            for i in range(t_len):
+                counts[tile_start + i] = np.int32(0)
+            return
+        anchor, anchor_d = _find_lca_from_bbox(q_lo, q_hi, boxes, sa, sv, ld, d, r_lim)
 
         tc_cursor = np.empty(1, dtype=np.int32)
         tc_cursor[0] = np.int32(0)
-        if max_tc > (t_len >> 3):
-            # Severe OOD / border-cell pile-up: direct per-query work-stealing.
+        if anchor < 0:
+            # True OOD pile-up outside tree box: direct per-query work-stealing.
             n_blk = (t_len + _CELL_BLOCK_RAD - 1) // _CELL_BLOCK_RAD
             for tid in prange(n_threads):
                 sn = s_nodes[tid]
@@ -4503,6 +5003,36 @@ def _make_cell_collect_tile_runner(
                         w += c64
             return
 
+        top_d, tile_sub_d = _choose_tile_cell_depths(ld - anchor_d, t_len, False)
+        n_top = np.int32(1 << top_d)
+        top_base = anchor << np.int32(top_d)
+        for t in prange(n_threads):
+            for c in range(n_top):
+                t_hist[t, c] = np.int32(0)
+            s = t * chunk
+            e = min(s + chunk, t_len)
+            for i in range(s, e):
+                q = tile_start + i
+                if not is_scalar and counts[q] < 0:
+                    continue
+                cid = (
+                    _route_steps(anchor, queries, q, sa, sv, top_d, dim_tag) - top_base
+                )
+                counts[q] = cid
+                t_hist[t, cid] += np.int32(1)
+        acc = np.int32(0)
+        top_off[0] = np.int32(0)
+        max_tc = np.int32(0)
+        for c in range(n_top):
+            c_start = acc
+            for t in range(n_threads):
+                t_write[t, c] = acc
+                acc += t_hist[t, c]
+            top_off[c + 1] = acc
+            c_len = acc - c_start
+            if c_len > max_tc:
+                max_tc = c_len
+
         for t in prange(n_threads):
             s = t * chunk
             e = min(s + chunk, t_len)
@@ -4514,6 +5044,23 @@ def _make_cell_collect_tile_runner(
                     t_write[t, cid] = pos + np.int32(1)
                     t_order[pos] = np.int32(q)
                 counts[q] = np.int32(0)
+        n_tasks = _build_cell_tasks(
+            queries,
+            t_order,
+            top_off,
+            top_base,
+            n_top,
+            tile_sub_d,
+            sa,
+            sv,
+            chunk_cap,
+            max_tc,
+            dim_tag,
+            task_node,
+            task_sub_d,
+            task_s,
+            task_e,
+        )
 
         for tid in prange(n_threads):
             sn = s_nodes[tid]
@@ -4549,42 +5096,52 @@ def _make_cell_collect_tile_runner(
             t_d2 = t_buf_d2[tid] if write_d2 else t_buf_d2[0]
             w = np.int64(0)
 
-            for _ in range(n_top):
-                tc = _atomic_add_i32(tc_cursor, np.int32(1))
-                if tc >= n_top:
+            for _ in range(n_tasks):
+                ti = _atomic_add_i32(tc_cursor, np.int32(1))
+                if ti >= n_tasks:
                     break
-                tc0 = top_off[tc]
-                tc1 = top_off[tc + 1]
-                if tc0 >= tc1:
-                    continue
-                base_node = n_top + np.int32(tc)
+                base_node = task_node[ti]
+                t_sub_d = int(task_sub_d[ti])
+                tc0 = task_s[ti]
+                tc1 = task_e[ti]
                 seg_s = tc0
                 while seg_s < tc1:
-                    seg_e = min(seg_s + _CELL_MAX_TOP_CAP, tc1)
+                    seg_e = min(seg_s + loc_cap, tc1)
                     seg_len = seg_e - seg_s
-                    for sc in range(n_sub):
-                        sh[sc] = np.int32(0)
-                    sub_base = base_node << np.int32(sub_d)
-                    for i in range(seg_len):
-                        q = t_order[seg_s + i]
-                        sc = (
-                            _route_steps(base_node, queries, q, sa, sv, sub_d, dim_tag)
-                            - sub_base
-                        )
-                        ls[i] = np.uint8(sc)
-                        sh[sc] += np.int32(1)
-                    sacc = np.int32(0)
-                    so[0] = np.int32(0)
-                    for sc in range(n_sub):
-                        cnt_sc = sh[sc]
-                        sh[sc] = sacc
-                        sacc += cnt_sc
-                        so[sc + 1] = sacc
-                    for i in range(seg_len):
-                        sc = int(ls[i])
-                        pos = sh[sc]
-                        sh[sc] = pos + np.int32(1)
-                        lo[pos] = t_order[seg_s + i]
+                    if t_sub_d == 0:
+                        n_sub = np.int32(1)
+                        sub_base = base_node
+                        so[0] = np.int32(0)
+                        so[1] = np.int32(seg_len)
+                        for i in range(seg_len):
+                            lo[i] = t_order[seg_s + i]
+                    else:
+                        n_sub = np.int32(1 << t_sub_d)
+                        for sc in range(n_sub):
+                            sh[sc] = np.int32(0)
+                        sub_base = base_node << np.int32(t_sub_d)
+                        for i in range(seg_len):
+                            q = t_order[seg_s + i]
+                            sc = (
+                                _route_steps(
+                                    base_node, queries, q, sa, sv, t_sub_d, dim_tag
+                                )
+                                - sub_base
+                            )
+                            ls[i] = np.uint8(sc)
+                            sh[sc] += np.int32(1)
+                        sacc = np.int32(0)
+                        so[0] = np.int32(0)
+                        for sc in range(n_sub):
+                            cnt_sc = sh[sc]
+                            sh[sc] = sacc
+                            sacc += cnt_sc
+                            so[sc + 1] = sacc
+                        for i in range(seg_len):
+                            sc = int(ls[i])
+                            pos = sh[sc]
+                            sh[sc] = pos + np.int32(1)
+                            lo[pos] = t_order[seg_s + i]
 
                     for sc in range(n_sub):
                         c0 = so[sc]
@@ -4848,9 +5405,19 @@ def _make_cell_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool):
         boxed = np.int32(2 << ld)
         leaves = np.int32(1 << ld)
         buckets = np.int32(1 << bd)
-        top_d, sub_d = _choose_cell_depths(ld)
-        n_top = np.int32(1 << top_d)
-        n_sub = np.int32(1 << sub_d)
+        max_top_d = 7 if ld - 8 < 7 else ld - 8
+        max_n_top = np.int32(1 << max_top_d)
+        max_n_sub = np.int32(256)
+        blk_sz = _CELL_BLOCK_RAD if is_k1 else _CELL_BLOCK_KNN
+        chunk_cap = tile_size // max(n_threads * 2, 16)
+        if chunk_cap < _CELL_BLOCK_RAD * 4:
+            chunk_cap = _CELL_BLOCK_RAD * 4
+        if chunk_cap > _CELL_MAX_TOP_CAP:
+            chunk_cap = _CELL_MAX_TOP_CAP
+        loc_cap = chunk_cap
+        max_tasks = (
+            int(max_n_top) + 17 * ((tile_size + chunk_cap - 1) // chunk_cap) + 32
+        )
 
         out_dist = np.empty((n_q, 1 if is_k1 else k), dtype=np.float32)
         out_idx = np.empty((n_q, 1 if is_k1 else k), dtype=np.int32)
@@ -4858,18 +5425,23 @@ def _make_cell_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool):
 
         # Reuse ``out_cnt`` as temporary top-cell tag during tile scatter.
         t_order = np.empty(tile_size, dtype=np.int32)
-        t_hist = np.empty((n_threads, n_top + 32), dtype=np.int32)
-        top_off = np.empty(n_top + 1, dtype=np.int32)
-        t_write = np.empty((n_threads, n_top + 32), dtype=np.int32)
+        t_hist = np.empty((n_threads, max_n_top + 32), dtype=np.int32)
+        top_off = np.empty(max_n_top + 1, dtype=np.int32)
+        t_write = np.empty((n_threads, max_n_top + 32), dtype=np.int32)
+        task_node = np.empty(max_tasks, dtype=np.int32)
+        task_sub_d = np.empty(max_tasks, dtype=np.int8)
+        task_s = np.empty(max_tasks, dtype=np.int32)
+        task_e = np.empty(max_tasks, dtype=np.int32)
+        q_lo = np.empty(pad_m, dtype=np.float32)
+        q_hi = np.empty(pad_m, dtype=np.float32)
 
         s_nodes = np.empty((n_threads, _STACK_STRIDE), dtype=np.int32)
         s_dists = np.empty((n_threads, _STACK_STRIDE), dtype=np.float32)
-        sub_hist = np.empty((n_threads, n_sub + 32), dtype=np.int32)
-        sub_off = np.empty((n_threads, n_sub + 33), dtype=np.int32)
-        loc_sub = np.empty((n_threads, _CELL_MAX_TOP_CAP), dtype=np.uint8)
-        loc_ord = np.empty((n_threads, _CELL_MAX_TOP_CAP), dtype=np.int32)
+        sub_hist = np.empty((n_threads, max_n_sub + 32), dtype=np.int32)
+        sub_off = np.empty((n_threads, max_n_sub + 33), dtype=np.int32)
+        loc_sub = np.empty((n_threads, loc_cap), dtype=np.uint8)
+        loc_ord = np.empty((n_threads, loc_cap), dtype=np.int32)
 
-        blk_sz = _CELL_BLOCK_RAD if is_k1 else _CELL_BLOCK_KNN
         b_q_all = np.empty((n_threads, d, blk_sz + 64), dtype=np.float32)
         b_cull_all = np.empty((n_threads, blk_sz + 64), dtype=np.float32)
         b_row_all = np.empty((n_threads, blk_sz + 64), dtype=np.int32)
@@ -4891,34 +5463,44 @@ def _make_cell_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool):
         for tile_start in range(0, n_q, tile_size):
             t_len = min(tile_size, n_q - tile_start)
             chunk = (t_len + n_threads - 1) // n_threads
-            for t in prange(n_threads):
-                for c in range(n_top):
-                    t_hist[t, c] = np.int32(0)
-                s = t * chunk
-                e = min(s + chunk, t_len)
-                for i in range(s, e):
+            for ax in range(d):
+                q_lo[ax] = np.float32(np.inf)
+                q_hi[ax] = np.float32(-np.inf)
+            if t_len * d <= 65536:
+                for i in range(t_len):
                     q = tile_start + i
-                    cid = (
-                        _route_steps(np.int32(1), queries, q, sa, sv, top_d, dim_tag)
-                        - n_top
-                    )
-                    out_cnt[q] = cid
-                    t_hist[t, cid] += np.int32(1)
-            acc = np.int32(0)
-            top_off[0] = np.int32(0)
-            max_tc = np.int32(0)
-            for c in range(n_top):
-                c_start = acc
+                    for ax in range(d):
+                        v = queries[q, ax]
+                        if v < q_lo[ax]:
+                            q_lo[ax] = v
+                        if v > q_hi[ax]:
+                            q_hi[ax] = v
+            else:
+                for t in prange(n_threads):
+                    tlo = b_lo_all[t]
+                    thi = b_hi_all[t]
+                    for ax in range(d):
+                        tlo[ax] = np.float32(np.inf)
+                        thi[ax] = np.float32(-np.inf)
+                    s = t * chunk
+                    e = min(s + chunk, t_len)
+                    for i in range(s, e):
+                        q = tile_start + i
+                        for ax in range(d):
+                            v = queries[q, ax]
+                            if v < tlo[ax]:
+                                tlo[ax] = v
+                            if v > thi[ax]:
+                                thi[ax] = v
                 for t in range(n_threads):
-                    t_write[t, c] = acc
-                    acc += t_hist[t, c]
-                top_off[c + 1] = acc
-                c_len = acc - c_start
-                if c_len > max_tc:
-                    max_tc = c_len
-            if max_tc > (t_len >> 3):
-                # Severe OOD / border-cell pile-up: bypass cell batching and
-                # run direct per-query traversal with balanced work-stealing.
+                    for ax in range(d):
+                        if b_lo_all[t, ax] < q_lo[ax]:
+                            q_lo[ax] = b_lo_all[t, ax]
+                        if b_hi_all[t, ax] > q_hi[ax]:
+                            q_hi[ax] = b_hi_all[t, ax]
+            anchor, anchor_d = _find_lca_from_bbox(q_lo, q_hi, boxes, sa, sv, ld, d, z0)
+            if anchor < 0:
+                # True OOD pile-up outside tree box: balanced per-query traversal.
                 n_blk = (t_len + blk_sz - 1) // blk_sz
                 tc_cursor[0] = np.int32(0)
                 for tid in prange(n_threads):
@@ -4980,6 +5562,34 @@ def _make_cell_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool):
                                     dim_tag,
                                 )
                 continue
+            top_d, tile_sub_d = _choose_tile_cell_depths(ld - anchor_d, t_len, True)
+            n_top = np.int32(1 << top_d)
+            top_base = anchor << np.int32(top_d)
+            for t in prange(n_threads):
+                for c in range(n_top):
+                    t_hist[t, c] = np.int32(0)
+                s = t * chunk
+                e = min(s + chunk, t_len)
+                for i in range(s, e):
+                    q = tile_start + i
+                    cid = (
+                        _route_steps(anchor, queries, q, sa, sv, top_d, dim_tag)
+                        - top_base
+                    )
+                    out_cnt[q] = cid
+                    t_hist[t, cid] += np.int32(1)
+            acc = np.int32(0)
+            top_off[0] = np.int32(0)
+            max_tc = np.int32(0)
+            for c in range(n_top):
+                c_start = acc
+                for t in range(n_threads):
+                    t_write[t, c] = acc
+                    acc += t_hist[t, c]
+                top_off[c + 1] = acc
+                c_len = acc - c_start
+                if c_len > max_tc:
+                    max_tc = c_len
             for t in prange(n_threads):
                 s = t * chunk
                 e = min(s + chunk, t_len)
@@ -4989,6 +5599,23 @@ def _make_cell_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool):
                     pos = t_write[t, cid]
                     t_write[t, cid] = pos + np.int32(1)
                     t_order[pos] = np.int32(q)
+            n_tasks = _build_cell_tasks(
+                queries,
+                t_order,
+                top_off,
+                top_base,
+                n_top,
+                tile_sub_d,
+                sa,
+                sv,
+                chunk_cap,
+                max_tc,
+                dim_tag,
+                task_node,
+                task_sub_d,
+                task_s,
+                task_e,
+            )
 
             tc_cursor[0] = np.int32(0)
             for tid in prange(n_threads):
@@ -5007,44 +5634,52 @@ def _make_cell_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool):
                 so = sub_off[tid]
                 ls = loc_sub[tid]
                 lo = loc_ord[tid]
-                for _ in range(n_top):
-                    tc = _atomic_add_i32(tc_cursor, np.int32(1))
-                    if tc >= n_top:
+                for _ in range(n_tasks):
+                    ti = _atomic_add_i32(tc_cursor, np.int32(1))
+                    if ti >= n_tasks:
                         break
-                    tc0 = top_off[tc]
-                    tc1 = top_off[tc + 1]
-                    if tc0 >= tc1:
-                        continue
-                    base_node = n_top + np.int32(tc)
+                    base_node = task_node[ti]
+                    t_sub_d = int(task_sub_d[ti])
+                    tc0 = task_s[ti]
+                    tc1 = task_e[ti]
                     seg_s = tc0
                     while seg_s < tc1:
-                        seg_e = min(seg_s + _CELL_MAX_TOP_CAP, tc1)
+                        seg_e = min(seg_s + loc_cap, tc1)
                         seg_len = seg_e - seg_s
-                        for sc in range(n_sub):
-                            sh[sc] = np.int32(0)
-                        sub_base = base_node << np.int32(sub_d)
-                        for i in range(seg_len):
-                            q = t_order[seg_s + i]
-                            sc = (
-                                _route_steps(
-                                    base_node, queries, q, sa, sv, sub_d, dim_tag
+                        if t_sub_d == 0:
+                            n_sub = np.int32(1)
+                            sub_base = base_node
+                            so[0] = np.int32(0)
+                            so[1] = np.int32(seg_len)
+                            for i in range(seg_len):
+                                lo[i] = t_order[seg_s + i]
+                        else:
+                            n_sub = np.int32(1 << t_sub_d)
+                            for sc in range(n_sub):
+                                sh[sc] = np.int32(0)
+                            sub_base = base_node << np.int32(t_sub_d)
+                            for i in range(seg_len):
+                                q = t_order[seg_s + i]
+                                sc = (
+                                    _route_steps(
+                                        base_node, queries, q, sa, sv, t_sub_d, dim_tag
+                                    )
+                                    - sub_base
                                 )
-                                - sub_base
-                            )
-                            ls[i] = np.uint8(sc)
-                            sh[sc] += np.int32(1)
-                        sacc = np.int32(0)
-                        so[0] = np.int32(0)
-                        for sc in range(n_sub):
-                            cnt_sc = sh[sc]
-                            sh[sc] = sacc
-                            sacc += cnt_sc
-                            so[sc + 1] = sacc
-                        for i in range(seg_len):
-                            sc = int(ls[i])
-                            pos = sh[sc]
-                            sh[sc] = pos + np.int32(1)
-                            lo[pos] = t_order[seg_s + i]
+                                ls[i] = np.uint8(sc)
+                                sh[sc] += np.int32(1)
+                            sacc = np.int32(0)
+                            so[0] = np.int32(0)
+                            for sc in range(n_sub):
+                                cnt_sc = sh[sc]
+                                sh[sc] = sacc
+                                sacc += cnt_sc
+                                so[sc + 1] = sacc
+                            for i in range(seg_len):
+                                sc = int(ls[i])
+                                pos = sh[sc]
+                                sh[sc] = pos + np.int32(1)
+                                lo[pos] = t_order[seg_s + i]
 
                         for sc in range(n_sub):
                             c0 = so[sc]
@@ -6396,6 +7031,192 @@ def query_cpu(
     )
 
 
+@cache
+def _make_tiny_rows_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: bool):
+    """Return cached fused count+fill kernel for tiny serial batches (``n_q <= 16``).
+
+    Crosses the Numba boundary once and sizes sorting scratch to ``max_row``,
+    cutting single-point radius NRT allocations from ~31 down to ~5.
+    """
+    need_local = not write_d2 and order == ORDER_DISTANCE
+    need_pack = order == ORDER_DISTANCE
+    fill_ord = ORDER_DISTANCE_UNSORTED if need_pack else order
+    suffix = f"d{dim_tag}_s{int(is_scalar)}_o{order}_w{int(write_d2)}"
+
+    def _run_tiny_rows(queries, points, ids, boxes, sa, sv, radii):
+        n_q, n, m = queries.shape[0], points.shape[0], points.shape[1]
+        ld, bd = leaf_depth(n), bucket_depth(n)
+        boxed, buckets = np.int32(2 << ld), np.int32(1 << bd)
+        counts = np.empty(n_q, dtype=np.int32)
+        offsets = np.empty(n_q + 1, dtype=np.int64)
+        sn = np.empty(_STACK_DEPTH, dtype=np.int32)
+        sl = np.empty(_STACK_DEPTH, dtype=np.int32)
+        r32 = np.float32(radii) if is_scalar else np.float32(0.0)
+        offsets[0] = np.int64(0)
+        acc = np.int64(0)
+        max_row = np.int64(0)
+        overflow = False
+        for q in range(n_q):
+            rq = r32 if is_scalar else radii[q]
+            c = _count_one(
+                queries,
+                q,
+                points,
+                boxes,
+                sa,
+                sv,
+                n,
+                m,
+                boxed,
+                buckets,
+                bd,
+                ld,
+                rq,
+                sn,
+                sl,
+                dim_tag,
+            )
+            counts[q] = c
+            c64 = np.int64(c)
+            if c64 > max_row:
+                max_row = c64
+            if acc > _OFFSET_MAX - 1 - c64:
+                overflow = True
+            else:
+                acc += c64
+            offsets[q + 1] = acc
+        if overflow:
+            return (
+                offsets,
+                np.empty(0, dtype=np.int32),
+                np.empty(0, dtype=np.float32),
+                counts,
+                np.int64(-1),
+            )
+        out_ids = np.empty(acc, dtype=np.int32)
+        out_d2 = (
+            np.empty(acc, dtype=np.float32)
+            if write_d2
+            else np.empty(0, dtype=np.float32)
+        )
+        if acc == 0:
+            return offsets, out_ids, out_d2, counts, acc
+        if need_pack:
+            ld2 = np.empty(max_row, dtype=np.float32) if need_local else out_d2
+            use_radix = max_row > 24 and max_row <= _PACK_SORT_CAP
+            use_qsort = max_row > _PACK_SORT_CAP
+            pack_cap = max_row if use_radix else np.int64(1)
+            slo = np.empty(_SORT_STACK_CAP if use_qsort else 1, dtype=np.int64)
+            shi = np.empty(_SORT_STACK_CAP if use_qsort else 1, dtype=np.int64)
+            sdp = np.empty(_STACK_STRIDE if use_qsort else 1, dtype=np.int32)
+            kbuf = np.empty(pack_cap, dtype=np.int64)
+            aux = np.empty(pack_cap, dtype=np.int64)
+            bbuf = np.empty(pack_cap, dtype=np.uint8)
+            hist = np.empty(96 if use_radix else 1, dtype=np.int32)
+            off = np.empty(96 if use_radix else 1, dtype=np.int32)
+            for q in range(n_q):
+                s0 = offsets[q]
+                s1 = offsets[q + 1]
+                if s0 < s1:
+                    rq = r32 if is_scalar else radii[q]
+                    _fill_one(
+                        queries,
+                        q,
+                        points,
+                        ids,
+                        boxes,
+                        sa,
+                        sv,
+                        n,
+                        m,
+                        boxed,
+                        buckets,
+                        bd,
+                        ld,
+                        rq,
+                        s0,
+                        s1,
+                        sn,
+                        sl,
+                        ld2,
+                        out_ids,
+                        out_d2,
+                        write_d2,
+                        fill_ord,
+                        dim_tag,
+                    )
+                    if s1 - s0 > 1 and rq >= np.float32(0.0):
+                        if write_d2:
+                            _sort_row_dist_fast(
+                                out_ids,
+                                out_d2,
+                                s0,
+                                s0,
+                                s1 - s0,
+                                True,
+                                kbuf,
+                                aux,
+                                bbuf,
+                                hist,
+                                off,
+                                slo,
+                                shi,
+                                sdp,
+                            )
+                        else:
+                            _sort_row_dist_fast(
+                                out_ids,
+                                ld2,
+                                s0,
+                                np.int64(0),
+                                s1 - s0,
+                                False,
+                                kbuf,
+                                aux,
+                                bbuf,
+                                hist,
+                                off,
+                                slo,
+                                shi,
+                                sdp,
+                            )
+        else:
+            for q in range(n_q):
+                s0 = offsets[q]
+                s1 = offsets[q + 1]
+                if s0 < s1:
+                    rq = r32 if is_scalar else radii[q]
+                    _fill_one(
+                        queries,
+                        q,
+                        points,
+                        ids,
+                        boxes,
+                        sa,
+                        sv,
+                        n,
+                        m,
+                        boxed,
+                        buckets,
+                        bd,
+                        ld,
+                        rq,
+                        s0,
+                        s1,
+                        sn,
+                        sl,
+                        out_d2,
+                        out_ids,
+                        out_d2,
+                        write_d2,
+                        fill_ord,
+                        dim_tag,
+                    )
+        return offsets, out_ids, out_d2, counts, acc
+
+    return _compile_cached(_run_tiny_rows, suffix, nogil=True)
+
+
 def radius_counts_cpu(points, boxes, split_axes, split_values, queries, radii):
     """Run radius match counting on CPU and return int32 ``counts``."""
     n_q = queries.shape[0]
@@ -6713,7 +7534,18 @@ def radius_rows_cpu(
                 )
             return offsets, out_ids, (out_d2 if wd2 else None), counts
 
-    # Two-pass fallback for tiny batches or very dense generic-dim outputs
+    # Fused 1-call path for tiny serial batches (avoids 3 Numba crossings)
+    if not parallel and n_q <= 16:
+        tiny_runner = _make_tiny_rows_runner(dk, is_scalar, code, wd2)
+        offsets, out_ids, out_d2, counts, total = tiny_runner(
+            queries, points, ids, boxes, split_axes, split_values, radii
+        )
+        if int(total) < 0:
+            msg = f"radius search returned more than {_OFFSET_MAX - 1} matches"
+            raise OverflowError(msg)
+        return offsets, out_ids, (out_d2 if wd2 else None), counts
+
+    # Two-pass fallback for small batches or very dense generic-dim outputs
     counts = radius_counts_cpu(points, boxes, split_axes, split_values, queries, radii)
     offsets, total = _prefix_sum_offsets(counts)
     if total < 0:

@@ -36,7 +36,6 @@ from ._device import (
     record,
     to_device,
     to_host,
-    trim_default_pool,
     wait_for,
 )
 from ._pinned import (
@@ -73,18 +72,25 @@ class Engine(RadiusSearchMixin):
         source = ensure_device(points)
         owned_source = source is not data
         stream = default_stream()
-        lower, upper, finite = bounding_box(source, stream)
+        lower, upper, finite, root_bounds = bounding_box(source, stream)
         if not finite:
             if owned_source:
                 close_on_stream(stream, source)
             raise ValueError("data must contain only finite coordinates")
         tree = build_tree(source, lower, upper, stream, consume_source=owned_source)
         if owned_source:
-            self._install(device=tree, stream=stream)
+            self._install(device=tree, stream=stream, root_bounds=root_bounds)
         else:
-            self._install(device=tree, stream=stream, owners=(source,))
+            self._install(
+                device=tree,
+                stream=stream,
+                owners=(source,),
+                root_bounds=root_bounds,
+            )
 
-    def _install(self, *, host=None, device=None, stream=None, owners=()):
+    def _install(
+        self, *, host=None, device=None, stream=None, owners=(), root_bounds=None
+    ):
         """Adopt tree arrays held on the host or the device.
 
         ``host`` holds the six :class:`~gputree._box_tree.DeviceView` arrays,
@@ -94,7 +100,8 @@ class Engine(RadiusSearchMixin):
         self.n, self.m = reference.shape
         self.dtype = np.dtype(reference.dtype)
         self._density_summary = None
-        self._last_hit_est = None
+        self._root_bounds = root_bounds
+        self._hit_est_cache = {}
         self._lock = threading.Lock()
         self._pending = {}
         self._derived_cache = {}
@@ -106,8 +113,13 @@ class Engine(RadiusSearchMixin):
             self._adopt_device(device, stream, owners)
 
     def __del__(self):
-        """Trim idle VRAM and pinned host caches when device engines are freed."""
-        dev_id = getattr(self, "device_id", None)
+        """Trim idle pinned host caches when the last device engine is freed.
+
+        The CUDA default memory pool is not trimmed synchronously here: its
+        release threshold (``CU_MEMPOOL_ATTR_RELEASE_THRESHOLD``) bounds idle
+        VRAM spikes automatically on stream sync without unmapping slabs mid-
+        loop during iterative tree rebuilds.
+        """
         if getattr(self, "_counted_live", False):
             self._counted_live = False
             global _live_engines
@@ -118,8 +130,6 @@ class Engine(RadiusSearchMixin):
                     trim_host = _live_engines == 0
             if trim_host and trim_pinned_pools is not None:
                 trim_pinned_pools()
-        if dev_id is not None and trim_default_pool is not None:
-            trim_default_pool(dev_id)
 
     def _adopt_device(self, tree, stream, owners=()):
         """Record the device tree, its readiness event and a kernel view."""

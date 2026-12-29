@@ -1,9 +1,14 @@
 """Validation and conversion of user input."""
 
 import math
+import struct
 from operator import index
 
 import numpy as np
+
+_FLOAT32_MAX = float(np.finfo(np.float32).max)
+_PACK_F32 = struct.Struct("<f").pack
+_UNPACK_F32 = struct.Struct("<f").unpack
 
 PUBLIC_WALKS = ("auto", "stack", "warp")
 
@@ -313,6 +318,18 @@ def as_radii(r, batch_shape, p, *, device, keep_sign=False, stream=None):
     Device radii of the batch's size stay on the device; anything else is
     prepared on the host and uploaded on ``stream`` when ``device`` is set.
     """
+    r_type = type(r)
+    if r_type is float or r_type is int:
+        val = float(r)
+        if math.isnan(val):
+            return math.nan
+        if abs(val) > _FLOAT32_MAX:
+            val = math.copysign(math.inf, val)
+        else:
+            val = _UNPACK_F32(_PACK_F32(val))[0]
+        if keep_sign:
+            return math.nan if val < 0.0 else val
+        return abs(val) if p == 2.0 else val
     if isinstance(r, bool | complex | np.bool_ | np.complexfloating):
         raise TypeError(f"r must be a float or a floating array, got {type(r)}")
     dtype = getattr(r, "dtype", None)

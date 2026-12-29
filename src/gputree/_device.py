@@ -317,15 +317,15 @@ def _configure_default_pool(dev_id):
         pass
 
 
-def trim_default_pool(device_id=None):
-    """Release already-retired unused VRAM above a small cache floor.
+def trim_default_pool(device_id=None, min_bytes_to_keep=_TRIM_KEEP_BYTES):
+    """Release already-retired unused VRAM above ``min_bytes_to_keep``.
 
-    Safe to call from finalizers: never synchronizes and never frees live or
-    stream-ordered in-flight allocations, and leaves custom application memory
-    resources untouched.
+    Never synchronizes and never frees live or stream-ordered in-flight
+    allocations, and leaves custom application memory resources untouched.
     """
     if core is None or driver is None:
         return
+    keep = max(int(min_bytes_to_keep), 0)
     try:
         device = core.Device() if device_id is None else core.Device(device_id)
         resource = device.memory_resource
@@ -333,8 +333,8 @@ def trim_default_pool(device_id=None):
         if status != _SUCCESS or int(resource.handle) != int(default_pool):
             return
         attrs = resource.attributes
-        if attrs.reserved_mem_current - attrs.used_mem_current > _TRIM_KEEP_BYTES:
-            resource.trim(_TRIM_KEEP_BYTES)
+        if attrs.reserved_mem_current - attrs.used_mem_current > keep:
+            resource.trim(keep)
     except Exception:
         pass
 

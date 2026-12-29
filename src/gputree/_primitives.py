@@ -25,7 +25,10 @@ SCAN_THREADS = 256
 SCAN_WARPS = SCAN_THREADS // 32
 SCAN_ITEMS = 4
 SCAN_TILE = SCAN_THREADS * SCAN_ITEMS
-"""Elements scanned by one block of the prefix sum."""
+"""Elements scanned by one block tile of the prefix sum."""
+
+SINGLE_SCAN_MAX = SCAN_TILE * 8
+"""Largest input scanned in a single block (8 KB shared memory, 1 launch)."""
 
 
 @cuda.jit(cache=True, lto=True)
@@ -208,10 +211,69 @@ def _scan_tiles(values, out, totals, shift, limit):
     _scan_tile(values, out, totals, True, shift, limit)
 
 
+@cuda.jit(device=True, inline=True)
+def _scan_single_block_chunks(values, out, shift, limit):
+    """Inclusive-scan up to ``SINGLE_SCAN_MAX`` items in one block with 8 KB SMEM."""
+    tile = cuda.shared.array(SCAN_TILE, types.int64)
+    warp_sums = cuda.shared.array(SCAN_WARPS, types.int64)
+    local = cuda.local.array(SCAN_ITEMS, types.int64)
+    thread = cuda.threadIdx.x
+    warp = thread >> 5
+    lane = cuda.laneid
+    n = values.size
+    carry = types.int64(0)
+    chunk_first = types.int64(0)
+    while chunk_first < n:
+        for item in range(SCAN_ITEMS):
+            idx = item * SCAN_THREADS + thread
+            position = chunk_first + idx
+            tile[idx] = (
+                types.int64(values[position]) if position < n else types.int64(0)
+            )
+        cuda.syncthreads()
+        base = thread * SCAN_ITEMS
+        running = types.int64(0)
+        for item in range(SCAN_ITEMS):
+            running += tile[base + item]
+            local[item] = running
+        total = running
+        below = cuda.shfl_up_sync(0xFFFFFFFF, total, 1)
+        total = cuda.selp(lane >= 1, total + below, total)
+        below = cuda.shfl_up_sync(0xFFFFFFFF, total, 2)
+        total = cuda.selp(lane >= 2, total + below, total)
+        below = cuda.shfl_up_sync(0xFFFFFFFF, total, 4)
+        total = cuda.selp(lane >= 4, total + below, total)
+        below = cuda.shfl_up_sync(0xFFFFFFFF, total, 8)
+        total = cuda.selp(lane >= 8, total + below, total)
+        below = cuda.shfl_up_sync(0xFFFFFFFF, total, 16)
+        total = cuda.selp(lane >= 16, total + below, total)
+        if lane == 31:
+            warp_sums[warp] = total
+        cuda.syncthreads()
+        if thread == 0:
+            for other in range(1, SCAN_WARPS):
+                warp_sums[other] += warp_sums[other - 1]
+        cuda.syncthreads()
+        before = (
+            carry + total - running + (warp_sums[warp - 1] if warp else types.int64(0))
+        )
+        for item in range(SCAN_ITEMS):
+            tile[base + item] = local[item] + before
+        cuda.syncthreads()
+        for item in range(SCAN_ITEMS):
+            idx = item * SCAN_THREADS + thread
+            position = chunk_first + idx
+            if position < n:
+                out[position + shift] = min(tile[idx], limit)
+        carry += warp_sums[SCAN_WARPS - 1]
+        cuda.syncthreads()
+        chunk_first += SCAN_TILE
+
+
 @cuda.jit(cache=True, lto=True)
 def _scan_single_tile(values, out, limit):
-    """Inclusive-scan ``values`` of at most one tile into ``out``."""
-    _scan_tile(values, out, out, False, 0, limit)
+    """Inclusive-scan ``values`` of at most ``SINGLE_SCAN_MAX`` items into ``out``."""
+    _scan_single_block_chunks(values, out, 0, limit)
 
 
 @cuda.jit(cache=True, lto=True)
@@ -219,7 +281,7 @@ def _scan_offsets_single_tile(values, offsets, limit):
     """Write ``offsets[0] = 0`` and the inclusive scan of ``values`` after it."""
     if cuda.threadIdx.x == 0:
         offsets[0] = 0
-    _scan_tile(values, offsets[1:], offsets, False, 0, limit)
+    _scan_single_block_chunks(values, offsets, 1, limit)
 
 
 @cuda.jit(cache=True, lto=True)
@@ -259,7 +321,7 @@ def inclusive_scan(values, out, stream=None, *, shift=0, limit=None):
     n = values.size
     if not n:
         return
-    if n <= SCAN_TILE and not shift:
+    if n <= SINGLE_SCAN_MAX and not shift:
         launch_kernel(_scan_single_tile, 1, SCAN_THREADS, stream, values, out, limit)
         return
     tiles = (n + SCAN_TILE - 1) // SCAN_TILE
@@ -293,7 +355,7 @@ def exclusive_offsets(counts, offsets, stream=None):
     if not counts.size:
         fill(offsets, 0, stream)
         return
-    if counts.size <= SCAN_TILE:
+    if counts.size <= SINGLE_SCAN_MAX:
         launch_kernel(
             _scan_offsets_single_tile,
             1,
