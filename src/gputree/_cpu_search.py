@@ -2909,6 +2909,152 @@ def _choose_tile_cell_depths(rem_d, t_len, require_leaf):
 
 
 @njit(inline="always")
+def _bbox_scan_plain(queries, start, stop, d, lo, hi):
+    """Compute per-axis ``[lo, hi]`` bounding box of ``queries[start:stop]``."""
+    for ax in range(d):
+        lo[ax] = np.float32(np.inf)
+        hi[ax] = np.float32(-np.inf)
+    for q in range(start, stop):
+        for ax in range(d):
+            v = queries[q, ax]
+            if v < lo[ax]:
+                lo[ax] = v
+            if v > hi[ax]:
+                hi[ax] = v
+
+
+@njit(inline="always")
+def _bbox_scan_radii(
+    queries, radii, counts, tile_start, s, e, d, lo, hi, is_scalar, r_init
+):
+    """Scan ``[tile_start + s, tile_start + e)`` bbox + max radius, flagging NaNs."""
+    for ax in range(d):
+        lo[ax] = np.float32(np.inf)
+        hi[ax] = np.float32(-np.inf)
+    rm = r_init
+    for i in range(s, e):
+        q = tile_start + i
+        if not is_scalar:
+            rq = radii[q]
+            if not (rq >= np.float32(0.0)):
+                counts[q] = np.int32(-1)
+                continue
+            if rq > rm:
+                rm = rq
+        for ax in range(d):
+            v = queries[q, ax]
+            if v < lo[ax]:
+                lo[ax] = v
+            if v > hi[ax]:
+                hi[ax] = v
+    return rm
+
+
+@njit(inline="always")
+def _bbox_scan_offsets(
+    queries, radii, offsets, tile_start, s, e, d, lo, hi, is_scalar, r_init
+):
+    """Scan bbox + max radius of non-empty rows in ``tile_start + [s, e)``."""
+    for ax in range(d):
+        lo[ax] = np.float32(np.inf)
+        hi[ax] = np.float32(-np.inf)
+    rm = r_init
+    for i in range(s, e):
+        q = tile_start + i
+        if offsets[q] < offsets[q + 1]:
+            if not is_scalar:
+                rq = radii[q]
+                if rq > rm:
+                    rm = rq
+            for ax in range(d):
+                v = queries[q, ax]
+                if v < lo[ax]:
+                    lo[ax] = v
+                if v > hi[ax]:
+                    hi[ax] = v
+    return rm
+
+
+@njit(inline="always")
+def _merge_thread_bboxes(b_lo_all, b_hi_all, q_lo, q_hi, n_threads, d):
+    """Reduce per-thread ``(b_lo_all, b_hi_all)`` into ``(q_lo, q_hi)``."""
+    for ax in range(d):
+        q_lo[ax] = np.float32(np.inf)
+        q_hi[ax] = np.float32(-np.inf)
+    for t in range(n_threads):
+        for ax in range(d):
+            if b_lo_all[t, ax] < q_lo[ax]:
+                q_lo[ax] = b_lo_all[t, ax]
+            if b_hi_all[t, ax] > q_hi[ax]:
+                q_hi[ax] = b_hi_all[t, ax]
+
+
+@njit(inline="always")
+def _prefix_sum_top_cells(t_hist, t_write, top_off, n_threads, n_top):
+    """Exclusive prefix-sum per-thread top-cell histograms and return ``max_tc``."""
+    acc = np.int32(0)
+    top_off[0] = np.int32(0)
+    max_tc = np.int32(0)
+    for c in range(n_top):
+        c_start = acc
+        for t in range(n_threads):
+            t_write[t, c] = acc
+            acc += t_hist[t, c]
+        top_off[c + 1] = acc
+        c_len = acc - c_start
+        if c_len > max_tc:
+            max_tc = c_len
+    return max_tc
+
+
+@njit(inline="always")
+def _route_sub_cells(
+    queries,
+    t_order,
+    seg_s,
+    seg_len,
+    base_node,
+    t_sub_d,
+    sa,
+    sv,
+    dim_tag,
+    sh,
+    so,
+    ls,
+    lo,
+):
+    """Bucket ``t_order[seg_s : seg_s + seg_len]`` into ``2**t_sub_d`` sub-cells."""
+    if t_sub_d == 0:
+        so[0] = np.int32(0)
+        so[1] = np.int32(seg_len)
+        for i in range(seg_len):
+            lo[i] = t_order[seg_s + i]
+        return np.int32(1), base_node
+    n_sub = np.int32(1 << t_sub_d)
+    for sc in range(n_sub):
+        sh[sc] = np.int32(0)
+    sub_base = base_node << np.int32(t_sub_d)
+    for i in range(seg_len):
+        q = t_order[seg_s + i]
+        sc = _route_steps(base_node, queries, q, sa, sv, t_sub_d, dim_tag) - sub_base
+        ls[i] = np.uint8(sc)
+        sh[sc] += np.int32(1)
+    sacc = np.int32(0)
+    so[0] = np.int32(0)
+    for sc in range(n_sub):
+        cnt_sc = sh[sc]
+        sh[sc] = sacc
+        sacc += cnt_sc
+        so[sc + 1] = sacc
+    for i in range(seg_len):
+        sc = int(ls[i])
+        pos = sh[sc]
+        sh[sc] = pos + np.int32(1)
+        lo[pos] = t_order[seg_s + i]
+    return n_sub, sub_base
+
+
+@njit(inline="always")
 def _find_lca_from_bbox(q_lo, q_hi, boxes, sa, sv, ld, d, r_lim):
     """Return ``(anchor, anchor_d)`` LCA of ``[q_lo, q_hi]``, or ``(-1, 0)`` OOD."""
     anchor = np.int32(1)
@@ -3168,59 +3314,42 @@ def _make_cell_count_runner(dim_tag: int, is_scalar: bool):
             t_len = min(tile_size, n_q - tile_start)
             chunk = (t_len + n_threads - 1) // n_threads
             r_lim = r32_s if is_scalar else np.float32(0.0)
-            for ax in range(d):
-                q_lo[ax] = np.float32(np.inf)
-                q_hi[ax] = np.float32(-np.inf)
             if t_len * d <= 65536:
-                for i in range(t_len):
-                    q = tile_start + i
-                    if not is_scalar:
-                        rq = radii[q]
-                        if not (rq >= np.float32(0.0)):
-                            counts[q] = np.int32(-1)
-                            continue
-                        if rq > r_lim:
-                            r_lim = rq
-                    for ax in range(d):
-                        v = queries[q, ax]
-                        if v < q_lo[ax]:
-                            q_lo[ax] = v
-                        if v > q_hi[ax]:
-                            q_hi[ax] = v
+                r_lim = _bbox_scan_radii(
+                    queries,
+                    radii,
+                    counts,
+                    tile_start,
+                    0,
+                    t_len,
+                    d,
+                    q_lo,
+                    q_hi,
+                    is_scalar,
+                    r_lim,
+                )
             else:
                 for t in prange(n_threads):
-                    tlo = b_lo_all[t]
-                    thi = b_hi_all[t]
-                    for ax in range(d):
-                        tlo[ax] = np.float32(np.inf)
-                        thi[ax] = np.float32(-np.inf)
-                    rm = r32_s if is_scalar else np.float32(0.0)
                     s = t * chunk
                     e = min(s + chunk, t_len)
-                    for i in range(s, e):
-                        q = tile_start + i
-                        if not is_scalar:
-                            rq = radii[q]
-                            if not (rq >= np.float32(0.0)):
-                                counts[q] = np.int32(-1)
-                                continue
-                            if rq > rm:
-                                rm = rq
-                        for ax in range(d):
-                            v = queries[q, ax]
-                            if v < tlo[ax]:
-                                tlo[ax] = v
-                            if v > thi[ax]:
-                                thi[ax] = v
-                    r_max_t[t] = rm
-                for t in range(n_threads):
-                    if not is_scalar and r_max_t[t] > r_lim:
-                        r_lim = r_max_t[t]
-                    for ax in range(d):
-                        if b_lo_all[t, ax] < q_lo[ax]:
-                            q_lo[ax] = b_lo_all[t, ax]
-                        if b_hi_all[t, ax] > q_hi[ax]:
-                            q_hi[ax] = b_hi_all[t, ax]
+                    r_max_t[t] = _bbox_scan_radii(
+                        queries,
+                        radii,
+                        counts,
+                        tile_start,
+                        s,
+                        e,
+                        d,
+                        b_lo_all[t],
+                        b_hi_all[t],
+                        is_scalar,
+                        r32_s if is_scalar else np.float32(0.0),
+                    )
+                _merge_thread_bboxes(b_lo_all, b_hi_all, q_lo, q_hi, n_threads, d)
+                if not is_scalar:
+                    for t in range(n_threads):
+                        if r_max_t[t] > r_lim:
+                            r_lim = r_max_t[t]
             if q_lo[0] > q_hi[0]:
                 for i in range(t_len):
                     counts[tile_start + i] = np.int32(0)
@@ -3283,18 +3412,7 @@ def _make_cell_count_runner(dim_tag: int, is_scalar: bool):
                     )
                     counts[q] = cid
                     t_hist[t, cid] += np.int32(1)
-            acc = np.int32(0)
-            top_off[0] = np.int32(0)
-            max_tc = np.int32(0)
-            for c in range(n_top):
-                c_start = acc
-                for t in range(n_threads):
-                    t_write[t, c] = acc
-                    acc += t_hist[t, c]
-                top_off[c + 1] = acc
-                c_len = acc - c_start
-                if c_len > max_tc:
-                    max_tc = c_len
+            max_tc = _prefix_sum_top_cells(t_hist, t_write, top_off, n_threads, n_top)
             for t in prange(n_threads):
                 s = t * chunk
                 e = min(s + chunk, t_len)
@@ -3354,40 +3472,21 @@ def _make_cell_count_runner(dim_tag: int, is_scalar: bool):
                     while seg_s < tc1:
                         seg_e = min(seg_s + loc_cap, tc1)
                         seg_len = seg_e - seg_s
-                        if t_sub_d == 0:
-                            n_sub = np.int32(1)
-                            sub_base = base_node
-                            so[0] = np.int32(0)
-                            so[1] = np.int32(seg_len)
-                            for i in range(seg_len):
-                                lo[i] = t_order[seg_s + i]
-                        else:
-                            n_sub = np.int32(1 << t_sub_d)
-                            for sc in range(n_sub):
-                                sh[sc] = np.int32(0)
-                            sub_base = base_node << np.int32(t_sub_d)
-                            for i in range(seg_len):
-                                q = t_order[seg_s + i]
-                                sc = (
-                                    _route_steps(
-                                        base_node, queries, q, sa, sv, t_sub_d, dim_tag
-                                    )
-                                    - sub_base
-                                )
-                                ls[i] = np.uint8(sc)
-                                sh[sc] += np.int32(1)
-                            sacc = np.int32(0)
-                            so[0] = np.int32(0)
-                            for sc in range(n_sub):
-                                cnt_sc = sh[sc]
-                                sh[sc] = sacc
-                                sacc += cnt_sc
-                                so[sc + 1] = sacc
-                            for i in range(seg_len):
-                                sc = int(ls[i])
-                                pos = sh[sc]
-                                sh[sc] = pos + np.int32(1)
-                                lo[pos] = t_order[seg_s + i]
+                        n_sub, sub_base = _route_sub_cells(
+                            queries,
+                            t_order,
+                            seg_s,
+                            seg_len,
+                            base_node,
+                            t_sub_d,
+                            sa,
+                            sv,
+                            dim_tag,
+                            sh,
+                            so,
+                            ls,
+                            lo,
+                        )
 
                         for sc in range(n_sub):
                             c0 = so[sc]
@@ -3997,55 +4096,42 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
             t_len = min(tile_size, n_q - tile_start)
             chunk = (t_len + n_threads - 1) // n_threads
             r_lim = r32_s if is_scalar else np.float32(0.0)
-            for ax in range(d):
-                q_lo[ax] = np.float32(np.inf)
-                q_hi[ax] = np.float32(-np.inf)
             if t_len * d <= 65536:
-                for i in range(t_len):
-                    q = tile_start + i
-                    if offsets[q] < offsets[q + 1]:
-                        if not is_scalar:
-                            rq = radii[q]
-                            if rq > r_lim:
-                                r_lim = rq
-                        for ax in range(d):
-                            v = queries[q, ax]
-                            if v < q_lo[ax]:
-                                q_lo[ax] = v
-                            if v > q_hi[ax]:
-                                q_hi[ax] = v
+                r_lim = _bbox_scan_offsets(
+                    queries,
+                    radii,
+                    offsets,
+                    tile_start,
+                    0,
+                    t_len,
+                    d,
+                    q_lo,
+                    q_hi,
+                    is_scalar,
+                    r_lim,
+                )
             else:
                 for t in prange(n_threads):
-                    tlo = b_lo_all[t]
-                    thi = b_hi_all[t]
-                    for ax in range(d):
-                        tlo[ax] = np.float32(np.inf)
-                        thi[ax] = np.float32(-np.inf)
-                    rm = r32_s if is_scalar else np.float32(0.0)
                     s = t * chunk
                     e = min(s + chunk, t_len)
-                    for i in range(s, e):
-                        q = tile_start + i
-                        if offsets[q] < offsets[q + 1]:
-                            if not is_scalar:
-                                rq = radii[q]
-                                if rq > rm:
-                                    rm = rq
-                            for ax in range(d):
-                                v = queries[q, ax]
-                                if v < tlo[ax]:
-                                    tlo[ax] = v
-                                if v > thi[ax]:
-                                    thi[ax] = v
-                    r_max_t[t] = rm
-                for t in range(n_threads):
-                    if not is_scalar and r_max_t[t] > r_lim:
-                        r_lim = r_max_t[t]
-                    for ax in range(d):
-                        if b_lo_all[t, ax] < q_lo[ax]:
-                            q_lo[ax] = b_lo_all[t, ax]
-                        if b_hi_all[t, ax] > q_hi[ax]:
-                            q_hi[ax] = b_hi_all[t, ax]
+                    r_max_t[t] = _bbox_scan_offsets(
+                        queries,
+                        radii,
+                        offsets,
+                        tile_start,
+                        s,
+                        e,
+                        d,
+                        b_lo_all[t],
+                        b_hi_all[t],
+                        is_scalar,
+                        r32_s if is_scalar else np.float32(0.0),
+                    )
+                _merge_thread_bboxes(b_lo_all, b_hi_all, q_lo, q_hi, n_threads, d)
+                if not is_scalar:
+                    for t in range(n_threads):
+                        if r_max_t[t] > r_lim:
+                            r_lim = r_max_t[t]
             if q_lo[0] > q_hi[0]:
                 continue
             anchor, anchor_d = _find_lca_from_bbox(
@@ -4159,18 +4245,7 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
                         t_hist[t, cid_t] += np.int32(1)
                     else:
                         t_top[i] = np.int16(-1)
-            acc = np.int32(0)
-            top_off[0] = np.int32(0)
-            max_tc = np.int32(0)
-            for c in range(n_top):
-                c_start = acc
-                for t in range(n_threads):
-                    t_write[t, c] = acc
-                    acc += t_hist[t, c]
-                top_off[c + 1] = acc
-                c_len = acc - c_start
-                if c_len > max_tc:
-                    max_tc = c_len
+            max_tc = _prefix_sum_top_cells(t_hist, t_write, top_off, n_threads, n_top)
             for t in prange(n_threads):
                 s = t * chunk
                 e = min(s + chunk, t_len)
@@ -4242,40 +4317,21 @@ def _make_cell_fill_runner(dim_tag: int, is_scalar: bool, order: int, write_d2: 
                     while seg_s < tc1:
                         seg_e = min(seg_s + loc_cap, tc1)
                         seg_len = seg_e - seg_s
-                        if t_sub_d == 0:
-                            n_sub = np.int32(1)
-                            sub_base = base_node
-                            so[0] = np.int32(0)
-                            so[1] = np.int32(seg_len)
-                            for i in range(seg_len):
-                                lo[i] = t_order[seg_s + i]
-                        else:
-                            n_sub = np.int32(1 << t_sub_d)
-                            for sc in range(n_sub):
-                                sh[sc] = np.int32(0)
-                            sub_base = base_node << np.int32(t_sub_d)
-                            for i in range(seg_len):
-                                q = t_order[seg_s + i]
-                                sc = (
-                                    _route_steps(
-                                        base_node, queries, q, sa, sv, t_sub_d, dim_tag
-                                    )
-                                    - sub_base
-                                )
-                                ls[i] = np.uint8(sc)
-                                sh[sc] += np.int32(1)
-                            sacc = np.int32(0)
-                            so[0] = np.int32(0)
-                            for sc in range(n_sub):
-                                cnt_sc = sh[sc]
-                                sh[sc] = sacc
-                                sacc += cnt_sc
-                                so[sc + 1] = sacc
-                            for i in range(seg_len):
-                                sc = int(ls[i])
-                                pos = sh[sc]
-                                sh[sc] = pos + np.int32(1)
-                                lo[pos] = t_order[seg_s + i]
+                        n_sub, sub_base = _route_sub_cells(
+                            queries,
+                            t_order,
+                            seg_s,
+                            seg_len,
+                            base_node,
+                            t_sub_d,
+                            sa,
+                            sv,
+                            dim_tag,
+                            sh,
+                            so,
+                            ls,
+                            lo,
+                        )
 
                         for sc in range(n_sub):
                             c0 = so[sc]
@@ -4817,61 +4873,46 @@ def _make_cell_collect_tile_runner(
 
         chunk = (t_len + n_threads - 1) // n_threads
         r_lim = r32_s if is_scalar else np.float32(0.0)
-        for ax in range(d):
-            q_lo[ax] = np.float32(np.inf)
-            q_hi[ax] = np.float32(-np.inf)
         if t_len * d <= 65536:
             for i in range(t_len):
-                q = tile_start + i
                 q_tid[i] = np.int16(-1)
-                if not is_scalar:
-                    rq = radii[q]
-                    if not (rq >= np.float32(0.0)):
-                        counts[q] = np.int32(-1)
-                        continue
-                    if rq > r_lim:
-                        r_lim = rq
-                for ax in range(d):
-                    v = queries[q, ax]
-                    if v < q_lo[ax]:
-                        q_lo[ax] = v
-                    if v > q_hi[ax]:
-                        q_hi[ax] = v
+            r_lim = _bbox_scan_radii(
+                queries,
+                radii,
+                counts,
+                tile_start,
+                0,
+                t_len,
+                d,
+                q_lo,
+                q_hi,
+                is_scalar,
+                r_lim,
+            )
         else:
             for t in prange(n_threads):
-                tlo = b_lo_all[t]
-                thi = b_hi_all[t]
-                for ax in range(d):
-                    tlo[ax] = np.float32(np.inf)
-                    thi[ax] = np.float32(-np.inf)
-                rm = r32_s if is_scalar else np.float32(0.0)
                 s = t * chunk
                 e = min(s + chunk, t_len)
                 for i in range(s, e):
-                    q = tile_start + i
                     q_tid[i] = np.int16(-1)
-                    if not is_scalar:
-                        rq = radii[q]
-                        if not (rq >= np.float32(0.0)):
-                            counts[q] = np.int32(-1)
-                            continue
-                        if rq > rm:
-                            rm = rq
-                    for ax in range(d):
-                        v = queries[q, ax]
-                        if v < tlo[ax]:
-                            tlo[ax] = v
-                        if v > thi[ax]:
-                            thi[ax] = v
-                r_max_t[t] = rm
-            for t in range(n_threads):
-                if not is_scalar and r_max_t[t] > r_lim:
-                    r_lim = r_max_t[t]
-                for ax in range(d):
-                    if b_lo_all[t, ax] < q_lo[ax]:
-                        q_lo[ax] = b_lo_all[t, ax]
-                    if b_hi_all[t, ax] > q_hi[ax]:
-                        q_hi[ax] = b_hi_all[t, ax]
+                r_max_t[t] = _bbox_scan_radii(
+                    queries,
+                    radii,
+                    counts,
+                    tile_start,
+                    s,
+                    e,
+                    d,
+                    b_lo_all[t],
+                    b_hi_all[t],
+                    is_scalar,
+                    r32_s if is_scalar else np.float32(0.0),
+                )
+            _merge_thread_bboxes(b_lo_all, b_hi_all, q_lo, q_hi, n_threads, d)
+            if not is_scalar:
+                for t in range(n_threads):
+                    if r_max_t[t] > r_lim:
+                        r_lim = r_max_t[t]
         if q_lo[0] > q_hi[0]:
             for i in range(t_len):
                 counts[tile_start + i] = np.int32(0)
@@ -5020,18 +5061,7 @@ def _make_cell_collect_tile_runner(
                 )
                 counts[q] = cid
                 t_hist[t, cid] += np.int32(1)
-        acc = np.int32(0)
-        top_off[0] = np.int32(0)
-        max_tc = np.int32(0)
-        for c in range(n_top):
-            c_start = acc
-            for t in range(n_threads):
-                t_write[t, c] = acc
-                acc += t_hist[t, c]
-            top_off[c + 1] = acc
-            c_len = acc - c_start
-            if c_len > max_tc:
-                max_tc = c_len
+        max_tc = _prefix_sum_top_cells(t_hist, t_write, top_off, n_threads, n_top)
 
         for t in prange(n_threads):
             s = t * chunk
@@ -5108,40 +5138,21 @@ def _make_cell_collect_tile_runner(
                 while seg_s < tc1:
                     seg_e = min(seg_s + loc_cap, tc1)
                     seg_len = seg_e - seg_s
-                    if t_sub_d == 0:
-                        n_sub = np.int32(1)
-                        sub_base = base_node
-                        so[0] = np.int32(0)
-                        so[1] = np.int32(seg_len)
-                        for i in range(seg_len):
-                            lo[i] = t_order[seg_s + i]
-                    else:
-                        n_sub = np.int32(1 << t_sub_d)
-                        for sc in range(n_sub):
-                            sh[sc] = np.int32(0)
-                        sub_base = base_node << np.int32(t_sub_d)
-                        for i in range(seg_len):
-                            q = t_order[seg_s + i]
-                            sc = (
-                                _route_steps(
-                                    base_node, queries, q, sa, sv, t_sub_d, dim_tag
-                                )
-                                - sub_base
-                            )
-                            ls[i] = np.uint8(sc)
-                            sh[sc] += np.int32(1)
-                        sacc = np.int32(0)
-                        so[0] = np.int32(0)
-                        for sc in range(n_sub):
-                            cnt_sc = sh[sc]
-                            sh[sc] = sacc
-                            sacc += cnt_sc
-                            so[sc + 1] = sacc
-                        for i in range(seg_len):
-                            sc = int(ls[i])
-                            pos = sh[sc]
-                            sh[sc] = pos + np.int32(1)
-                            lo[pos] = t_order[seg_s + i]
+                    n_sub, sub_base = _route_sub_cells(
+                        queries,
+                        t_order,
+                        seg_s,
+                        seg_len,
+                        base_node,
+                        t_sub_d,
+                        sa,
+                        sv,
+                        dim_tag,
+                        sh,
+                        so,
+                        ls,
+                        lo,
+                    )
 
                     for sc in range(n_sub):
                         c0 = so[sc]
@@ -5463,41 +5474,14 @@ def _make_cell_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool):
         for tile_start in range(0, n_q, tile_size):
             t_len = min(tile_size, n_q - tile_start)
             chunk = (t_len + n_threads - 1) // n_threads
-            for ax in range(d):
-                q_lo[ax] = np.float32(np.inf)
-                q_hi[ax] = np.float32(-np.inf)
             if t_len * d <= 65536:
-                for i in range(t_len):
-                    q = tile_start + i
-                    for ax in range(d):
-                        v = queries[q, ax]
-                        if v < q_lo[ax]:
-                            q_lo[ax] = v
-                        if v > q_hi[ax]:
-                            q_hi[ax] = v
+                _bbox_scan_plain(queries, tile_start, tile_start + t_len, d, q_lo, q_hi)
             else:
                 for t in prange(n_threads):
-                    tlo = b_lo_all[t]
-                    thi = b_hi_all[t]
-                    for ax in range(d):
-                        tlo[ax] = np.float32(np.inf)
-                        thi[ax] = np.float32(-np.inf)
-                    s = t * chunk
-                    e = min(s + chunk, t_len)
-                    for i in range(s, e):
-                        q = tile_start + i
-                        for ax in range(d):
-                            v = queries[q, ax]
-                            if v < tlo[ax]:
-                                tlo[ax] = v
-                            if v > thi[ax]:
-                                thi[ax] = v
-                for t in range(n_threads):
-                    for ax in range(d):
-                        if b_lo_all[t, ax] < q_lo[ax]:
-                            q_lo[ax] = b_lo_all[t, ax]
-                        if b_hi_all[t, ax] > q_hi[ax]:
-                            q_hi[ax] = b_hi_all[t, ax]
+                    s = tile_start + t * chunk
+                    e = min(s + chunk, tile_start + t_len)
+                    _bbox_scan_plain(queries, s, e, d, b_lo_all[t], b_hi_all[t])
+                _merge_thread_bboxes(b_lo_all, b_hi_all, q_lo, q_hi, n_threads, d)
             anchor, anchor_d = _find_lca_from_bbox(q_lo, q_hi, boxes, sa, sv, ld, d, z0)
             if anchor < 0:
                 # True OOD pile-up outside tree box: balanced per-query traversal.
@@ -5578,18 +5562,7 @@ def _make_cell_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool):
                     )
                     out_cnt[q] = cid
                     t_hist[t, cid] += np.int32(1)
-            acc = np.int32(0)
-            top_off[0] = np.int32(0)
-            max_tc = np.int32(0)
-            for c in range(n_top):
-                c_start = acc
-                for t in range(n_threads):
-                    t_write[t, c] = acc
-                    acc += t_hist[t, c]
-                top_off[c + 1] = acc
-                c_len = acc - c_start
-                if c_len > max_tc:
-                    max_tc = c_len
+            max_tc = _prefix_sum_top_cells(t_hist, t_write, top_off, n_threads, n_top)
             for t in prange(n_threads):
                 s = t * chunk
                 e = min(s + chunk, t_len)
@@ -5646,40 +5619,21 @@ def _make_cell_knn_runner(dim_tag: int, is_k1: bool, sort_rows: bool):
                     while seg_s < tc1:
                         seg_e = min(seg_s + loc_cap, tc1)
                         seg_len = seg_e - seg_s
-                        if t_sub_d == 0:
-                            n_sub = np.int32(1)
-                            sub_base = base_node
-                            so[0] = np.int32(0)
-                            so[1] = np.int32(seg_len)
-                            for i in range(seg_len):
-                                lo[i] = t_order[seg_s + i]
-                        else:
-                            n_sub = np.int32(1 << t_sub_d)
-                            for sc in range(n_sub):
-                                sh[sc] = np.int32(0)
-                            sub_base = base_node << np.int32(t_sub_d)
-                            for i in range(seg_len):
-                                q = t_order[seg_s + i]
-                                sc = (
-                                    _route_steps(
-                                        base_node, queries, q, sa, sv, t_sub_d, dim_tag
-                                    )
-                                    - sub_base
-                                )
-                                ls[i] = np.uint8(sc)
-                                sh[sc] += np.int32(1)
-                            sacc = np.int32(0)
-                            so[0] = np.int32(0)
-                            for sc in range(n_sub):
-                                cnt_sc = sh[sc]
-                                sh[sc] = sacc
-                                sacc += cnt_sc
-                                so[sc + 1] = sacc
-                            for i in range(seg_len):
-                                sc = int(ls[i])
-                                pos = sh[sc]
-                                sh[sc] = pos + np.int32(1)
-                                lo[pos] = t_order[seg_s + i]
+                        n_sub, sub_base = _route_sub_cells(
+                            queries,
+                            t_order,
+                            seg_s,
+                            seg_len,
+                            base_node,
+                            t_sub_d,
+                            sa,
+                            sv,
+                            dim_tag,
+                            sh,
+                            so,
+                            ls,
+                            lo,
+                        )
 
                         for sc in range(n_sub):
                             c0 = so[sc]

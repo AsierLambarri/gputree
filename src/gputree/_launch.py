@@ -131,7 +131,9 @@ class LaunchArrays:
 def _arg_key(value):
     """Return a hashable key that determines the Numba type of ``value``."""
     vtype = type(value)
-    if vtype is DeviceNDArray:
+    if vtype is LaunchArrays:
+        return value.key
+    if vtype is DeviceNDArray or isinstance(value, DeviceNDArray):
         flags = value._dummy.flags
         itemsize = value.dtype.itemsize
         mask = itemsize - 1
@@ -153,20 +155,6 @@ def _arg_key(value):
         return (
             value.dtype,
             ndim,
-            flags["C_CONTIGUOUS"],
-            flags["F_CONTIGUOUS"],
-            aligned,
-        )
-    if vtype is LaunchArrays:
-        return value.key
-    if isinstance(value, DeviceNDArray):
-        flags = value._dummy.flags
-        itemsize = value.dtype.itemsize
-        ptr = int(value.gpu_data.device_pointer)
-        aligned = ptr % itemsize == 0 and all(s % itemsize == 0 for s in value.strides)
-        return (
-            value.dtype,
-            value.ndim,
             flags["C_CONTIGUOUS"],
             flags["F_CONTIGUOUS"],
             aligned,

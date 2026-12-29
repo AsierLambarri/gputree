@@ -303,6 +303,36 @@ def radius_next(
 # Zero-allocation LLVM stack-alloca intrinsics --------------------------------------
 
 
+def _emit_untracked_copy(context, builder, arr_ty, val):
+    """Return an LLVM array descriptor copying ``val`` with null ``meminfo``."""
+    src = context.make_array(arr_ty)(context, builder, value=val)
+    dst = context.make_array(arr_ty)(context, builder)
+    dst.meminfo = cgutils.get_null_value(dst.meminfo.type)
+    dst.parent = cgutils.get_null_value(dst.parent.type)
+    dst.nitems = src.nitems
+    dst.itemsize = src.itemsize
+    dst.data = src.data
+    dst.shape = src.shape
+    dst.strides = src.strides
+    return dst._getvalue()
+
+
+def _emit_stack_array(context, builder, arr_ty, elem_ir):
+    """Return a non-owning ``_STACK_DEPTH`` array backed by an entry-block alloca."""
+    i64 = ir.IntType(64)
+    with builder.goto_entry_block():
+        buf = builder.alloca(ir.ArrayType(elem_ir, _STACK_DEPTH))
+    ary = context.make_array(arr_ty)(context, builder)
+    ary.meminfo = cgutils.get_null_value(ary.meminfo.type)
+    ary.parent = cgutils.get_null_value(ary.parent.type)
+    ary.nitems = ir.Constant(i64, _STACK_DEPTH)
+    ary.itemsize = ir.Constant(i64, 4)
+    ary.data = builder.bitcast(buf, elem_ir.as_pointer())
+    ary.shape = cgutils.pack_array(builder, [ir.Constant(i64, _STACK_DEPTH)])
+    ary.strides = cgutils.pack_array(builder, [ir.Constant(i64, 4)])
+    return impl_ret_untracked(context, builder, arr_ty, ary._getvalue())
+
+
 @intrinsic
 def _borrow_array(typingctx, arr):
     """Return a non-owning view of ``arr`` with null ``meminfo`` (0 refcounts)."""
@@ -312,16 +342,12 @@ def _borrow_array(typingctx, arr):
 
     def codegen(context, builder, signature, args):
         src_ty = signature.args[0]
-        src = context.make_array(src_ty)(context, builder, value=args[0])
-        dst = context.make_array(src_ty)(context, builder)
-        dst.meminfo = cgutils.get_null_value(dst.meminfo.type)
-        dst.parent = cgutils.get_null_value(dst.parent.type)
-        dst.nitems = src.nitems
-        dst.itemsize = src.itemsize
-        dst.data = src.data
-        dst.shape = src.shape
-        dst.strides = src.strides
-        return impl_ret_untracked(context, builder, src_ty, dst._getvalue())
+        return impl_ret_untracked(
+            context,
+            builder,
+            src_ty,
+            _emit_untracked_copy(context, builder, src_ty, args[0]),
+        )
 
     return sig, codegen
 
@@ -350,18 +376,10 @@ def _borrow_tree(typingctx, tree):
             proxy.split_axes,
             proxy.split_values,
         )
-        borrowed = []
-        for ty, val in zip(arr_tys, raw_fields, strict=True):
-            src = context.make_array(ty)(context, builder, value=val)
-            dst = context.make_array(ty)(context, builder)
-            dst.meminfo = cgutils.get_null_value(dst.meminfo.type)
-            dst.parent = cgutils.get_null_value(dst.parent.type)
-            dst.nitems = src.nitems
-            dst.itemsize = src.itemsize
-            dst.data = src.data
-            dst.shape = src.shape
-            dst.strides = src.strides
-            borrowed.append(dst._getvalue())
+        borrowed = [
+            _emit_untracked_copy(context, builder, ty, val)
+            for ty, val in zip(arr_tys, raw_fields, strict=True)
+        ]
         tup = context.make_tuple(builder, ret_ty, borrowed)
         return impl_ret_untracked(context, builder, ret_ty, tup)
 
@@ -393,50 +411,22 @@ def _null_f32_1d(typingctx):
 def _stack_i32_64(typingctx):
     """Return a non-owning 64-element int32 array backed by stack ``alloca``."""
     arr_ty = types.Array(types.int32, 1, "C")
-    sig = arr_ty()
 
     def codegen(context, builder, signature, args):
-        i32 = ir.IntType(32)
-        i64 = ir.IntType(64)
-        with builder.goto_entry_block():
-            buf = builder.alloca(ir.ArrayType(i32, _STACK_DEPTH))
-        ptr = builder.bitcast(buf, i32.as_pointer())
-        ary = context.make_array(arr_ty)(context, builder)
-        ary.meminfo = cgutils.get_null_value(ary.meminfo.type)
-        ary.parent = cgutils.get_null_value(ary.parent.type)
-        ary.nitems = ir.Constant(i64, _STACK_DEPTH)
-        ary.itemsize = ir.Constant(i64, 4)
-        ary.data = ptr
-        ary.shape = cgutils.pack_array(builder, [ir.Constant(i64, _STACK_DEPTH)])
-        ary.strides = cgutils.pack_array(builder, [ir.Constant(i64, 4)])
-        return impl_ret_untracked(context, builder, arr_ty, ary._getvalue())
+        return _emit_stack_array(context, builder, arr_ty, ir.IntType(32))
 
-    return sig, codegen
+    return arr_ty(), codegen
 
 
 @intrinsic
 def _stack_f32_64(typingctx):
     """Return a non-owning 64-element float32 array backed by stack ``alloca``."""
     arr_ty = types.Array(types.float32, 1, "C")
-    sig = arr_ty()
 
     def codegen(context, builder, signature, args):
-        f32 = ir.FloatType()
-        i64 = ir.IntType(64)
-        with builder.goto_entry_block():
-            buf = builder.alloca(ir.ArrayType(f32, _STACK_DEPTH))
-        ptr = builder.bitcast(buf, f32.as_pointer())
-        ary = context.make_array(arr_ty)(context, builder)
-        ary.meminfo = cgutils.get_null_value(ary.meminfo.type)
-        ary.parent = cgutils.get_null_value(ary.parent.type)
-        ary.nitems = ir.Constant(i64, _STACK_DEPTH)
-        ary.itemsize = ir.Constant(i64, 4)
-        ary.data = ptr
-        ary.shape = cgutils.pack_array(builder, [ir.Constant(i64, _STACK_DEPTH)])
-        ary.strides = cgutils.pack_array(builder, [ir.Constant(i64, 4)])
-        return impl_ret_untracked(context, builder, arr_ty, ary._getvalue())
+        return _emit_stack_array(context, builder, arr_ty, ir.FloatType())
 
-    return sig, codegen
+    return arr_ty(), codegen
 
 
 # Internal @njit helpers (no cache=True per Rule CPU-1; zero heap allocations) ------

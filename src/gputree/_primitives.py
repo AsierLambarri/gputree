@@ -141,15 +141,13 @@ def ascontiguous(array, stream=None, dtype=None):
 
 
 @cuda.jit(device=True, inline=True)
-def _scan_tile(values, out, totals, store_total, shift, limit):
-    """Inclusive-scan one tile of ``SCAN_TILE`` items of the calling block.
+def _scan_tile(values, out, totals, store_total, shift, limit, block_first, carry):
+    """Inclusive-scan one tile of ``SCAN_TILE`` items starting at ``block_first``.
 
-    Sums stored in ``out`` saturate at ``limit``; tile totals do not.
-
-    Global loads and stores are coalesced via shared memory, and the block
-    prefix sum runs with warp shuffles and two barriers. ``values`` and
-    ``out`` may be the same array. Results are stored ``shift`` items after
-    the inputs.
+    Sums stored in ``out`` add ``carry`` and saturate at ``limit``; the
+    unshifted tile total is returned (and written to ``totals[blockIdx.x]``
+    when ``store_total`` is True). Global loads and stores are coalesced via
+    shared memory, and ``values`` and ``out`` may alias.
     """
     tile = cuda.shared.array(SCAN_TILE, types.int64)
     warp_sums = cuda.shared.array(SCAN_WARPS, types.int64)
@@ -157,7 +155,6 @@ def _scan_tile(values, out, totals, store_total, shift, limit):
     thread = cuda.threadIdx.x
     warp = thread >> 5
     lane = cuda.laneid
-    block_first = types.int64(cuda.blockIdx.x) * SCAN_TILE
     n = values.size
     for item in range(SCAN_ITEMS):
         idx = item * SCAN_THREADS + thread
@@ -189,7 +186,7 @@ def _scan_tile(values, out, totals, store_total, shift, limit):
         if store_total:
             totals[cuda.blockIdx.x] = warp_sums[SCAN_WARPS - 1]
     cuda.syncthreads()
-    before = total - running + (warp_sums[warp - 1] if warp else types.int64(0))
+    before = carry + total - running + (warp_sums[warp - 1] if warp else types.int64(0))
     for item in range(SCAN_ITEMS):
         tile[base + item] = local[item] + before
     cuda.syncthreads()
@@ -198,6 +195,7 @@ def _scan_tile(values, out, totals, store_total, shift, limit):
         position = block_first + idx
         if position < n:
             out[position + shift] = min(tile[idx], limit)
+    return warp_sums[SCAN_WARPS - 1]
 
 
 @cuda.jit(cache=True, lto=True)
@@ -208,64 +206,18 @@ def _scan_tiles(values, out, totals, shift, limit):
     """
     if shift and cuda.blockIdx.x == 0 and cuda.threadIdx.x == 0:
         out[0] = 0
-    _scan_tile(values, out, totals, True, shift, limit)
+    block_first = types.int64(cuda.blockIdx.x) * SCAN_TILE
+    _scan_tile(values, out, totals, True, shift, limit, block_first, types.int64(0))
 
 
 @cuda.jit(device=True, inline=True)
 def _scan_single_block_chunks(values, out, shift, limit):
     """Inclusive-scan up to ``SINGLE_SCAN_MAX`` items in one block with 8 KB SMEM."""
-    tile = cuda.shared.array(SCAN_TILE, types.int64)
-    warp_sums = cuda.shared.array(SCAN_WARPS, types.int64)
-    local = cuda.local.array(SCAN_ITEMS, types.int64)
-    thread = cuda.threadIdx.x
-    warp = thread >> 5
-    lane = cuda.laneid
     n = values.size
     carry = types.int64(0)
     chunk_first = types.int64(0)
     while chunk_first < n:
-        for item in range(SCAN_ITEMS):
-            idx = item * SCAN_THREADS + thread
-            position = chunk_first + idx
-            tile[idx] = (
-                types.int64(values[position]) if position < n else types.int64(0)
-            )
-        cuda.syncthreads()
-        base = thread * SCAN_ITEMS
-        running = types.int64(0)
-        for item in range(SCAN_ITEMS):
-            running += tile[base + item]
-            local[item] = running
-        total = running
-        below = cuda.shfl_up_sync(0xFFFFFFFF, total, 1)
-        total = cuda.selp(lane >= 1, total + below, total)
-        below = cuda.shfl_up_sync(0xFFFFFFFF, total, 2)
-        total = cuda.selp(lane >= 2, total + below, total)
-        below = cuda.shfl_up_sync(0xFFFFFFFF, total, 4)
-        total = cuda.selp(lane >= 4, total + below, total)
-        below = cuda.shfl_up_sync(0xFFFFFFFF, total, 8)
-        total = cuda.selp(lane >= 8, total + below, total)
-        below = cuda.shfl_up_sync(0xFFFFFFFF, total, 16)
-        total = cuda.selp(lane >= 16, total + below, total)
-        if lane == 31:
-            warp_sums[warp] = total
-        cuda.syncthreads()
-        if thread == 0:
-            for other in range(1, SCAN_WARPS):
-                warp_sums[other] += warp_sums[other - 1]
-        cuda.syncthreads()
-        before = (
-            carry + total - running + (warp_sums[warp - 1] if warp else types.int64(0))
-        )
-        for item in range(SCAN_ITEMS):
-            tile[base + item] = local[item] + before
-        cuda.syncthreads()
-        for item in range(SCAN_ITEMS):
-            idx = item * SCAN_THREADS + thread
-            position = chunk_first + idx
-            if position < n:
-                out[position + shift] = min(tile[idx], limit)
-        carry += warp_sums[SCAN_WARPS - 1]
+        carry += _scan_tile(values, out, out, False, shift, limit, chunk_first, carry)
         cuda.syncthreads()
         chunk_first += SCAN_TILE
 
