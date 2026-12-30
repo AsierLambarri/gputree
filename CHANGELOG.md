@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.2 (2026-12-30)
 
 Profiling-driven runtime, async/zero-sync GPU, spatially-coherent CPU, pool
 control, and zero-allocation `@njit` CPU primitives upgrade (Tiers 0, 1, and 2).
