@@ -82,6 +82,6 @@ if "numba" in sys.modules:
 else:
     sys.meta_path.insert(0, _NumbaImportHook())
 
-__version__ = "0.13.2"
+__version__ = "0.13.3"
 
 __all__ = ["KDTree", "KDTreeType", "Rows", "cpuKDTree", "gpuKDTree"]

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.13.3 (2026-12-30)
+
+- **Read-only CPU tree views & layout helpers (`gputree.cpu`):** Added
+  `HostView`, `host_view(tree)` (mirroring `gputree.cuda.DeviceView` /
+  `device_view` for both `gputree.cpuKDTree` and `gputree.sklearn.cpuKDTree`,
+  callable from Python or directly inside `@njit(nogil=True)` with zero-copy
+  read-only views of `points`, `indices`, `boxes`, `split_axes`,
+  `split_values`), plus `@jitable` layout helpers (`leaf_count`, `bucket_count`,
+  `leaf_depth`, `bucket_depth`, `leaf_start`, `node_rows`) for custom subtree /
+  interior-box algorithms.
+
 ## 0.13.2 (2026-12-30)
 
 Profiling-driven runtime, async/zero-sync GPU, spatially-coherent CPU, pool
