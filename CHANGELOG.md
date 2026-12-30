@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.13.4 (2026-12-30)
+
+- **CUDA kernel API parity with `gputree.cpu` (`gputree.cuda`):**
+  - Added `gputree.cuda.radius_fill(view, point, r, indices, distances=None)`
+    for single-pass radius fills into caller-owned 1-D local, shared, or global
+    buffers, safely truncating at capacity and always returning the exact total
+    match count (`int32`).
+  - Added compile-time constant `return_distance=False` option to
+    `gputree.cuda.radius_next(...)`, returning
+    `(squared_distance, index, node, previous, row)` when `True` (with
+    `float32(inf)` on termination) and preserving the 4-tuple when `False`.
+  - Re-exported the `@jitable` box-tree layout helpers `leaf_depth`,
+    `bucket_depth`, `leaf_start`, and `node_rows` on `gputree.cuda` alongside
+    `leaf_count` and `bucket_count` (preserving zero Numba/CUDA import cost for
+    plain-Python callers).
+
 ## 0.13.3 (2026-12-30)
 
 - **Read-only CPU tree views & layout helpers (`gputree.cpu`):** Added
