@@ -8,6 +8,7 @@ allocations per query** and full cross-process ``@njit(cache=True)`` support.
 """
 
 import math
+from collections import namedtuple
 from typing import Any, Literal, NoReturn
 from typing import overload as typing_overload
 
@@ -16,11 +17,13 @@ from llvmlite import ir
 from numba import njit, types
 from numba.core import cgutils
 from numba.core.errors import TypingError
-from numba.core.imputils import impl_ret_untracked
+from numba.core.imputils import impl_ret_borrowed, impl_ret_untracked
 from numba.extending import intrinsic, overload
 
+from ._adapter import TreeAdapter
 from ._arithmetic import fused_multiply_add_in_type
 from ._box_tree import (
+    bucket_count,
     bucket_depth,
     leaf_count,
     leaf_depth,
@@ -30,10 +33,106 @@ from ._box_tree import (
 )
 from ._jit import ensure_cpu_registered
 from ._numba_support import CPUKDTreeNumbaType
+from .kd_tree import cpuKDTree
 
 ensure_cpu_registered()
 
 _STACK_DEPTH = 64
+
+HostView = namedtuple(
+    "HostView",
+    "points indices boxes split_axes split_values",
+)
+HostView.__doc__ = """Read-only host arrays of a CPU box tree.
+
+Mirrors :class:`~gputree.cuda.DeviceView` with zero-copy views into a
+:class:`~gputree.cpuKDTree`'s internal arrays. Safe to inspect from Python or
+pass directly into ``@numba.njit(nogil=True)`` and
+``@numba.njit(parallel=True)`` kernels (enforced read-only at runtime in NumPy
+and at compile time in Numba).
+
+Attributes
+----------
+points : read-only float32 ndarray of shape (n, m)
+    Point coordinates packed in tree/leaf order.
+indices : read-only int32 ndarray of shape (n,)
+    Original input index of every packed row.
+boxes : read-only float32 ndarray of shape (2 * leaf_count(n), 2, m)
+    Tight per-node bounding boxes numbered from 1: ``boxes[node, 0, ax]`` is
+    the lower corner and ``boxes[node, 1, ax]`` is the upper corner. Node
+    ``v`` at level ``l`` covers the packed rows ``node_rows(v, l, leaf_depth(n), n)``.
+split_axes : read-only int32 ndarray of shape (bucket_count(n),)
+    Split axis of every inner node ``1 <= v < bucket_count(n)``.
+split_values : read-only float32 ndarray of shape (bucket_count(n),)
+    Split coordinate of every inner node ``1 <= v < bucket_count(n)``.
+
+Notes
+-----
+Keep the owning :class:`~gputree.cpuKDTree` alive (or hold references to the
+view arrays) while reading. Use :func:`leaf_count`, :func:`bucket_count`,
+:func:`leaf_depth`, :func:`bucket_depth`, :func:`leaf_start`, and
+:func:`node_rows` to map tree nodes and leaves to packed row slices.
+"""
+
+
+def _readonly_view(array: np.ndarray) -> np.ndarray:
+    """Return a zero-copy read-only NumPy view of ``array``."""
+    view = array.view()
+    view.flags.writeable = False
+    return view
+
+
+def host_view(tree: Any) -> HostView:
+    """Return zero-copy read-only host arrays of a CPU box tree.
+
+    Mirrors :func:`gputree.cuda.device_view` for :class:`gputree.cpuKDTree` and
+    :class:`gputree.sklearn.cpuKDTree`. Callable both from Python and directly
+    inside ``@numba.njit`` / ``@numba.njit(nogil=True)`` functions.
+
+    Parameters
+    ----------
+    tree : gputree.cpuKDTree or gputree.sklearn.cpuKDTree
+        The CPU tree.
+
+    Returns
+    -------
+    gputree.cpu.HostView
+        Named tuple ``(points, indices, boxes, split_axes, split_values)`` of
+        zero-copy read-only arrays sharing the tree's buffers.
+
+    Raises
+    ------
+    TypeError
+        If ``tree`` is not a :class:`gputree.cpuKDTree` or
+        :class:`gputree.sklearn.cpuKDTree`.
+
+    Examples
+    --------
+    >>> view = gputree.cpu.host_view(tree)
+    >>> root_lower = view.boxes[1, 0]
+    >>> root_upper = view.boxes[1, 1]
+    """
+    if isinstance(tree, cpuKDTree):
+        target = tree
+    else:
+        inner = getattr(tree, "_tree", None)
+        if isinstance(inner, cpuKDTree):
+            target = inner
+        else:
+            hint = "; call tree.to_cpu() first" if isinstance(tree, TreeAdapter) else ""
+            msg = (
+                f"expected a gputree.cpuKDTree or gputree.sklearn.cpuKDTree, "
+                f"got {type(tree).__name__}{hint}"
+            )
+            raise TypeError(msg)
+    return HostView(
+        _readonly_view(target._points),
+        _readonly_view(target._ids),
+        _readonly_view(target._boxes),
+        _readonly_view(target._split_axes),
+        _readonly_view(target._split_values),
+    )
+
 
 # Stubs (documentation + clear Python-call error) -----------------------------------
 
@@ -1321,4 +1420,69 @@ def _ol_radius_next(
     return impl_nodist
 
 
-__all__ = ["nearest", "nearest_k", "radius_count", "radius_fill", "radius_next"]
+@intrinsic
+def _tree_host_view(typingctx, tree):
+    """Return a zero-copy read-only :class:`HostView` of a ``cpuKDTree``."""
+    if not isinstance(tree, CPUKDTreeNumbaType):
+        return None
+    ro_tys = (
+        types.Array(types.float32, 2, "C", readonly=True),
+        types.Array(types.int32, 1, "C", readonly=True),
+        types.Array(types.float32, 3, "C", readonly=True),
+        types.Array(types.int32, 1, "C", readonly=True),
+        types.Array(types.float32, 1, "C", readonly=True),
+    )
+    ret_ty = types.NamedTuple(ro_tys, HostView)
+    sig = ret_ty(tree)
+
+    def codegen(context, builder, signature, args):
+        proxy = cgutils.create_struct_proxy(tree)(context, builder, value=args[0])
+        raw_fields = (
+            proxy.points,
+            proxy.ids,
+            proxy.boxes,
+            proxy.split_axes,
+            proxy.split_values,
+        )
+        # Clear ``parent`` while preserving ``meminfo`` so boxing back to Python
+        # builds a fresh zero-copy read-only NumPy wrapper (matching readonly=True).
+        views = []
+        for ty, val in zip(ro_tys, raw_fields, strict=True):
+            src = context.make_array(ty)(context, builder, value=val)
+            dst = context.make_array(ty)(context, builder)
+            dst.meminfo = src.meminfo
+            dst.parent = cgutils.get_null_value(dst.parent.type)
+            dst.nitems = src.nitems
+            dst.itemsize = src.itemsize
+            dst.data = src.data
+            dst.shape = src.shape
+            dst.strides = src.strides
+            views.append(dst._getvalue())
+        tup = context.make_tuple(builder, ret_ty, views)
+        return impl_ret_borrowed(context, builder, ret_ty, tup)
+
+    return sig, codegen
+
+
+@overload(host_view, inline="always")
+def _ol_host_view(tree):
+    """Compile :func:`host_view` natively inside ``@numba.njit`` functions."""
+    _check_cpu_tree(tree)
+    return lambda tree: _tree_host_view(tree)
+
+
+__all__ = [
+    "HostView",
+    "bucket_count",
+    "bucket_depth",
+    "host_view",
+    "leaf_count",
+    "leaf_depth",
+    "leaf_start",
+    "nearest",
+    "nearest_k",
+    "node_rows",
+    "radius_count",
+    "radius_fill",
+    "radius_next",
+]

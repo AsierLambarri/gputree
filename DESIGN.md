@@ -24,7 +24,7 @@ traversal logic and float32 FMA arithmetic.
 | `kd_tree.py`, `sklearn.py` | Public tree classes (`gpuKDTree` / `KDTree`, `cpuKDTree`, and their `gputree.sklearn` counterparts). Validate inputs, dispatch to GPU `Engine` or CPU kernels, and provide zero-rebuild `to_gpu()` / `to_cpu()`. |
 | `_cpu_build.py` | Zero-ping-pong in-place parallel `@numba.njit(parallel=True)` CPU tree builder (row-major root/subtree bbox, 256-bin sample-bracketed median + L2-balanced BlockQuickSelect subtrees + single-copy AoS boxes). |
 | `_cpu_sort.py`, `_cpu_walks.py`, `_cpu_cell.py`, `_cpu_search.py` | Modular, dimension-agnostic CPU search engine (~4,000 LOC total across 4 focused files, zero `dim_tag` unrolling): unified dtype-polymorphic 1-D sorter (`_cpu_sort.py` serving `int32` + packed `int64` keys with zero-alloc large-row fallback), generic branch-and-bound stack walks + `@njit` kernels (`_cpu_walks.py`), generic 2-pass L2-local cell-batched SIMD engine (`_cpu_cell.py` with tile-LCA anchoring, heavy-cell work-stealing, whole-subtree `box_cell_max_d2` acceptance, 4-axis-blocked L1 SoA leaf scans, and exact `1.0x` output RSS), and thin public dispatch (`_cpu_search.py`). |
-| `cpu.py`, `_cpu_functions.py` | Public zero-allocation `@numba.njit` CPU primitives (`nearest`, `nearest_k`, `radius_count`, `radius_fill`, `radius_next`) for `cpuKDTree` inside `@njit` and `prange` loops, using borrowed null-`meminfo` views (`_borrow_tree`, `_borrow_array`), non-zeroing stack `alloca`, whole-subtree box acceptance, exact float32 FMA, and zero CUDA imports. |
+| `cpu.py`, `_cpu_functions.py` | Public zero-allocation `@numba.njit` CPU primitives (`nearest`, `nearest_k`, `radius_count`, `radius_fill`, `radius_next`), read-only zero-copy tree views (`HostView`, `host_view`), and box-tree layout helpers (`leaf_count`, `bucket_count`, `leaf_depth`, `bucket_depth`, `leaf_start`, `node_rows`) for `cpuKDTree` inside `@njit(nogil=True)` and `prange` loops, with zero CUDA imports. |
 | `_object_views.py` | Cached NumPy C-API object-array view builder accelerating `gputree.sklearn.*.query_radius` (~2× faster, loaded lazily only when building `>= 64` object views). |
 | `cuda.py` | Public CUDA API: device-resident batches (`device_query`, `device_query_radius` with optional `counts=`, `device_query_length` with optional `out=`), memory-pool controls (`trim_pool`, `set_pool_release_threshold`), device functions, `DeviceView`, `build_block`, `build_block_into`, `leaf_count`, `bucket_count`. |
 | `_validation.py` | Input validation, float32 normalization, device-array checks and overlap verification. |
@@ -354,9 +354,14 @@ flowchart LR
   `data`, `idx`, `query`, `query_radius`, and `query_length` run through Numba
   object mode onto the GPU at full speed, with compile-time dtype and
   constant-argument checks.
-- **`gputree.cpu` primitives (`_cpu_functions.py`).** Exposes `nearest`,
+- **`gputree.cpu` primitives & read-only views (`_cpu_functions.py`).** Exposes
+  `HostView`, `host_view(tree)` (zero-copy read-only views of `points`,
+  `indices`, `boxes`, `split_axes`, `split_values` enforced read-only in both
+  NumPy and Numba), box-tree layout helpers (`leaf_count`, `bucket_count`,
+  `leaf_depth`, `bucket_depth`, `leaf_start`, `node_rows`), and `nearest`,
   `nearest_k`, `radius_count`, `radius_fill`, and `radius_next` directly for
-  `cpuKDTree` inside `@njit` and `prange` loops with zero NRT heap allocations.
+  `cpuKDTree` inside `@njit(nogil=True)` and `prange` loops with zero NRT heap
+  allocations.
   Each `@overload(..., inline="always")` borrows the tree's 5 arrays and caller
   arrays with null `meminfo` (`_borrow_tree`, `_borrow_array`) so LLVM deletes
   every in-loop atomic `NRT_incref`/`NRT_decref` across threads, uses

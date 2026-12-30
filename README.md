@@ -235,11 +235,14 @@ gpu_tree = cpu_tree.to_gpu()             # zero-rebuild upload to GPU
 back_on_cpu = gpu_tree.to_cpu()          # zero-rebuild download to RAM
 ```
 
-- Inside `@njit` functions, `cpuKDTree` compiles **100% natively in nopython
-  mode** (zero `objmode` transitions), and :mod:`gputree.cpu` exposes
-  zero-allocation per-query primitives (`nearest`, `nearest_k`,
-  `radius_count`, `radius_fill`, `radius_next`) for tight `@njit` / `prange`
-  loops.
+- Inside `@njit` and `@njit(nogil=True)` functions, `cpuKDTree` compiles **100%
+  natively in nopython mode** (zero `objmode` transitions), and `gputree.cpu`
+  exposes zero-allocation per-query primitives (`nearest`, `nearest_k`,
+  `radius_count`, `radius_fill`, `radius_next`), zero-copy read-only tree views
+  (`HostView`, `host_view`), and box-tree layout helpers (`leaf_count`,
+  `bucket_count`, `leaf_depth`, `bucket_depth`, `leaf_start`, `node_rows`) for
+  tight `@njit(nogil=True, parallel=True)` loops and custom dual-tree /
+  interior-box algorithms.
 - Spatially coherent tiles (Morton-ordered tiles, localized ROIs) anchor
   cell-batched traversal at the tile's lowest common ancestor with adaptive
   cell depths and balanced task splitting, while tiny batches (`n_q <= 16`)

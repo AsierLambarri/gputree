@@ -448,6 +448,237 @@ print(f"RESULT={{val}} HITS={{hits}} MISSES={{misses}}")
             self.assertEqual(p2.returncode, 0, f"{p2.stdout}\n{p2.stderr}")
             self.assertIn("HITS=1 MISSES=0", p2.stdout)
 
+    def test_host_view_readonly_layout_and_nogil_chan_merge(self):
+        """``host_view`` exposes zero-copy read-only boxes/leaves for nogil @njit."""
+        import re
+        import tempfile
+
+        from gputree import sklearn as gsk
+
+        rng = np.random.default_rng(77)
+        pts = rng.random((1200, 3), dtype=np.float32)
+        tree = gputree.cpuKDTree(pts)
+        sk_tree = gsk.cpuKDTree(pts)
+
+        view = gcpu.host_view(tree)
+        sk_view = gcpu.host_view(sk_tree)
+        self.assertIsInstance(view, gcpu.HostView)
+        self.assertIsInstance(sk_view, gcpu.HostView)
+
+        # Zero-copy sharing + runtime read-only enforcement in Python.
+        for arr, backing in (
+            (view.points, tree._points),
+            (view.indices, tree._ids),
+            (view.boxes, tree._boxes),
+            (view.split_axes, tree._split_axes),
+            (view.split_values, tree._split_values),
+        ):
+            self.assertTrue(np.shares_memory(arr, backing))
+            self.assertFalse(arr.flags.writeable)
+        with self.assertRaises(ValueError):
+            view.boxes[1, 0, 0] = 0.0
+        with self.assertRaises(ValueError):
+            view.points[0, 0] = 0.0
+
+        # Invalid types rejected with clear TypeError.
+        with self.assertRaises(TypeError):
+            gcpu.host_view(pts)
+
+        # Exact layout invariants across every node 1..2*leaf_count(n)-1.
+        n = pts.shape[0]
+        leaves = gcpu.leaf_count(n)
+        ld = gcpu.leaf_depth(n)
+        self.assertEqual(view.boxes.shape, (2 * leaves, 2, 3))
+        self.assertEqual(view.split_axes.shape, (gcpu.bucket_count(n),))
+        self.assertEqual(view.split_values.shape, (gcpu.bucket_count(n),))
+        self.assertEqual(leaves, 1 << ld)
+        self.assertEqual(gcpu.bucket_count(n), 1 << gcpu.bucket_depth(n))
+        for level in range(ld + 1):
+            base = 1 << level
+            for off in range(base):
+                node = base + off
+                s0, s1 = gcpu.node_rows(node, level, ld, n)
+                np.testing.assert_array_equal(
+                    view.boxes[node, 0], view.points[s0:s1].min(axis=0)
+                )
+                np.testing.assert_array_equal(
+                    view.boxes[node, 1], view.points[s0:s1].max(axis=0)
+                )
+        for leaf in range(leaves):
+            s0 = gcpu.leaf_start(leaf, n, ld)
+            s1 = gcpu.leaf_start(leaf + 1, n, ld)
+            self.assertEqual((s0, s1), gcpu.node_rows(leaves + leaf, ld, ld, n))
+
+        # Compile-time read-only check inside @njit (Python view and in-njit).
+        @njit
+        def mutate_view(v):
+            v.boxes[1, 0, 0] = np.float32(0.0)
+
+        with self.assertRaises(TypingError):
+            mutate_view(view)
+
+        @njit
+        def mutate_from_tree(tr):
+            v = gcpu.host_view(tr)
+            v.points[0, 0] = np.float32(0.0)
+
+        with self.assertRaises(TypingError):
+            mutate_from_tree(tree)
+
+        # Calling host_view(tree) inside @njit(nogil=True) and returning to Python.
+        @njit(nogil=True)
+        def get_view_njit(tr):
+            return gcpu.host_view(tr)
+
+        v_back = get_view_njit(tree)
+        self.assertIsInstance(v_back, gcpu.HostView)
+        self.assertFalse(v_back.boxes.flags.writeable)
+        self.assertTrue(np.shares_memory(v_back.boxes, tree._boxes))
+
+        # End-to-end nogil parallel whole-subtree interior-box moment merge.
+        @njit(nogil=True, parallel=True)
+        def radius_coord0_sum(tr, queries, r):
+            v = gcpu.host_view(tr)
+            pts_v = v.points
+            boxes_v = v.boxes
+            n_pts = pts_v.shape[0]
+            d = pts_v.shape[1]
+            ld_v = gcpu.leaf_depth(n_pts)
+            leaves_v = gcpu.leaf_count(n_pts)
+            # Bottom-up subtree sum of coordinate 0 for O(1) interior-box merge.
+            sub_sum = np.zeros(2 * leaves_v, dtype=np.float64)
+            for leaf in range(leaves_v):
+                s0 = gcpu.leaf_start(leaf, n_pts, ld_v)
+                s1 = gcpu.leaf_start(leaf + 1, n_pts, ld_v)
+                acc = 0.0
+                for row in range(s0, s1):
+                    acc += float(pts_v[row, 0])
+                sub_sum[leaves_v + leaf] = acc
+            for node in range(leaves_v - 1, 0, -1):
+                sub_sum[node] = sub_sum[node << 1] + sub_sum[(node << 1) | 1]
+
+            r2 = np.float32(r) * np.float32(r)
+            n_q = queries.shape[0]
+            out = np.zeros(n_q, dtype=np.float64)
+            stacks = np.empty((n_q, 64), dtype=np.int32)
+            for qi in prange(n_q):
+                st = stacks[qi]
+                st[0] = np.int32(1)
+                top = 1
+                total = 0.0
+                while top > 0:
+                    top -= 1
+                    node = st[top]
+                    min_d2 = np.float32(0.0)
+                    max_d2 = np.float32(0.0)
+                    for ax in range(d):
+                        qv = queries[qi, ax]
+                        lo = boxes_v[node, 0, ax]
+                        hi = boxes_v[node, 1, ax]
+                        g = max(np.float32(0.0), max(lo - qv, qv - hi))
+                        f = max(abs(lo - qv), abs(qv - hi))
+                        min_d2 = np.float32(min_d2 + g * g)
+                        max_d2 = np.float32(max_d2 + f * f)
+                    if min_d2 > r2:
+                        continue
+                    if max_d2 <= r2:
+                        total += sub_sum[node]
+                        continue
+                    if node >= leaves_v:
+                        leaf = node - leaves_v
+                        s0 = gcpu.leaf_start(leaf, n_pts, ld_v)
+                        s1 = gcpu.leaf_start(leaf + 1, n_pts, ld_v)
+                        for row in range(s0, s1):
+                            d2 = np.float32(0.0)
+                            for ax in range(d):
+                                df = pts_v[row, ax] - queries[qi, ax]
+                                d2 = np.float32(d2 + df * df)
+                            if d2 <= r2:
+                                total += float(pts_v[row, 0])
+                    else:
+                        left = node << np.int32(1)
+                        st[top] = left
+                        top += 1
+                        st[top] = left + np.int32(1)
+                        top += 1
+                out[qi] = total
+            return out
+
+        qs = rng.random((40, 3), dtype=np.float32)
+        got = radius_coord0_sum(tree, qs, 0.35)
+        rows, _ = tree.query_radius(qs, 0.35)
+        expected = np.array(
+            [pts[rows[i], 0].astype(np.float64).sum() for i in range(40)]
+        )
+        np.testing.assert_allclose(got, expected, rtol=1e-6, atol=1e-6)
+
+        # Verify GIL release and 0 NRT allocs inside prange gufunc.
+        ir_text = next(iter(radius_coord0_sum.inspect_llvm().values()))
+        self.assertIn("PyEval_SaveThread", ir_text)
+        self.assertNotIn("PyGILState_Ensure", ir_text)
+        defs = re.findall(
+            r"define\s+[^\n]*@([^\s(]+)\([^)]*\)[^{]*\{(.*?)\n\}", ir_text, re.DOTALL
+        )
+        parfors = [b for name, b in defs if "parfor" in name or "gufunc" in name]
+        self.assertGreater(len(parfors), 0)
+        for body in parfors:
+            self.assertNotIn("NRT_MemInfo_alloc", body)
+
+        # Verify 2-process @njit(nogil=True, cache=True) reload & zero CUDA imports.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mod_code = """
+import numpy as np
+from numba import njit
+from gputree import cpu as gcpu
+
+@njit(nogil=True, cache=True)
+def sum_root_from_view(v):
+    return float(v.boxes[1, 0, 0] + v.boxes[1, 1, 0])
+
+@njit(nogil=True, cache=True)
+def sum_root_from_tree(tr):
+    v = gcpu.host_view(tr)
+    return float(v.boxes[1, 0, 0] + v.boxes[1, 1, 0])
+"""
+            with open(f"{tmpdir}/_cached_host_view.py", "w") as f:
+                f.write(mod_code)
+            runner = f"""
+import sys
+sys.path.insert(0, {tmpdir!r})
+import numpy as np
+import gputree
+from gputree import cpu as gcpu
+from _cached_host_view import sum_root_from_view, sum_root_from_tree
+assert "numba_cuda_mlir" not in sys.modules
+assert "cuda.core" not in sys.modules
+pts = np.random.default_rng(5).random((400, 3), dtype=np.float32)
+tr = gputree.cpuKDTree(pts)
+v = gcpu.host_view(tr)
+a = sum_root_from_view(v)
+b = sum_root_from_tree(tr)
+assert a == b
+h1 = sum(sum_root_from_view._cache_hits.values())
+m1 = sum(sum_root_from_view._cache_misses.values())
+h2 = sum(sum_root_from_tree._cache_hits.values())
+m2 = sum(sum_root_from_tree._cache_misses.values())
+print(f"OK H1={{h1}} M1={{m1}} H2={{h2}} M2={{m2}}")
+"""
+            p1 = subprocess.run(
+                [sys.executable, "-c", runner],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p1.returncode, 0, f"{p1.stdout}\n{p1.stderr}")
+            p2 = subprocess.run(
+                [sys.executable, "-c", runner],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p2.returncode, 0, f"{p2.stdout}\n{p2.stderr}")
+            self.assertIn("OK H1=1 M1=0 H2=1 M2=0", p2.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
