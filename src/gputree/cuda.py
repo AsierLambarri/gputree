@@ -8,20 +8,22 @@ Batched queries
 Inside ``@numba_cuda_mlir.cuda.jit`` kernels
     Pass a tree with the :data:`tree_argument` launch extension, or pass
     :func:`device_view`, and call :func:`nearest`, :func:`nearest_k`,
-    :func:`radius_count` and :func:`radius_next` per thread. They run the
-    walks of the batched searches, in float32 with int32 indices and counts,
-    so they return exactly what :func:`device_query` and
+    :func:`radius_count`, :func:`radius_fill` and :func:`radius_next` per
+    thread. They run the walks of the batched searches, in float32 with int32
+    indices and counts, so they return exactly what :func:`device_query` and
     :func:`device_query_length` return with ``walk="stack"``. They exist only
-    for CUDA kernels; ``@njit`` code uses :class:`gputree.KDTree`.
+    for CUDA kernels; ``@njit`` code uses :class:`gputree.KDTree` or
+    :mod:`gputree.cpu`.
     The type of a :class:`DeviceView` carries the tree's dimension, which the
     functions are compiled for: views from :func:`device_view`,
     :data:`tree_argument` or built on the host have it, and kernels construct
     views with ``DeviceView.for_dimensions(m)``.
     :func:`build_block` builds a tree of up to 1,024 points with one thread
     block, and :func:`build_block_into` builds one of any size in
-    caller-provided scratch memory. :func:`leaf_count` and
-    :func:`bucket_count` give the sizes of the arrays a :class:`DeviceView`
-    of ``n`` points needs.
+    caller-provided scratch memory. :func:`leaf_count`, :func:`bucket_count`,
+    :func:`leaf_depth`, :func:`bucket_depth`, :func:`leaf_start` and
+    :func:`node_rows` describe the implicit balanced box-tree layout of a
+    :class:`DeviceView` of ``n`` points.
 """
 
 from math import inf
@@ -32,10 +34,24 @@ from numpy.typing import ArrayLike
 if TYPE_CHECKING:
     from ._build import build_block, build_block_into
     from ._cuda_support import tree_argument
-    from ._device_functions import nearest, nearest_k, radius_count, radius_next
+    from ._device_functions import (
+        nearest,
+        nearest_k,
+        radius_count,
+        radius_fill,
+        radius_next,
+    )
 
 from ._adapter import TreeAdapter
-from ._box_tree import DeviceView, bucket_count, leaf_count
+from ._box_tree import (
+    DeviceView,
+    bucket_count,
+    bucket_depth,
+    leaf_count,
+    leaf_depth,
+    leaf_start,
+    node_rows,
+)
 from ._device import (
     ensure_device,
     set_default_pool_release_threshold,
@@ -63,6 +79,7 @@ _KERNEL_EXPORTS = frozenset(
         "nearest",
         "nearest_k",
         "radius_count",
+        "radius_fill",
         "radius_next",
         "tree_argument",
     }
@@ -71,6 +88,7 @@ _KERNEL_EXPORTS = frozenset(
 __all__ = [
     "DeviceView",
     "bucket_count",
+    "bucket_depth",
     "build_block",
     "build_block_into",
     "device_query",
@@ -78,9 +96,13 @@ __all__ = [
     "device_query_radius",
     "device_view",
     "leaf_count",
+    "leaf_depth",
+    "leaf_start",
     "nearest",
     "nearest_k",
+    "node_rows",
     "radius_count",
+    "radius_fill",
     "radius_next",
     "set_pool_release_threshold",
     "tree_argument",

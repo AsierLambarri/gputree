@@ -26,7 +26,7 @@ traversal logic and float32 FMA arithmetic.
 | `_cpu_sort.py`, `_cpu_walks.py`, `_cpu_cell.py`, `_cpu_search.py` | Modular, dimension-agnostic CPU search engine (~4,000 LOC total across 4 focused files, zero `dim_tag` unrolling): unified dtype-polymorphic 1-D sorter (`_cpu_sort.py` serving `int32` + packed `int64` keys with zero-alloc large-row fallback), generic branch-and-bound stack walks + `@njit` kernels (`_cpu_walks.py`), generic 2-pass L2-local cell-batched SIMD engine (`_cpu_cell.py` with tile-LCA anchoring, heavy-cell work-stealing, whole-subtree `box_cell_max_d2` acceptance, 4-axis-blocked L1 SoA leaf scans, and exact `1.0x` output RSS), and thin public dispatch (`_cpu_search.py`). |
 | `cpu.py`, `_cpu_functions.py` | Public zero-allocation `@numba.njit` CPU primitives (`nearest`, `nearest_k`, `radius_count`, `radius_fill`, `radius_next`), read-only zero-copy tree views (`HostView`, `host_view`), and box-tree layout helpers (`leaf_count`, `bucket_count`, `leaf_depth`, `bucket_depth`, `leaf_start`, `node_rows`) for `cpuKDTree` inside `@njit(nogil=True)` and `prange` loops, with zero CUDA imports. |
 | `_object_views.py` | Cached NumPy C-API object-array view builder accelerating `gputree.sklearn.*.query_radius` (~2× faster, loaded lazily only when building `>= 64` object views). |
-| `cuda.py` | Public CUDA API: device-resident batches (`device_query`, `device_query_radius` with optional `counts=`, `device_query_length` with optional `out=`), memory-pool controls (`trim_pool`, `set_pool_release_threshold`), device functions, `DeviceView`, `build_block`, `build_block_into`, `leaf_count`, `bucket_count`. |
+| `cuda.py` | Public CUDA API: device-resident batches (`device_query`, `device_query_radius` with optional `counts=`, `device_query_length` with optional `out=`), memory-pool controls (`trim_pool`, `set_pool_release_threshold`), device functions (`nearest`, `nearest_k`, `radius_count`, `radius_fill`, `radius_next`), `DeviceView`, `build_block`, `build_block_into`, and layout helpers (`leaf_count`, `bucket_count`, `leaf_depth`, `bucket_depth`, `leaf_start`, `node_rows`). |
 | `_validation.py` | Input validation, float32 normalization, device-array checks and overlap verification. |
 | `_engine.py` | `Engine`: owns the `BoxTree`, stream readiness, buffer retention, derived device/host caches, k-NN dispatch and pickling. |
 | `_radius_search.py`, `_results.py` | Radius counts, rows and CSR results (`RadiusSearchMixin`), plus in-place segmented GPU row sorting: 32-bit `sort_indices` and paired `(distances, indices)` `sort_pairs` (zero `int64` key buffers) using hybrid register + shared-memory warp bitonic networks and tiled shared-memory merges for giant CSR rows (`> 4,096` entries). |
@@ -35,7 +35,7 @@ traversal logic and float32 FMA arithmetic.
 | `_stack_search.py` | One-thread-per-query traversals (stack, stack-free, CCT) and result objects ported from cudaKDTree (Apache-2.0; see `NOTICE`), reused by device functions. |
 | `_warp_search.py` | One-warp-per-query CCT traversal, warp min-reduction (`k = 1`), register bitonic k-NN (`k <= 64`) and ballot radius visitors. |
 | `_search.py` | Walk selection (`select_walk`) and host launch dispatch (`nearest`, `count`, `fill`). |
-| `_device_functions.py` | Public stubs and CUDA `@overload` implementations of `nearest`, `nearest_k`, `radius_count` and `radius_next`. |
+| `_device_functions.py` | Public stubs and CUDA `@overload` implementations of `nearest`, `nearest_k`, `radius_count`, `radius_fill` and `radius_next`. |
 | `_box_tree.py` | Box-tree layout math, `DeviceView` (dimension-parameterized namedtuple subclasses) and CPU reference builder (`build_tree_host`). |
 | `_build.py` | GPU construction: fused bounding-box/finiteness check, top-level digit selection, block subtrees, warp bucket splits, `build_block` and `build_block_into`. |
 | `_arithmetic.py` | Squared Euclidean distance with matching FMA semantics on CPU and GPU. |
@@ -232,23 +232,25 @@ bitonic network with hybrid register + shared-memory warp sorting (initial
 
 ## Device functions
 
-`_device_functions.py` provides four CUDA device functions (`nearest`,
-`nearest_k`, `radius_count`, `radius_next`) for `@numba_cuda_mlir.cuda.jit`
-kernels. Each is a documented Python stub (raising `TypeError` on host calls)
-paired with a `numba_cuda_mlir.extending.overload` built directly from
-`_stack_search.py`:
+`_device_functions.py` provides five CUDA device functions (`nearest`,
+`nearest_k`, `radius_count`, `radius_fill`, `radius_next`) for
+`@numba_cuda_mlir.cuda.jit` kernels. Each is a documented Python stub (raising
+`TypeError` on host calls) paired with a `numba_cuda_mlir.extending.overload`
+built directly from `_stack_search.py`:
 
 | Function | Walk | Result object |
 | --- | --- | --- |
 | `nearest` | stack | `_closest_process` |
 | `nearest_k` | stack | max-heap over caller's `(distances, indices)` pair |
 | `radius_count` | stack | `_count_process` |
-| `radius_next` | stack-free | stateful iterator yielding one match per call |
+| `radius_fill` | stack | `_bounded_fill_process` / `_bounded_fill_distance_process` into caller's `(indices, distances=None)` |
+| `radius_next` | stack-free | stateful iterator yielding one match per call (optionally with `return_distance=True`) |
 
-Because `nearest`, `nearest_k`, and `radius_count` reuse the exact device
-factories of `_stack_search.py`, their outputs are bit-identical to
-`device_query(..., walk="stack")` and `device_query_length(..., walk="stack")`
-at the same speed.
+Because `nearest`, `nearest_k`, `radius_count` and `radius_fill` reuse the
+exact device factories of `_stack_search.py`, their outputs are bit-identical
+to `device_query(..., walk="stack")`, `device_query_length(..., walk="stack")`
+and `device_query_radius(..., walk="stack", return_sorted=False)` at the same
+speed.
 
 - **Compile-time dimension via `DeviceView`.** `DeviceView` subclasses a 6-field
   namedtuple with `dimensions = None`, and `DeviceView.for_dimensions(m)`
@@ -265,7 +267,9 @@ at the same speed.
   upper limit on `k`.
 - **Resumable `radius_next`.** Uses `_make_stack_free_move` from
   `_stack_search.py`, storing only `(node, previous, row)` across calls and
-  yielding matches in depth-first, near-child-first order.
+  yielding matches in depth-first, near-child-first order (returning
+  `(squared_distance, index, node, previous, row)` when the compile-time flag
+  `return_distance=True`).
 
 ## Streams, lifetimes and pickling
 

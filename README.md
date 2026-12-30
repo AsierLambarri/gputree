@@ -421,7 +421,8 @@ Device functions, called by one thread per query:
 | `nearest(view, point, distance_upper_bound=inf)` | Returns `(squared_distance, index)` as `(float32, int32)`, or `(inf, -1)` |
 | `nearest_k(view, point, distances, indices, distance_upper_bound=inf)` | Fills float32 `distances` (squared) and int32 `indices` of length `k`, sorted by distance, and returns the count found (`inf` / `-1` in unused slots) |
 | `radius_count(view, point, r)` | Returns the number of points within `r` as `int32` |
-| `radius_next(view, point, r, node=0, previous=-1, row=0)` | Returns `(index, node, previous, row)` as `int32`: the next match and updated walk state |
+| `radius_fill(view, point, r, indices, distances=None)` | Single-pass fill into caller-owned buffer(s); truncates safely on overflow and always returns the exact total match count (`int32`) |
+| `radius_next(view, point, r, node=0, previous=-1, row=0, return_distance=False)` | Returns `(index, node, previous, row)` (or `(squared_distance, index, node, previous, row)` when `return_distance=True`): the next match and updated walk state |
 
 `radius_next` yields matches one at a time in constant state (start at
 `(0, -1, 0)` and stop when `node < 0`, which comes with `index == -1`):
@@ -439,12 +440,18 @@ while node >= 0:
 - `k` in `nearest_k` has no upper limit because the candidate heap lives in
   your `(distances, indices)` arrays; `cuda.local.array` is fastest for small
   `k`.
-- `nearest`, `nearest_k` and `radius_count` share the exact stack walk and
-  result objects of `device_query(..., walk="stack")` and
-  `device_query_length(..., walk="stack")`, producing bit-identical results at
-  the same speed (`nearest` and `nearest_k(k=1)` also agree on ties).
+- `nearest`, `nearest_k`, `radius_count` and `radius_fill` share the exact
+  stack walk and result objects of `device_query(..., walk="stack")`,
+  `device_query_length(..., walk="stack")` and
+  `device_query_radius(..., walk="stack", return_sorted=False)`, producing
+  bit-identical results at the same speed (`nearest` and `nearest_k(k=1)` also
+  agree on ties).
 - `radius_next` runs the stack-free walk and visits matches in the order of an
   unsorted `device_query_radius(..., walk="stack")`.
+- Box-tree layout helpers (`gpu.leaf_count`, `gpu.bucket_count`,
+  `gpu.leaf_depth`, `gpu.bucket_depth`, `gpu.leaf_start`, `gpu.node_rows`) are
+  exported for both host code and `@cuda.jit` kernels inspecting `DeviceView`
+  boxes and leaves directly.
 - Tip: pass `lto=True` to `@cuda.jit(...)` in your own `numba-cuda-mlir`
   kernels for whole-program device LTO (lower register usage and higher SM
   occupancy, especially when calling `build_block` or warp primitives).
