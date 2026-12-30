@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gpu-kdtree"
-version = "0.13.4"
+version = "0.20.0"
 description = "Exact k-d trees on NVIDIA GPUs and multi-core CPUs for Python, @njit functions and CUDA kernels, with numba-kdtree and scikit-learn interfaces"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -13,7 +13,7 @@ license-files = ["LICENSE", "NOTICE", "LICENSES/*"]
 authors = [{ name = "Asier Lambarri" }]
 keywords = ["k-d tree", "kdtree", "nearest neighbors", "radius search", "GPU", "CPU", "CUDA", "numba"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 3 - Alpha",
     "Environment :: GPU :: NVIDIA CUDA :: 13",
     "Intended Audience :: Science/Research",
     "Operating System :: POSIX :: Linux",

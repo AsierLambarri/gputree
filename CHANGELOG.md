@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.20.0 (2026-12-30)
+
+First consolidated pre-1.0 alpha baseline combining the unified GPU + CPU
+box-tree architecture, zero-allocation `@njit` & CUDA kernel APIs, and
+streamlined documentation:
+
+- **Unified GPU + CPU box-tree backend (`gpuKDTree` / `cpuKDTree`):**
+  Shared balanced box-tree layout with zero-rebuild `.to_gpu()` / `.to_cpu()`,
+  `numba-kdtree` and `gputree.sklearn` interfaces, lazy zero-Numba GPU import
+  and zero-CUDA CPU execution.
+- **Full `gputree.cpu` ↔ `gputree.cuda` kernel & view parity:**
+  Zero-allocation per-query primitives (`nearest`, `nearest_k`, `radius_count`,
+  `radius_fill`, `radius_next(..., return_distance=...)`), zero-copy tree views
+  (`HostView` / `host_view` and `DeviceView` / `device_view`), and `@jitable`
+  box-tree layout helpers (`leaf_count`, `bucket_count`, `leaf_depth`,
+  `bucket_depth`, `leaf_start`, `node_rows`).
+- **Lean, maintainable internals:**
+  Zero-sync 2-boundary GPU walk dispatch, in-place 32-bit/paired GPU CSR
+  sorting, explicit CUDA pool controls (`trim_pool`,
+  `set_pool_release_threshold`), and modular dimension-agnostic CPU search
+  engines.
+- **Documentation:**
+  Streamlined `README.md` for concise onboarding and moved the detailed API
+  reference into `docs/USAGE.md`.
+
 ## 0.13.4 (2026-12-30)
 
 - **CUDA kernel API parity with `gputree.cpu` (`gputree.cuda`):**
